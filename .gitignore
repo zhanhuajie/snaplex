@@ -1,0 +1,30 @@
+# Rust / Cargo
+target/
+**/*.rs.bk
+
+# Node / Frontend
+node_modules/
+dist/
+.vite/
+
+# Tauri
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# Local OCR models & SQLite databases
+*.onnx
+*.db
+*.db-wal
+*.db-shm
+models/
+
+# Environment & Secrets
+.env
+.env.*
+
+# IDE & OS
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
