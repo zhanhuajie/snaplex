@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "build:release": "npm.cmd run build && cargo build --release -p snaplex --features custom-protocol",
     "preview": "vite preview",
     "tauri": "tauri"
   },
@@ -14,7 +15,9 @@
     "@tauri-apps/plugin-global-shortcut": "^2.4.1",
     "lucide-react": "^0.511.0",
     "react": "^19.1.0",
-    "react-dom": "^19.1.0"
+    "react-dom": "^19.1.0",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.0",

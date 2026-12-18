@@ -1,24 +1,22 @@
-//! Storage subsystem scaffold (Windows DPAPI credential vault & SQLite intensive-translation cache).
-//! Full persistence will be wired in MVP after Phase 0 PoCs pass.
+//! Storage subsystem: Windows DPAPI credential vault, `config.json` store, and SQLite intensive cache.
 
-use serde::{Deserialize, Serialize};
+pub mod cache;
+pub mod config;
+pub mod dpapi;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AppSettingsSummary {
-    pub auto_popup_action_bar: bool,
-    pub merge_ocr_paragraphs: bool,
-    pub ocr_idle_unload_secs: u64,
-    pub use_native_action_bar: bool,
-}
+pub use cache::{compute_cache_key, normalize_cache_text, CacheStats, CachedIntensiveEntry, IntensiveCache};
+pub use config::{
+    default_quick_prompts, AppConfig, ConfigStore, FeatureBindings, GeneralConfig, HotkeyConfig,
+    ModelBinding, OcrEngineMode, ProviderConfig, ProxyConfig, ProxyMode, QuickPrompt,
+    ScreenshotConfig, ScreenshotTranslateEngine, SelectionConfig,
+};
+pub use dpapi::SecretVault;
 
-impl Default for AppSettingsSummary {
-    fn default() -> Self {
-        Self {
-            auto_popup_action_bar: true,
-            merge_ocr_paragraphs: true,
-            ocr_idle_unload_secs: 60,
-            use_native_action_bar: true,
-        }
-    }
+use std::path::PathBuf;
+
+/// Resolve Snaplex's per-user application data directory (`%APPDATA%\Snaplex` on Windows).
+pub fn default_data_dir() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Snaplex")
 }

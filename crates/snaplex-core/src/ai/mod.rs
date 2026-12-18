@@ -1,3 +1,23 @@
+pub mod gateway;
+pub mod prompts;
+pub mod search;
+
+pub use gateway::{
+    build_http_client, chat_completions_url, encode_bgra_for_vlm, stream_chat_completion,
+    test_provider_connection, AiEndpointConfig, AiError, AiErrorKind, ConnectionTestResult,
+    SseLineParser, SseParsedEvent,
+};
+pub use prompts::{
+    build_ask_ai_messages, build_intensive_messages, build_quick_translate_messages,
+    build_vlm_ocr_messages, build_vlm_translate_messages, detect_intensive_mode,
+    resolve_intensive_mode, AskAiTurn, ChatContent, ChatMessage, ContentPart, ImageUrlRef,
+    IntensiveMode, ResolvedIntensiveMode,
+};
+pub use search::{
+    build_search_url, clean_search_query, open_url_in_default_browser, percent_encode_query,
+    SearchQueryResult, SearchUrlResult, DEFAULT_SEARCH_MAX_CHARS, DEFAULT_SEARCH_TEMPLATE,
+};
+
 use serde::{Deserialize, Serialize};
 
 /// Built-in BYOK AI provider presets locked in PRD §2.C1.

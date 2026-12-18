@@ -325,7 +325,7 @@ fn send_ctrl_c_input() {
     use std::mem::size_of;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-        VIRTUAL_KEY, VK_C, VK_CONTROL, VK_LMENU, VK_LSHIFT, VK_RMENU, VK_RSHIFT,
+        VIRTUAL_KEY, VK_C, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_RMENU, VK_RSHIFT,
     };
 
     let key_input = |vk: VIRTUAL_KEY, key_up: bool| INPUT {
@@ -339,22 +339,26 @@ fn send_ctrl_c_input() {
         },
     };
 
-    let mut inputs = Vec::with_capacity(8);
-    // Release any still-down Shift/Alt keys (both left and right variants) before pressing Ctrl+C
+    let mut down_inputs = Vec::with_capacity(6);
+    // Release any still-down Shift/Alt keys before pressing Ctrl+C
     unsafe {
         for vk in [VK_LSHIFT, VK_RSHIFT, VK_LMENU, VK_RMENU] {
             if (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0 {
-                inputs.push(key_input(vk, true));
+                down_inputs.push(key_input(vk, true));
             }
         }
     }
-    inputs.push(key_input(VK_CONTROL, false));
-    inputs.push(key_input(VK_C, false));
-    inputs.push(key_input(VK_C, true));
-    inputs.push(key_input(VK_CONTROL, true));
+    down_inputs.push(key_input(VK_LCONTROL, false));
+    down_inputs.push(key_input(VK_C, false));
+
+    let up_inputs = [key_input(VK_C, true), key_input(VK_LCONTROL, true)];
 
     unsafe {
-        let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+        let _ = SendInput(&down_inputs, size_of::<INPUT>() as i32);
+    }
+    std::thread::sleep(Duration::from_millis(8));
+    unsafe {
+        let _ = SendInput(&up_inputs, size_of::<INPUT>() as i32);
     }
 }
 
@@ -388,8 +392,12 @@ pub fn extract_via_safe_ctrl_c(timeout: Duration) -> Result<SafeCtrlCResult> {
     let seq_before = unsafe { GetClipboardSequenceNumber() };
     send_ctrl_c_input();
 
+    // Measure the sequence polling budget AFTER backup + SendInput so backing up a large
+    // clipboard format never starves the Ctrl+C response polling loop.
+    let poll_start = Instant::now();
+    let poll_timeout = timeout.max(Duration::from_millis(120));
     let mut seq_changed = false;
-    while start.elapsed() < timeout {
+    while poll_start.elapsed() < poll_timeout {
         let seq_now = unsafe { GetClipboardSequenceNumber() };
         if seq_now != seq_before {
             seq_changed = true;

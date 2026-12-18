@@ -1,3 +1,8 @@
+pub mod toast;
+
+#[cfg(windows)]
+pub use toast::NativeToast;
+
 use crate::models::{ActionBarAction, Result, SnaplexError};
 use parking_lot::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,11 +20,12 @@ pub fn clamp_bar_to_work_area(
     let (bar_w, bar_h) = bar_size;
     let (work_x, work_y, work_w, work_h) = work_area;
     let margin = 10;
-    // Prefer placing slightly above the cursor; if not enough space, place below.
+    // Prefer placing cleanly above the cursor (with breathing room so selected text stays readable);
+    // if not enough space above, place below.
     let mut x = cursor_x - bar_w / 2;
-    let mut y = cursor_y - bar_h - 14;
+    let mut y = cursor_y - bar_h - 24;
     if y < work_y + margin {
-        y = cursor_y + 18;
+        y = cursor_y + 24;
     }
 
     let max_x = work_x + work_w - bar_w - margin;
@@ -35,6 +41,58 @@ pub fn clamp_bar_to_work_area(
         y = work_y;
     }
     (x, y)
+}
+
+/// Compute clamped screen coordinates for a floating card/dialog near `(cursor_x, cursor_y)`
+/// inside the monitor work area containing that point.
+#[cfg(windows)]
+pub fn clamp_window_near_cursor(cursor_x: i32, cursor_y: i32, win_w: i32, win_h: i32) -> (i32, i32) {
+    use std::mem::size_of;
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+
+    let mut work = (0, 0, 1920, 1040);
+    unsafe {
+        let hmon = MonitorFromPoint(
+            POINT {
+                x: cursor_x,
+                y: cursor_y,
+            },
+            MONITOR_DEFAULTTONEAREST,
+        );
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            let r = mi.rcWork;
+            work = (
+                r.left,
+                r.top,
+                (r.right - r.left).max(320),
+                (r.bottom - r.top).max(240),
+            );
+        }
+    }
+    let (wx, wy, ww, wh) = work;
+    let margin = 12;
+    let mut x = cursor_x - win_w / 2;
+    let mut y = cursor_y + 20;
+    if y + win_h + margin > wy + wh {
+        y = cursor_y - win_h - 20;
+    }
+    let max_x = (wx + ww - win_w - margin).max(wx + margin);
+    let max_y = (wy + wh - win_h - margin).max(wy + margin);
+    x = x.clamp(wx + margin, max_x);
+    y = y.clamp(wy + margin, max_y);
+    (x, y)
+}
+
+#[cfg(not(windows))]
+pub fn clamp_window_near_cursor(cursor_x: i32, cursor_y: i32, _w: i32, _h: i32) -> (i32, i32) {
+    (cursor_x.max(20), cursor_y.max(20))
 }
 
 #[cfg(windows)]
@@ -109,14 +167,16 @@ impl NativeActionBar {
         use windows::core::{w, PCWSTR};
         use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
         use windows::Win32::Graphics::Dwm::{
-            DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+            DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE,
+            DWMWCP_ROUND,
         };
         use windows::Win32::Graphics::Gdi::{
-            BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW,
-            EndPaint, FillRect, InvalidateRect, MonitorFromPoint, RoundRect, SelectObject,
-            SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-            DEFAULT_PITCH, DT_CENTER, DT_SINGLELINE, DT_VCENTER, FW_MEDIUM, HBRUSH,
-            MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+            BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
+            CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
+            InvalidateRect, LineTo, MonitorFromPoint, MoveToEx, RoundRect, SelectObject, SetBkMode,
+            SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
+            DT_CENTER, DT_SINGLELINE, DT_VCENTER, FW_MEDIUM, MONITOR_DEFAULTTONEAREST,
+            OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
         };
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -160,6 +220,13 @@ impl NativeActionBar {
                                 &pref as *const _ as *const _,
                                 size_of::<u32>() as u32,
                             );
+                            let border_color = COLORREF(0x004A_423E);
+                            let _ = DwmSetWindowAttribute(
+                                hwnd,
+                                DWMWA_BORDER_COLOR,
+                                &border_color as *const _ as *const _,
+                                size_of::<COLORREF>() as u32,
+                            );
                             LRESULT(0)
                         }
                         WM_MOUSEACTIVATE => {
@@ -188,7 +255,7 @@ impl NativeActionBar {
                                     &mut dpi_y,
                                 );
                                 st.dpi = dpi_x.max(96);
-                                st.width = st.scale(270);
+                                st.width = st.scale(292);
                                 st.height = st.scale(38);
                                 st.hovered_idx = None;
                                 st.pressed_idx = None;
@@ -333,38 +400,26 @@ impl NativeActionBar {
                             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut BarWindowState;
                             if !ptr.is_null() {
                                 let st = &*ptr;
+                                let w = st.width.max(1);
+                                let h = st.height.max(1);
+                                let mem_dc = CreateCompatibleDC(Some(hdc));
+                                let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
+                                let old_bmp = SelectObject(mem_dc, mem_bmp.into());
+
                                 let full_rc = RECT {
                                     left: 0,
                                     top: 0,
-                                    right: st.width,
-                                    bottom: st.height,
+                                    right: w,
+                                    bottom: h,
                                 };
-                                // Dark slate background (#18181B)
-                                let bg_brush = CreateSolidBrush(COLORREF(0x001B_1818));
-                                FillRect(hdc, &full_rc, bg_brush);
+                                // Crisp dark slate background (#1C1C21 -> BGR 0x00211C1C)
+                                let bg_brush = CreateSolidBrush(COLORREF(0x0021_1C1C));
+                                FillRect(mem_dc, &full_rc, bg_brush);
                                 let _ = DeleteObject(bg_brush.into());
-
-                                // Subtle border (#3F3F46)
-                                let border_pen = CreatePen(PS_SOLID, 1, COLORREF(0x0046_3F3F));
-                                let null_brush = HBRUSH::default();
-                                let old_pen = SelectObject(hdc, border_pen.into());
-                                let old_brush = SelectObject(hdc, null_brush.into());
-                                let _ = RoundRect(
-                                    hdc,
-                                    0,
-                                    0,
-                                    st.width - 1,
-                                    st.height - 1,
-                                    st.scale(8),
-                                    st.scale(8),
-                                );
-                                SelectObject(hdc, old_pen);
-                                SelectObject(hdc, old_brush);
-                                let _ = DeleteObject(border_pen.into());
 
                                 let font_height = -st.scale(13);
                                 let font_name: Vec<u16> =
-                                    "Segoe UI\0".encode_utf16().collect();
+                                    "Microsoft YaHei UI\0".encode_utf16().collect();
                                 let hfont = CreateFontW(
                                     font_height,
                                     0,
@@ -381,43 +436,62 @@ impl NativeActionBar {
                                     DEFAULT_PITCH.0 as u32,
                                     PCWSTR(font_name.as_ptr()),
                                 );
-                                let old_font = SelectObject(hdc, hfont.into());
-                                SetBkMode(hdc, TRANSPARENT);
+                                let old_font = SelectObject(mem_dc, hfont.into());
+                                SetBkMode(mem_dc, TRANSPARENT);
+
+                                // Subtle 1px dividers between adjacent non-hovered buttons
+                                let div_pen = CreatePen(PS_SOLID, 1, COLORREF(0x0036_2E2E));
+                                let old_div_pen = SelectObject(mem_dc, div_pen.into());
+                                let div_pad = st.scale(10);
+                                for idx in 0..4 {
+                                    if st.hovered_idx == Some(idx)
+                                        || st.hovered_idx == Some(idx + 1)
+                                        || st.pressed_idx == Some(idx)
+                                        || st.pressed_idx == Some(idx + 1)
+                                    {
+                                        continue;
+                                    }
+                                    let (_, _, r, _) = st.button_rect(idx);
+                                    let _ = MoveToEx(mem_dc, r, div_pad, None);
+                                    let _ = LineTo(mem_dc, r, h - div_pad);
+                                }
+                                SelectObject(mem_dc, old_div_pen);
+                                let _ = DeleteObject(div_pen.into());
 
                                 for (idx, action) in ActionBarAction::ALL.iter().enumerate() {
                                     let (l, t, r, b) = st.button_rect(idx);
                                     if st.pressed_idx == Some(idx) || st.hovered_idx == Some(idx) {
                                         let color = if st.pressed_idx == Some(idx) {
-                                            COLORREF(0x0052_525B)
+                                            COLORREF(0x0046_3B3B) // #3B3B46
                                         } else {
-                                            COLORREF(0x0033_3338)
+                                            COLORREF(0x0034_2C2C) // #2C2C34
                                         };
                                         let hb = CreateSolidBrush(color);
                                         let hp = CreatePen(PS_SOLID, 1, color);
-                                        let op = SelectObject(hdc, hp.into());
-                                        let ob = SelectObject(hdc, hb.into());
+                                        let op = SelectObject(mem_dc, hp.into());
+                                        let ob = SelectObject(mem_dc, hb.into());
                                         let _ = RoundRect(
-                                            hdc,
+                                            mem_dc,
                                             l + 1,
                                             t + 1,
                                             r - 1,
                                             b - 1,
-                                            st.scale(6),
-                                            st.scale(6),
+                                            st.scale(7),
+                                            st.scale(7),
                                         );
-                                        SelectObject(hdc, op);
-                                        SelectObject(hdc, ob);
+                                        SelectObject(mem_dc, op);
+                                        SelectObject(mem_dc, ob);
                                         let _ = DeleteObject(hb.into());
                                         let _ = DeleteObject(hp.into());
                                     }
 
-                                    // Slight blue accent for "精翻" (index 2)
+                                    // High-contrast Sky 400 (#38BDF8) for "精翻" (index 2), Zinc 100 (#F4F4F5) for others
                                     let txt_color = if idx == 2 {
-                                        COLORREF(0x00FD_C593) // warm/sky highlight (#93C5FD in BGR)
+                                        COLORREF(0x00F8_BD38)
                                     } else {
-                                        COLORREF(0x00F5_F5F4) // crisp off-white
+                                        COLORREF(0x00F5_F4F4)
                                     };
-                                    SetTextColor(hdc, txt_color);
+                                    SetTextColor(mem_dc, txt_color);
                                     let mut label: Vec<u16> =
                                         action.label_zh().encode_utf16().collect();
                                     let mut rc = RECT {
@@ -427,15 +501,20 @@ impl NativeActionBar {
                                         bottom: b,
                                     };
                                     DrawTextW(
-                                        hdc,
+                                        mem_dc,
                                         &mut label,
                                         &mut rc,
                                         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                                     );
                                 }
 
-                                SelectObject(hdc, old_font);
+                                SelectObject(mem_dc, old_font);
                                 let _ = DeleteObject(hfont.into());
+
+                                let _ = BitBlt(hdc, 0, 0, w, h, Some(mem_dc), 0, 0, SRCCOPY);
+                                SelectObject(mem_dc, old_bmp);
+                                let _ = DeleteObject(mem_bmp.into());
+                                let _ = DeleteDC(mem_dc);
                             }
                             let _ = EndPaint(hwnd, &ps);
                             LRESULT(0)
@@ -472,7 +551,7 @@ impl NativeActionBar {
                         hovered_idx: None,
                         pressed_idx: None,
                         dpi: 96,
-                        width: 270,
+                        width: 292,
                         height: 38,
                         visible: visible_thr,
                         bounds: bounds_thr,
@@ -487,7 +566,7 @@ impl NativeActionBar {
                         WS_POPUP,
                         0,
                         0,
-                        270,
+                        292,
                         38,
                         None,
                         None,
@@ -693,17 +772,17 @@ mod tests {
     #[test]
     fn clamp_keeps_bar_inside_work_area() {
         // Near top-left corner -> flips below cursor and clamps X to margin
-        let (x, y) = clamp_bar_to_work_area((10, 10), (270, 38), (0, 0, 3840, 2088));
+        let (x, y) = clamp_bar_to_work_area((10, 10), (292, 38), (0, 0, 3840, 2088));
         assert_eq!(x, 10);
-        assert_eq!(y, 28);
+        assert_eq!(y, 34);
 
         // Near bottom-right corner -> stays inside work area
-        let (x2, y2) = clamp_bar_to_work_area((3835, 2080), (270, 38), (0, 0, 3840, 2088));
-        assert!(x2 + 270 <= 3840 - 10);
+        let (x2, y2) = clamp_bar_to_work_area((3835, 2080), (292, 38), (0, 0, 3840, 2088));
+        assert!(x2 + 292 <= 3840 - 10);
         assert!(y2 + 38 <= 2088 - 10);
 
         // Negative coordinate monitor
-        let (x3, y3) = clamp_bar_to_work_area((-1915, 500), (270, 38), (-1920, 0, 1920, 1040));
+        let (x3, y3) = clamp_bar_to_work_area((-1915, 500), (292, 38), (-1920, 0, 1920, 1040));
         assert_eq!(x3, -1910);
         assert!((10..=1040).contains(&y3));
     }

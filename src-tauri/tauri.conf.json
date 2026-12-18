@@ -13,10 +13,10 @@
     "windows": [
       {
         "label": "settings",
-        "title": "Snaplex — 控制台与 Phase 0 PoC 验证",
+        "title": "Snaplex — 设置中心与控制台",
         "url": "index.html?win=settings",
-        "width": 980,
-        "height": 680,
+        "width": 1040,
+        "height": 720,
         "resizable": true,
         "center": true
       }

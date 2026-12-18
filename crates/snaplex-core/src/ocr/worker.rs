@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -181,7 +181,7 @@ struct RunningWorker {
 pub struct OcrWorkerClient {
     worker_exe: PathBuf,
     worker_args: Vec<String>,
-    idle_timeout: Duration,
+    idle_timeout_ms: AtomicU64,
     closed: AtomicBool,
     active_pid: AtomicU32,
     inner: Mutex<Option<RunningWorker>>,
@@ -192,11 +192,16 @@ impl OcrWorkerClient {
         Self {
             worker_exe,
             worker_args,
-            idle_timeout,
+            idle_timeout_ms: AtomicU64::new((idle_timeout.as_millis() as u64).max(1000)),
             closed: AtomicBool::new(false),
             active_pid: AtomicU32::new(0),
             inner: Mutex::new(None),
         }
+    }
+
+    pub fn set_idle_timeout(&self, idle_timeout: Duration) {
+        self.idle_timeout_ms
+            .store((idle_timeout.as_millis() as u64).max(1000), Ordering::Release);
     }
 
     pub fn is_running(&self) -> bool {
@@ -384,9 +389,10 @@ impl OcrWorkerClient {
             // An OCR request is actively using the worker right now; definitely not idle.
             return false;
         };
+        let idle_timeout = Duration::from_millis(self.idle_timeout_ms.load(Ordering::Acquire));
         let should_stop = guard
             .as_ref()
-            .map(|w| w.last_used.elapsed() >= self.idle_timeout)
+            .map(|w| w.last_used.elapsed() >= idle_timeout)
             .unwrap_or(false);
         if should_stop {
             self.shutdown_slot(&mut guard)

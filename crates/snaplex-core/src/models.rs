@@ -170,6 +170,10 @@ pub enum SnaplexError {
     Selection(String),
     #[error("ocr error: {0}")]
     Ocr(String),
+    #[error("ai error: {0}")]
+    Ai(String),
+    #[error("storage error: {0}")]
+    Storage(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("not found: {0}")]

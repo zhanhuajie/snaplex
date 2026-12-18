@@ -113,6 +113,25 @@ impl Default for SelectionBlacklist {
 }
 
 impl SelectionBlacklist {
+    pub fn with_custom(custom: &[String]) -> Self {
+        let mut bl = Self::default();
+        for item in custom {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() {
+                bl.add_process(trimmed);
+            }
+        }
+        bl
+    }
+
+    pub fn builtin_protected_list() -> Vec<&'static str> {
+        let mut list = Vec::new();
+        list.extend_from_slice(DEFAULT_TERMINAL_PROCESSES);
+        list.extend_from_slice(DEFAULT_PASSWORD_MANAGERS);
+        list.extend_from_slice(DEFAULT_REMOTE_AND_CAD);
+        list
+    }
+
     pub fn add_process(&mut self, exe_name: &str) {
         self.blocked_processes.insert(exe_name.to_lowercase());
     }

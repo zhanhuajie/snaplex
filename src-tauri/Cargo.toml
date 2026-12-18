@@ -8,6 +8,9 @@ license.workspace = true
 name = "snaplex_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
@@ -22,3 +25,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 parking_lot.workspace = true
 image.workspace = true
+tokio-util.workspace = true
+base64.workspace = true
+dirs.workspace = true
+uuid.workspace = true

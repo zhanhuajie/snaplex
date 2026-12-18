@@ -5,6 +5,7 @@ pub mod uia;
 use crate::models::{Result, SelectionEvent, SelectionMethod, SnaplexError, SourceType, TextPayload};
 use filter::{FilterDecision, SelectionBlacklist};
 use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
@@ -17,8 +18,20 @@ pub const SELECTION_BUDGET_MS: u64 = 150;
 pub struct MouseTrigger {
     pub x: i32,
     pub y: i32,
+    pub down_x: i32,
+    pub down_y: i32,
     pub kind: TriggerKind,
     pub dispatched_at: Instant,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectionTrace {
+    pub exe_name: String,
+    pub trigger: String,
+    pub outcome: String,
+    pub detail: String,
+    pub elapsed_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,36 +82,70 @@ pub fn extract_current_selection(
     trigger: MouseTrigger,
     allow_ctrl_c_fallback: bool,
 ) -> Option<SelectionEvent> {
+    extract_current_selection_with_trace(blacklist, trigger, allow_ctrl_c_fallback).0
+}
+
+#[cfg(windows)]
+pub fn extract_current_selection_with_trace(
+    blacklist: &SelectionBlacklist,
+    trigger: MouseTrigger,
+    allow_ctrl_c_fallback: bool,
+) -> (Option<SelectionEvent>, SelectionTrace) {
     let start = Instant::now();
-    let budget = Duration::from_millis(SELECTION_BUDGET_MS);
+    let trigger_label = format!("{:?}", trigger.kind);
+
+    let mk_trace = |exe: String, outcome: &str, detail: String| SelectionTrace {
+        exe_name: exe,
+        trigger: trigger_label.clone(),
+        outcome: outcome.to_string(),
+        detail,
+        elapsed_ms: start.elapsed().as_millis() as u64,
+    };
 
     if filter::is_fullscreen_dnd() {
         tracing::debug!("selection skipped: fullscreen DND active");
-        return None;
+        return (
+            None,
+            mk_trace(String::new(), "blocked_fullscreen", "全屏免打扰模式已激活".into()),
+        );
     }
 
     // Because NativeActionBar uses WS_EX_NOACTIVATE, clicking/dragging on our own action bar
     // keeps GetForegroundWindow() pointing at the external app. Check WindowFromPoint first!
     if trigger.kind != TriggerKind::ManualHotkey && is_point_in_self_process(trigger.x, trigger.y) {
         tracing::debug!("selection skipped: mouse trigger occurred over self process window");
-        return None;
+        return (
+            None,
+            mk_trace("snaplex.exe".into(), "blocked_self", "点击位于 Snaplex 自身窗口内".into()),
+        );
     }
 
-    let fg = filter::get_foreground_window_info()?;
+    let Some(fg) = filter::get_foreground_window_info() else {
+        return (
+            None,
+            mk_trace(String::new(), "no_foreground", "无法获取当前前台窗口".into()),
+        );
+    };
     let decision = blacklist.evaluate(&fg);
     match decision {
         FilterDecision::BlockAll(reason) => {
             tracing::debug!(exe = %fg.exe_name, reason, "selection blocked by filter");
-            return None;
+            return (
+                None,
+                mk_trace(fg.exe_name, "blocked_blacklist", format!("命中安全拦截: {reason}")),
+            );
         }
         FilterDecision::BlockCtrlCOnly | FilterDecision::AllowAll => {}
     }
 
     if trigger.kind == TriggerKind::Drag
-        && filter::is_non_text_chrome_hit(fg.hwnd, trigger.x, trigger.y)
+        && filter::is_non_text_chrome_hit(fg.hwnd, trigger.down_x, trigger.down_y)
     {
-        tracing::debug!(exe = %fg.exe_name, "drag ended on non-text chrome");
-        return None;
+        tracing::debug!(exe = %fg.exe_name, "drag started on non-text chrome");
+        return (
+            None,
+            mk_trace(fg.exe_name, "blocked_chrome", "拖拽起点位于标题栏/边框/滚动条".into()),
+        );
     }
 
     // Small settle delay after mouse-up so target app finalizes selection range.
@@ -106,23 +153,30 @@ pub fn extract_current_selection(
         thread::sleep(Duration::from_millis(18));
     }
 
-    // Stage 1: Windows UI Automation (focused element + ancestors + point fallback)
+    // Stage 1: Windows UI Automation (focused element + bounded ancestors + fast point fallback)
+    let t_uia = Instant::now();
     let cursor_pt = (trigger.kind != TriggerKind::ManualHotkey).then_some((trigger.x, trigger.y));
-    match uia::extract_via_uia_at(cursor_pt) {
+    let uia_res = uia::extract_via_uia_at(cursor_pt);
+    let uia_ms = t_uia.elapsed().as_millis() as u64;
+    match uia_res {
         uia::UiaExtraction::PasswordFieldBlocked => {
             tracing::debug!(exe = %fg.exe_name, "selection skipped: password input");
-            return None;
+            return (
+                None,
+                mk_trace(fg.exe_name, "blocked_password", "密码输入框跳过取词".into()),
+            );
         }
         uia::UiaExtraction::Found {
             text,
             surrounding_sentence,
         } => {
             let elapsed = start.elapsed().as_millis() as u64;
-            return Some(SelectionEvent {
+            let char_count = text.chars().count();
+            let ev = SelectionEvent {
                 payload: TextPayload {
                     text,
                     surrounding_sentence,
-                    source_app: fg.exe_name,
+                    source_app: fg.exe_name.clone(),
                     source_type: SourceType::Selection,
                 },
                 method: SelectionMethod::Uia,
@@ -130,7 +184,15 @@ pub fn extract_current_selection(
                 cursor_y: trigger.y,
                 elapsed_ms: elapsed,
                 clipboard_kept: false,
-            });
+            };
+            return (
+                Some(ev),
+                mk_trace(
+                    fg.exe_name,
+                    "found_uia",
+                    format!("UIA 取词 {char_count} 字 (UIA {uia_ms}ms)"),
+                ),
+            );
         }
         uia::UiaExtraction::Empty | uia::UiaExtraction::Unavailable(_) => {}
     }
@@ -140,25 +202,37 @@ pub fn extract_current_selection(
         && decision == FilterDecision::AllowAll
         && !blacklist.is_terminal(&fg.exe_name);
     if !ctrl_c_allowed {
-        return None;
+        return (
+            None,
+            mk_trace(
+                fg.exe_name,
+                "uia_empty_no_ctrlc",
+                format!("UIA 未取到文本 ({uia_ms}ms)，且禁止模拟 Ctrl+C"),
+            ),
+        );
     }
 
-    let remaining = budget.saturating_sub(start.elapsed());
-    if remaining < Duration::from_millis(20) {
-        return None;
-    }
-
-    match clipboard_fallback::extract_via_safe_ctrl_c(remaining) {
+    match clipboard_fallback::extract_via_safe_ctrl_c(Duration::from_millis(140)) {
         Ok(res) => {
-            let text = res.text?;
-            if text.trim().is_empty() {
-                return None;
-            }
-            Some(SelectionEvent {
+            let Some(text) = res.text.filter(|s| !s.trim().is_empty()) else {
+                return (
+                    None,
+                    mk_trace(
+                        fg.exe_name,
+                        "empty",
+                        format!(
+                            "UIA 空({uia_ms}ms), Safe Ctrl+C {}ms (seq_changed={})",
+                            res.elapsed_ms, res.sequence_changed
+                        ),
+                    ),
+                );
+            };
+            let char_count = text.chars().count();
+            let ev = SelectionEvent {
                 payload: TextPayload {
                     text,
                     surrounding_sentence: None,
-                    source_app: fg.exe_name,
+                    source_app: fg.exe_name.clone(),
                     source_type: SourceType::Selection,
                 },
                 method: SelectionMethod::ClipboardFallback,
@@ -166,11 +240,29 @@ pub fn extract_current_selection(
                 cursor_y: trigger.y,
                 elapsed_ms: start.elapsed().as_millis() as u64,
                 clipboard_kept: false,
-            })
+            };
+            (
+                Some(ev),
+                mk_trace(
+                    fg.exe_name,
+                    "found_ctrl_c",
+                    format!(
+                        "Safe Ctrl+C 取词 {char_count} 字 (UIA {uia_ms}ms + CtrlC {}ms)",
+                        res.elapsed_ms
+                    ),
+                ),
+            )
         }
         Err(e) => {
             tracing::debug!(error = %e, "safe Ctrl+C fallback failed");
-            None
+            (
+                None,
+                mk_trace(
+                    fg.exe_name,
+                    "ctrl_c_error",
+                    format!("UIA 空({uia_ms}ms), Safe Ctrl+C 异常: {e}"),
+                ),
+            )
         }
     }
 }
@@ -255,6 +347,20 @@ impl SelectionMonitor {
         F: Fn(SelectionEvent) + Send + Sync + 'static,
         D: Fn(MouseDismissEvent) + Send + Sync + 'static,
     {
+        Self::start_with_callbacks(blacklist, on_selection, on_dismiss, |_| {})
+    }
+
+    pub fn start_with_callbacks<F, D, T>(
+        blacklist: SelectionBlacklist,
+        on_selection: F,
+        on_dismiss: D,
+        on_trace: T,
+    ) -> Result<Self>
+    where
+        F: Fn(SelectionEvent) + Send + Sync + 'static,
+        D: Fn(MouseDismissEvent) + Send + Sync + 'static,
+        T: Fn(SelectionTrace) + Send + Sync + 'static,
+    {
         use std::sync::atomic::AtomicU32;
         use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
         use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -318,7 +424,9 @@ impl SelectionMonitor {
                         latest = newer;
                     }
                     let bl = worker_bl.read().clone();
-                    if let Some(ev) = extract_current_selection(&bl, latest, true) {
+                    let (ev_opt, trace) = extract_current_selection_with_trace(&bl, latest, true);
+                    on_trace(trace);
+                    if let Some(ev) = ev_opt {
                         on_selection(ev);
                     }
                 }
@@ -368,12 +476,14 @@ impl SelectionMonitor {
                                     } else if msg == WM_LBUTTONUP {
                                         let now = Instant::now();
                                         let mut trigger_kind = None;
+                                        let mut trigger_down = pt;
 
                                         if let Some((dx0, dy0)) = st.down_pos.take() {
                                             let dx = (pt.0 - dx0).abs();
                                             let dy = (pt.1 - dy0).abs();
                                             if dx > 4 || dy > 4 {
                                                 trigger_kind = Some(TriggerKind::Drag);
+                                                trigger_down = (dx0, dy0);
                                                 st.click_count = 0;
                                             } else {
                                                 let within_dbl = st
@@ -412,6 +522,8 @@ impl SelectionMonitor {
                                             let _ = tx.try_send(MouseTrigger {
                                                 x: pt.0,
                                                 y: pt.1,
+                                                down_x: trigger_down.0,
+                                                down_y: trigger_down.1,
                                                 kind,
                                                 dispatched_at: now,
                                             });
@@ -490,12 +602,35 @@ impl SelectionMonitor {
         self.blacklist.clone()
     }
 
+    pub fn update_blacklist(&self, blacklist: SelectionBlacklist) {
+        *self.blacklist.write() = blacklist;
+    }
+
+    /// Extract current selection on demand (for global keyboard selection hotkey).
+    pub fn capture_manual_once(&self, cursor_x: i32, cursor_y: i32) -> Option<SelectionEvent> {
+        let bl = self.blacklist.read().clone();
+        extract_current_selection(
+            &bl,
+            MouseTrigger {
+                x: cursor_x,
+                y: cursor_y,
+                down_x: cursor_x,
+                down_y: cursor_y,
+                kind: TriggerKind::ManualHotkey,
+                dispatched_at: Instant::now(),
+            },
+            true,
+        )
+    }
+
     /// Manually trigger selection capture (e.g. from global keyboard hotkey).
     pub fn trigger_manual(&self, cursor_x: i32, cursor_y: i32) {
         if let Some(tx) = self.trigger_tx.as_ref() {
             let _ = tx.try_send(MouseTrigger {
                 x: cursor_x,
                 y: cursor_y,
+                down_x: cursor_x,
+                down_y: cursor_y,
                 kind: TriggerKind::ManualHotkey,
                 dispatched_at: Instant::now(),
             });
@@ -540,4 +675,87 @@ impl Drop for SelectionMonitor {
             let _ = h.join();
         }
     }
+}
+
+/// Merge PDF/document hard linebreaks (PRD §2.B1):
+/// - Preserves blank lines (paragraph breaks) and list/bullet items
+/// - Rejoins hyphenated English word breaks (`algo-\nrithm` -> `algorithm`)
+/// - Joins English/Latin wrapped lines with a single space and CJK lines directly
+pub fn merge_pdf_hard_linebreaks(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() <= 1 {
+        return text.trim().to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    for raw_line in lines {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            if !out.ends_with("\n\n") && !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            continue;
+        }
+        let is_list = line.starts_with("- ")
+            || line.starts_with("* ")
+            || line.starts_with("• ")
+            || line
+                .split_once(". ")
+                .map(|(num, _)| !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()))
+                .unwrap_or(false);
+
+        if out.is_empty() || out.ends_with("\n\n") {
+            out.push_str(line);
+            continue;
+        }
+        if is_list {
+            out.push('\n');
+            out.push_str(line);
+            continue;
+        }
+        if out.ends_with('-')
+            && out
+                .chars()
+                .rev()
+                .nth(1)
+                .map(|c| c.is_ascii_alphabetic())
+                .unwrap_or(false)
+            && line
+                .chars()
+                .next()
+                .map(|c| c.is_ascii_alphabetic())
+                .unwrap_or(false)
+        {
+            out.pop();
+            out.push_str(line);
+            continue;
+        }
+        let prev_cjk = out
+            .chars()
+            .next_back()
+            .map(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+            .unwrap_or(false);
+        let next_cjk = line
+            .chars()
+            .next()
+            .map(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+            .unwrap_or(false);
+        if !(prev_cjk && next_cjk) {
+            out.push(' ');
+        }
+        out.push_str(line);
+    }
+    out.trim().to_string()
+}
+
+/// Read current physical cursor coordinates (used by manual selection hotkey).
+#[cfg(windows)]
+pub fn current_cursor_pos() -> (i32, i32) {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+    (pt.x, pt.y)
 }

@@ -190,6 +190,8 @@ unsafe fn extract_from_uia_element(
     }
 }
 
+/// Extract selected text via UIA from an element, walking up at most 2 ControlView
+/// ancestors (bounded to avoid spending >100ms in deep Chromium/Electron accessibility trees).
 #[cfg(windows)]
 unsafe fn extract_with_ancestors(
     automation: &windows::Win32::UI::Accessibility::IUIAutomation,
@@ -205,7 +207,7 @@ unsafe fn extract_with_ancestors(
     };
 
     let mut current = start.clone();
-    for _ in 0..4 {
+    for _ in 0..2 {
         let Ok(parent) = walker.GetParentElement(&current) else {
             break;
         };
@@ -217,6 +219,36 @@ unsafe fn extract_with_ancestors(
     UiaExtraction::Empty
 }
 
+#[cfg(windows)]
+fn thread_local_uia() -> std::result::Result<windows::Win32::UI::Accessibility::IUIAutomation, String>
+{
+    use std::cell::RefCell;
+    use windows::core::Interface;
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation, IUIAutomation2};
+
+    thread_local! {
+        static UIA_INSTANCE: RefCell<Option<IUIAutomation>> = const { RefCell::new(None) };
+    }
+
+    UIA_INSTANCE.with(|cell| {
+        if let Some(existing) = cell.borrow().as_ref() {
+            return Ok(existing.clone());
+        }
+        unsafe {
+            let automation: IUIAutomation =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|e| format!("CoCreateInstance UIA: {e}"))?;
+            if let Ok(uia2) = automation.cast::<IUIAutomation2>() {
+                let _ = uia2.SetTransactionTimeout(50);
+                let _ = uia2.SetConnectionTimeout(50);
+            }
+            *cell.borrow_mut() = Some(automation.clone());
+            Ok(automation)
+        }
+    })
+}
+
 /// Extract selected text + surrounding sentence via Windows UI Automation (`IUIAutomationTextPattern`).
 /// Must be called from the dedicated Selection Worker thread (never inside `WH_MOUSE_LL`).
 #[cfg(windows)]
@@ -225,21 +257,20 @@ pub fn extract_via_uia() -> UiaExtraction {
 }
 
 /// Extract selected text via UIA from the focused element (walking up ancestors for Chromium/PDF
-/// containers), falling back to `ElementFromPoint` when a cursor position is provided.
+/// containers), falling back to `ElementFromPoint` when a cursor position is provided and time permits.
 #[cfg(windows)]
 pub fn extract_via_uia_at(cursor_pt: Option<(i32, i32)>) -> UiaExtraction {
+    use std::time::Instant;
     use windows::Win32::Foundation::POINT;
-    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
-    use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
 
+    let t0 = Instant::now();
     unsafe {
         let _com = ComGuard::init_mta();
 
-        let automation: IUIAutomation =
-            match CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) {
-                Ok(a) => a,
-                Err(e) => return UiaExtraction::Unavailable(format!("CoCreateInstance UIA: {e}")),
-            };
+        let automation = match thread_local_uia() {
+            Ok(a) => a,
+            Err(e) => return UiaExtraction::Unavailable(e),
+        };
 
         if let Ok(focused) = automation.GetFocusedElement() {
             match extract_with_ancestors(&automation, &focused) {
@@ -248,9 +279,13 @@ pub fn extract_via_uia_at(cursor_pt: Option<(i32, i32)>) -> UiaExtraction {
             }
         }
 
-        if let Some((x, y)) = cursor_pt {
-            if let Ok(at_pt) = automation.ElementFromPoint(POINT { x, y }) {
-                return extract_with_ancestors(&automation, &at_pt);
+        // Only probe ElementFromPoint if GetFocusedElement was fast (< 45ms),
+        // preserving budget for Safe Ctrl+C fallback in Chromium/Electron apps.
+        if t0.elapsed().as_millis() < 45 {
+            if let Some((x, y)) = cursor_pt {
+                if let Ok(at_pt) = automation.ElementFromPoint(POINT { x, y }) {
+                    return extract_with_ancestors(&automation, &at_pt);
+                }
             }
         }
 
