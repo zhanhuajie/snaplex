@@ -1,0 +1,543 @@
+pub mod clipboard_fallback;
+pub mod filter;
+pub mod uia;
+
+use crate::models::{Result, SelectionEvent, SelectionMethod, SnaplexError, SourceType, TextPayload};
+use filter::{FilterDecision, SelectionBlacklist};
+use parking_lot::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+/// Single selection extraction timeout budget (PRD §2.B0: <= 150ms).
+pub const SELECTION_BUDGET_MS: u64 = 150;
+
+#[derive(Debug, Clone, Copy)]
+pub struct MouseTrigger {
+    pub x: i32,
+    pub y: i32,
+    pub kind: TriggerKind,
+    pub dispatched_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerKind {
+    Drag,
+    DoubleClick,
+    TripleClick,
+    ManualHotkey,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MouseDismissEvent {
+    pub x: i32,
+    pub y: i32,
+    pub is_scroll: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct HookMetrics {
+    pub last_callback_us: u64,
+    pub max_callback_us: u64,
+    pub triggers_dispatched: u64,
+}
+
+#[cfg(windows)]
+fn is_point_in_self_process(x: i32, y: i32) -> bool {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, WindowFromPoint};
+
+    unsafe {
+        let hwnd = WindowFromPoint(POINT { x, y });
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        pid != 0 && pid == std::process::id()
+    }
+}
+
+/// Extract selection from the currently focused foreground window using the two-stage pipeline:
+/// 1. Blacklist + Fullscreen DND + self-window point check + optional chrome hit-test
+/// 2. Windows UIA (`IUIAutomationTextPattern` + `ExpandToEnclosingUnit(Paragraph)` -> sentence + `IsPassword` skip)
+/// 3. Safe `Ctrl+C` fallback (never on terminals/blacklisted apps) within <= 150ms budget
+#[cfg(windows)]
+pub fn extract_current_selection(
+    blacklist: &SelectionBlacklist,
+    trigger: MouseTrigger,
+    allow_ctrl_c_fallback: bool,
+) -> Option<SelectionEvent> {
+    let start = Instant::now();
+    let budget = Duration::from_millis(SELECTION_BUDGET_MS);
+
+    if filter::is_fullscreen_dnd() {
+        tracing::debug!("selection skipped: fullscreen DND active");
+        return None;
+    }
+
+    // Because NativeActionBar uses WS_EX_NOACTIVATE, clicking/dragging on our own action bar
+    // keeps GetForegroundWindow() pointing at the external app. Check WindowFromPoint first!
+    if trigger.kind != TriggerKind::ManualHotkey && is_point_in_self_process(trigger.x, trigger.y) {
+        tracing::debug!("selection skipped: mouse trigger occurred over self process window");
+        return None;
+    }
+
+    let fg = filter::get_foreground_window_info()?;
+    let decision = blacklist.evaluate(&fg);
+    match decision {
+        FilterDecision::BlockAll(reason) => {
+            tracing::debug!(exe = %fg.exe_name, reason, "selection blocked by filter");
+            return None;
+        }
+        FilterDecision::BlockCtrlCOnly | FilterDecision::AllowAll => {}
+    }
+
+    if trigger.kind == TriggerKind::Drag
+        && filter::is_non_text_chrome_hit(fg.hwnd, trigger.x, trigger.y)
+    {
+        tracing::debug!(exe = %fg.exe_name, "drag ended on non-text chrome");
+        return None;
+    }
+
+    // Small settle delay after mouse-up so target app finalizes selection range.
+    if trigger.kind != TriggerKind::ManualHotkey {
+        thread::sleep(Duration::from_millis(18));
+    }
+
+    // Stage 1: Windows UI Automation (focused element + ancestors + point fallback)
+    let cursor_pt = (trigger.kind != TriggerKind::ManualHotkey).then_some((trigger.x, trigger.y));
+    match uia::extract_via_uia_at(cursor_pt) {
+        uia::UiaExtraction::PasswordFieldBlocked => {
+            tracing::debug!(exe = %fg.exe_name, "selection skipped: password input");
+            return None;
+        }
+        uia::UiaExtraction::Found {
+            text,
+            surrounding_sentence,
+        } => {
+            let elapsed = start.elapsed().as_millis() as u64;
+            return Some(SelectionEvent {
+                payload: TextPayload {
+                    text,
+                    surrounding_sentence,
+                    source_app: fg.exe_name,
+                    source_type: SourceType::Selection,
+                },
+                method: SelectionMethod::Uia,
+                cursor_x: trigger.x,
+                cursor_y: trigger.y,
+                elapsed_ms: elapsed,
+                clipboard_kept: false,
+            });
+        }
+        uia::UiaExtraction::Empty | uia::UiaExtraction::Unavailable(_) => {}
+    }
+
+    // Stage 2: Safe Ctrl+C fallback (strictly forbidden for terminals and BlockCtrlCOnly apps!)
+    let ctrl_c_allowed = allow_ctrl_c_fallback
+        && decision == FilterDecision::AllowAll
+        && !blacklist.is_terminal(&fg.exe_name);
+    if !ctrl_c_allowed {
+        return None;
+    }
+
+    let remaining = budget.saturating_sub(start.elapsed());
+    if remaining < Duration::from_millis(20) {
+        return None;
+    }
+
+    match clipboard_fallback::extract_via_safe_ctrl_c(remaining) {
+        Ok(res) => {
+            let text = res.text?;
+            if text.trim().is_empty() {
+                return None;
+            }
+            Some(SelectionEvent {
+                payload: TextPayload {
+                    text,
+                    surrounding_sentence: None,
+                    source_app: fg.exe_name,
+                    source_type: SourceType::Selection,
+                },
+                method: SelectionMethod::ClipboardFallback,
+                cursor_x: trigger.x,
+                cursor_y: trigger.y,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+                clipboard_kept: false,
+            })
+        }
+        Err(e) => {
+            tracing::debug!(error = %e, "safe Ctrl+C fallback failed");
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+pub struct SelectionMonitor {
+    running: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+    blacklist: Arc<RwLock<SelectionBlacklist>>,
+    hook_thread_id: Arc<std::sync::atomic::AtomicU32>,
+    trigger_tx: Option<mpsc::SyncSender<MouseTrigger>>,
+    hook_handle: Option<JoinHandle<()>>,
+    worker_handle: Option<JoinHandle<()>>,
+    dismiss_handle: Option<JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+mod hook_state {
+    use super::{MouseDismissEvent, MouseTrigger};
+    use parking_lot::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::mpsc::SyncSender;
+    use std::time::Instant;
+
+    pub struct GlobalHookState {
+        pub tx: Option<SyncSender<MouseTrigger>>,
+        pub dismiss_tx: Option<SyncSender<MouseDismissEvent>>,
+        pub down_pos: Option<(i32, i32)>,
+        pub last_up_pos: Option<(i32, i32)>,
+        pub last_up_at: Option<Instant>,
+        pub click_count: u8,
+        pub dblclick_ms: u64,
+    }
+
+    pub static STATE: Mutex<GlobalHookState> = Mutex::new(GlobalHookState {
+        tx: None,
+        dismiss_tx: None,
+        down_pos: None,
+        last_up_pos: None,
+        last_up_at: None,
+        click_count: 0,
+        dblclick_ms: 500,
+    });
+
+    pub static PAUSED: AtomicBool = AtomicBool::new(false);
+    pub static LAST_CALLBACK_US: AtomicU64 = AtomicU64::new(0);
+    pub static MAX_CALLBACK_US: AtomicU64 = AtomicU64::new(0);
+    pub static TRIGGERS_DISPATCHED: AtomicU64 = AtomicU64::new(0);
+
+    pub fn record_callback_us(us: u64) {
+        LAST_CALLBACK_US.store(us, Ordering::Relaxed);
+        let mut cur = MAX_CALLBACK_US.load(Ordering::Relaxed);
+        while us > cur {
+            match MAX_CALLBACK_US.compare_exchange_weak(
+                cur,
+                us,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl SelectionMonitor {
+    pub fn start<F>(blacklist: SelectionBlacklist, on_selection: F) -> Result<Self>
+    where
+        F: Fn(SelectionEvent) + Send + Sync + 'static,
+    {
+        Self::start_with_dismiss(blacklist, on_selection, |_| {})
+    }
+
+    pub fn start_with_dismiss<F, D>(
+        blacklist: SelectionBlacklist,
+        on_selection: F,
+        on_dismiss: D,
+    ) -> Result<Self>
+    where
+        F: Fn(SelectionEvent) + Send + Sync + 'static,
+        D: Fn(MouseDismissEvent) + Send + Sync + 'static,
+    {
+        use std::sync::atomic::AtomicU32;
+        use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage,
+            UnhookWindowsHookEx, HHOOK, MSG, MSLLHOOKSTRUCT, WH_MOUSE_LL, WM_LBUTTONDOWN,
+            WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
+        };
+
+        let running = Arc::new(AtomicBool::new(true));
+        let paused = Arc::new(AtomicBool::new(false));
+        let blacklist = Arc::new(RwLock::new(blacklist));
+        let hook_thread_id = Arc::new(AtomicU32::new(0));
+        let (trigger_tx, trigger_rx) = mpsc::sync_channel::<MouseTrigger>(16);
+        let (dismiss_tx, dismiss_rx) = mpsc::sync_channel::<MouseDismissEvent>(32);
+
+        {
+            let mut st = hook_state::STATE.lock();
+            st.tx = Some(trigger_tx.clone());
+            st.dismiss_tx = Some(dismiss_tx);
+            st.down_pos = None;
+            st.last_up_pos = None;
+            st.last_up_at = None;
+            st.click_count = 0;
+            st.dblclick_ms = unsafe { GetDoubleClickTime().max(250) as u64 };
+        }
+        hook_state::PAUSED.store(false, Ordering::SeqCst);
+
+        // Lightweight dismiss dispatcher thread (off the WH_MOUSE_LL hook thread)
+        let dismiss_running = running.clone();
+        let dismiss_handle = thread::Builder::new()
+            .name("snaplex-dismiss-worker".into())
+            .spawn(move || {
+                while dismiss_running.load(Ordering::Relaxed) {
+                    let Ok(ev) = dismiss_rx.recv_timeout(Duration::from_millis(200)) else {
+                        continue;
+                    };
+                    on_dismiss(ev);
+                }
+            })
+            .map_err(|e| SnaplexError::Selection(format!("spawn dismiss thread: {e}")))?;
+
+        // Worker thread: processes mouse triggers off the hook thread (<=150ms budget).
+        let worker_running = running.clone();
+        let worker_paused = paused.clone();
+        let worker_bl = blacklist.clone();
+        let worker_handle = thread::Builder::new()
+            .name("snaplex-selection-worker".into())
+            .spawn(move || {
+                while worker_running.load(Ordering::Relaxed) {
+                    let Ok(trigger) = trigger_rx.recv_timeout(Duration::from_millis(200)) else {
+                        continue;
+                    };
+                    if worker_paused.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    // Drain stale triggers if any queued up so we only process the newest one.
+                    let mut latest = trigger;
+                    while let Ok(newer) = trigger_rx.try_recv() {
+                        latest = newer;
+                    }
+                    let bl = worker_bl.read().clone();
+                    if let Some(ev) = extract_current_selection(&bl, latest, true) {
+                        on_selection(ev);
+                    }
+                }
+            })
+            .map_err(|e| SnaplexError::Selection(format!("spawn worker thread: {e}")))?;
+
+        // Dedicated WH_MOUSE_LL thread with message pump.
+        let hook_running = running.clone();
+        let tid_store = hook_thread_id.clone();
+        let (ready_tx, ready_rx) = mpsc::channel::<std::result::Result<(), String>>();
+
+        let hook_handle = thread::Builder::new()
+            .name("snaplex-mouse-hook".into())
+            .spawn(move || {
+                unsafe extern "system" fn ll_mouse_proc(
+                    n_code: i32,
+                    w_param: WPARAM,
+                    l_param: LPARAM,
+                ) -> LRESULT {
+                    let cb_start = Instant::now();
+                    if n_code >= 0 {
+                        let msg = w_param.0 as u32;
+                        let is_dismiss_click = matches!(
+                            msg,
+                            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN
+                        );
+                        let is_scroll = matches!(msg, WM_MOUSEWHEEL | WM_MOUSEHWHEEL);
+                        let is_selection_msg = msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP;
+
+                        if is_dismiss_click || is_scroll || is_selection_msg {
+                            let info = &*(l_param.0 as *const MSLLHOOKSTRUCT);
+                            let pt = (info.pt.x, info.pt.y);
+                            if let Some(mut st) = hook_state::STATE.try_lock() {
+                                if is_dismiss_click || is_scroll {
+                                    if let Some(dtx) = st.dismiss_tx.as_ref() {
+                                        let _ = dtx.try_send(MouseDismissEvent {
+                                            x: pt.0,
+                                            y: pt.1,
+                                            is_scroll,
+                                        });
+                                    }
+                                }
+
+                                if !hook_state::PAUSED.load(Ordering::Relaxed) && is_selection_msg {
+                                    if msg == WM_LBUTTONDOWN {
+                                        st.down_pos = Some(pt);
+                                    } else if msg == WM_LBUTTONUP {
+                                        let now = Instant::now();
+                                        let mut trigger_kind = None;
+
+                                        if let Some((dx0, dy0)) = st.down_pos.take() {
+                                            let dx = (pt.0 - dx0).abs();
+                                            let dy = (pt.1 - dy0).abs();
+                                            if dx > 4 || dy > 4 {
+                                                trigger_kind = Some(TriggerKind::Drag);
+                                                st.click_count = 0;
+                                            } else {
+                                                let within_dbl = st
+                                                    .last_up_at
+                                                    .map(|t| {
+                                                        now.duration_since(t).as_millis() as u64
+                                                            <= st.dblclick_ms
+                                                    })
+                                                    .unwrap_or(false)
+                                                    && st
+                                                        .last_up_pos
+                                                        .map(|(lx, ly)| {
+                                                            (pt.0 - lx).abs() <= 6
+                                                                && (pt.1 - ly).abs() <= 6
+                                                        })
+                                                        .unwrap_or(false);
+                                                if within_dbl {
+                                                    st.click_count =
+                                                        st.click_count.saturating_add(1);
+                                                } else {
+                                                    st.click_count = 1;
+                                                }
+                                                if st.click_count == 2 {
+                                                    trigger_kind = Some(TriggerKind::DoubleClick);
+                                                } else if st.click_count >= 3 {
+                                                    trigger_kind = Some(TriggerKind::TripleClick);
+                                                    st.click_count = 0;
+                                                }
+                                            }
+                                        }
+                                        st.last_up_pos = Some(pt);
+                                        st.last_up_at = Some(now);
+
+                                        if let (Some(kind), Some(tx)) = (trigger_kind, st.tx.as_ref())
+                                        {
+                                            let _ = tx.try_send(MouseTrigger {
+                                                x: pt.0,
+                                                y: pt.1,
+                                                kind,
+                                                dispatched_at: now,
+                                            });
+                                            hook_state::TRIGGERS_DISPATCHED
+                                                .fetch_add(1, Ordering::Relaxed);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    hook_state::record_callback_us(cb_start.elapsed().as_micros() as u64);
+                    CallNextHookEx(Some(HHOOK::default()), n_code, w_param, l_param)
+                }
+
+                unsafe {
+                    let tid = GetCurrentThreadId();
+                    tid_store.store(tid, Ordering::SeqCst);
+                    let hook = match SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), None, 0) {
+                        Ok(h) => h,
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(format!("SetWindowsHookExW failed: {e}")));
+                            return;
+                        }
+                    };
+                    let _ = ready_tx.send(Ok(()));
+
+                    let mut msg = MSG::default();
+                    while hook_running.load(Ordering::Relaxed)
+                        && GetMessageW(&mut msg, None, 0, 0).0 > 0
+                    {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    let _ = UnhookWindowsHookEx(hook);
+                }
+            })
+            .map_err(|e| SnaplexError::Selection(format!("spawn hook thread: {e}")))?;
+
+        let monitor = Self {
+            running,
+            paused,
+            blacklist,
+            hook_thread_id,
+            trigger_tx: Some(trigger_tx),
+            hook_handle: Some(hook_handle),
+            worker_handle: Some(worker_handle),
+            dismiss_handle: Some(dismiss_handle),
+        };
+
+        match ready_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(Ok(())) => Ok(monitor),
+            Ok(Err(err)) => {
+                drop(monitor);
+                Err(SnaplexError::Selection(err))
+            }
+            Err(_) => {
+                drop(monitor);
+                Err(SnaplexError::Selection(
+                    "mouse hook thread startup timed out".into(),
+                ))
+            }
+        }
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::SeqCst);
+        hook_state::PAUSED.store(paused, Ordering::SeqCst);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    pub fn blacklist(&self) -> Arc<RwLock<SelectionBlacklist>> {
+        self.blacklist.clone()
+    }
+
+    /// Manually trigger selection capture (e.g. from global keyboard hotkey).
+    pub fn trigger_manual(&self, cursor_x: i32, cursor_y: i32) {
+        if let Some(tx) = self.trigger_tx.as_ref() {
+            let _ = tx.try_send(MouseTrigger {
+                x: cursor_x,
+                y: cursor_y,
+                kind: TriggerKind::ManualHotkey,
+                dispatched_at: Instant::now(),
+            });
+        }
+    }
+
+    pub fn metrics() -> HookMetrics {
+        HookMetrics {
+            last_callback_us: hook_state::LAST_CALLBACK_US.load(Ordering::Relaxed),
+            max_callback_us: hook_state::MAX_CALLBACK_US.load(Ordering::Relaxed),
+            triggers_dispatched: hook_state::TRIGGERS_DISPATCHED.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SelectionMonitor {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+
+        self.running.store(false, Ordering::SeqCst);
+        self.trigger_tx.take();
+        {
+            let mut st = hook_state::STATE.lock();
+            st.tx = None;
+            st.dismiss_tx = None;
+        }
+        let tid = self.hook_thread_id.load(Ordering::SeqCst);
+        if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+        if let Some(h) = self.hook_handle.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.worker_handle.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.dismiss_handle.take() {
+            let _ = h.join();
+        }
+    }
+}
