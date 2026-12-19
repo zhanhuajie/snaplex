@@ -1,0 +1,9 @@
+{
+  "bundle": {
+    "resources": {
+      "../models/ppocrv5/ch_PP-OCRv5_det_mobile.onnx": "models/ppocrv5/ch_PP-OCRv5_det_mobile.onnx",
+      "../models/ppocrv5/ch_ppocr_mobile_v2.0_cls_mobile.onnx": "models/ppocrv5/ch_ppocr_mobile_v2.0_cls_mobile.onnx",
+      "../models/ppocrv5/ch_PP-OCRv5_rec_mobile.onnx": "models/ppocrv5/ch_PP-OCRv5_rec_mobile.onnx"
+    }
+  }
+}
