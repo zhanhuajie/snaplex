@@ -302,43 +302,6 @@ fn parse_yandex_cbir_json(raw: &str) -> std::result::Result<(String, Option<Stri
     Ok((results_url, orig_url))
 }
 
-async fn upload_google_lens_direct(
-    png_bytes: &[u8],
-    proxy: &ProxyConfig,
-) -> std::result::Result<String, String> {
-    let client = build_image_search_client(proxy, false)?;
-    let boundary = format!("----SnaplexBoundary{}", uuid::Uuid::new_v4().simple());
-    let body = build_multipart_body(
-        &boundary,
-        &[],
-        Some(("encoded_image", "screenshot.png", "image/png", png_bytes)),
-    );
-    let resp = client
-        .post("https://lens.google.com/v3/upload")
-        .header(
-            reqwest::header::CONTENT_TYPE,
-            format!("multipart/form-data; boundary={boundary}"),
-        )
-        .body(body)
-        .send()
-        .await
-        .map_err(|e| format!("Google Lens 直传失败: {e}"))?;
-
-    if !resp.status().is_redirection() {
-        return Err(format!("Google Lens 返回 HTTP {}", resp.status().as_u16()));
-    }
-    let loc = resp
-        .headers()
-        .get(reqwest::header::LOCATION)
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| "Google Lens 未返回 Location 跳转头".to_string())?;
-    let url = resolve_location_url("https://lens.google.com", loc);
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err("Google Lens 返回的跳转地址无效".into());
-    }
-    Ok(url)
-}
-
 async fn upload_bing_sbi_direct(
     png_bytes: &[u8],
     proxy: &ProxyConfig,
@@ -446,14 +409,6 @@ pub async fn perform_reverse_image_search(
     }
 
     match engine {
-        ImageSearchEngine::GoogleLens => match upload_google_lens_direct(png_bytes, proxy).await {
-            Ok(url) => Ok(url),
-            Err(err) => {
-                tracing::warn!(error = %err, "Google Lens direct upload failed; falling back to CDN URL");
-                let public_img_url = upload_temp_image_for_search(png_bytes, proxy).await?;
-                build_image_search_url(engine, custom_template, &public_img_url)
-            }
-        },
         ImageSearchEngine::Bing => {
             let (results_url, _) = upload_bing_sbi_direct(png_bytes, proxy).await?;
             Ok(results_url)
@@ -462,10 +417,13 @@ pub async fn perform_reverse_image_search(
             let (results_url, _) = upload_yandex_cbir_direct(png_bytes, proxy).await?;
             Ok(results_url)
         }
-        ImageSearchEngine::Baidu
+        ImageSearchEngine::GoogleLens
+        | ImageSearchEngine::Baidu
         | ImageSearchEngine::Saucenao
         | ImageSearchEngine::Tineye
         | ImageSearchEngine::Custom => {
+            // Google Lens requires the browser itself to hit `uploadbyurl` so it receives
+            // Google's session cookie bound to `lsessionid`/`gsessionid`.
             let public_img_url = upload_temp_image_for_search(png_bytes, proxy).await?;
             build_image_search_url(engine, custom_template, &public_img_url)
         }

@@ -108,9 +108,7 @@ pub struct AskAiSessionState {
 }
 
 fn session_has_content(s: &AskAiSessionState) -> bool {
-    !s.turns.is_empty()
-        || !s.selected_text.as_deref().unwrap_or("").trim().is_empty()
-        || !s.image_data_url.as_deref().unwrap_or("").trim().is_empty()
+    s.turns.iter().any(|t| !t.content.trim().is_empty())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -281,6 +279,7 @@ impl AppState {
             .and_then(|raw| serde_json::from_str::<AskAiSessionsDisk>(&raw).ok())
             .map(|disk| {
                 let mut hist = disk.history;
+                hist.retain(session_has_content);
                 if hist.len() > MAX_ASK_AI_HISTORY {
                     hist.truncate(MAX_ASK_AI_HISTORY);
                 }
@@ -372,7 +371,8 @@ impl AppState {
 
     pub fn persist_ask_ai_sessions(&self) {
         let active = self.ask_ai_session.lock().clone();
-        let history = self.ask_ai_history.lock().clone();
+        let mut history = self.ask_ai_history.lock().clone();
+        history.retain(session_has_content);
         let disk = AskAiSessionsDisk { active, history };
         let Ok(json) = serde_json::to_string_pretty(&disk) else {
             return;
@@ -624,7 +624,7 @@ impl AppState {
             }
         }
         for item in history {
-            if seen.insert(item.session_id.clone()) {
+            if session_has_content(&item) && seen.insert(item.session_id.clone()) {
                 out.push(item);
             }
         }

@@ -736,19 +736,17 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
   };
 
   const sidebarSessions = useMemo(() => {
+    const hasMessages = (item: AskAiSessionState) =>
+      item.turns.some((t) => t.content.trim().length > 0);
     const seen = new Set<string>();
     const list: AskAiSessionState[] = [];
-    if (session.sessionId) {
+    if (session.sessionId && hasMessages(session)) {
       seen.add(session.sessionId);
       list.push(session);
     }
     for (const item of historyList) {
       if (!item.sessionId || seen.has(item.sessionId)) continue;
-      const hasContent =
-        item.turns.length > 0 ||
-        (typeof item.selectedText === "string" && item.selectedText.trim().length > 0) ||
-        (typeof item.imageDataUrl === "string" && item.imageDataUrl.trim().length > 0);
-      if (!hasContent) continue;
+      if (!hasMessages(item)) continue;
       seen.add(item.sessionId);
       list.push(item);
     }
@@ -806,6 +804,11 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
           </div>
 
           <div className="flex-1 space-y-0.5 overflow-y-auto px-2 pb-2">
+            {sidebarSessions.length === 0 && (
+              <div className="px-2 py-6 text-center text-xs text-muted-foreground">
+                暂无历史会话
+              </div>
+            )}
             {sidebarSessions.map((item) => {
               const isActive = item.sessionId === session.sessionId;
               const title = deriveSessionTitle(item);

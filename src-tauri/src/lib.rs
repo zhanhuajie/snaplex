@@ -1168,22 +1168,43 @@ mod tests {
         let s1 = state.start_selection_ask_ai_session(p1, false);
         assert_eq!(s1.selected_text.as_deref(), Some("first selection"));
 
-        // Second call must NOT deadlock even when a previous non-empty session exists!
+        // Starting s2 when s1 has NO sent messages must NOT archive s1 into history or deadlock.
         let p2 = snaplex_core::models::TextPayload {
             text: "second selection".into(),
             surrounding_sentence: None,
             source_app: "Code.exe".into(),
             source_type: snaplex_core::models::SourceType::ScreenshotOcr,
         };
-        let s2 = state.start_selection_ask_ai_session(p2, true);
+        let mut s2 = state.start_selection_ask_ai_session(p2, true);
         assert_ne!(s1.session_id, s2.session_id);
         assert_eq!(s2.selected_text.as_deref(), Some("second selection"));
+        assert!(
+            state.ask_ai_history.lock().is_empty(),
+            "sessions without sent messages must not appear in history"
+        );
+
+        // Once s2 has a sent message, starting s3 must archive s2 without deadlocking.
+        s2.turns.push(snaplex_core::ai::AskAiTurn {
+            role: "user".into(),
+            content: "explain this".into(),
+            sources: Vec::new(),
+        });
+        state.save_ask_ai_session_state(s2.clone());
+
+        let p3 = snaplex_core::models::TextPayload {
+            text: "third selection".into(),
+            surrounding_sentence: None,
+            source_app: "Code.exe".into(),
+            source_type: snaplex_core::models::SourceType::Selection,
+        };
+        let s3 = state.start_selection_ask_ai_session(p3, true);
+        assert_ne!(s2.session_id, s3.session_id);
         assert_eq!(
             state.quick_ask_ai_session_id.lock().as_deref(),
-            Some(s2.session_id.as_str())
+            Some(s3.session_id.as_str())
         );
         assert_eq!(state.ask_ai_history.lock().len(), 1);
-        assert_eq!(state.ask_ai_history.lock()[0].session_id, s1.session_id);
+        assert_eq!(state.ask_ai_history.lock()[0].session_id, s2.session_id);
         assert!(data_dir.join("ask_ai_sessions.json").exists());
 
         state.shutdown();
