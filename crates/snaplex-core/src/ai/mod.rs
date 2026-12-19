@@ -25,9 +25,11 @@ pub use prompts::{
 };
 pub use web_search::{
     deepseek_native_search_tools, deepseek_tools_fetch_url, deepseek_tools_search_url,
-    execute_read_url, execute_web_search, format_fetch_result_for_tool,
-    format_search_results_for_tool, is_deepseek_official_url, openai_web_search_tools,
-    WebFetchResult, WebSearchBackend, WebSearchResultItem, WebSearchSource,
+    dsml_prefix_guard_len, execute_read_url, execute_web_search, find_dsml_start,
+    format_fetch_result_for_tool, format_search_results_for_tool, is_deepseek_official_url,
+    is_search_tracker_url, normalize_source_dedup_key, openai_web_search_tools,
+    parse_dsml_tool_calls, strip_dsml_markup, unwrap_search_redirect_url, WebFetchResult,
+    WebSearchBackend, WebSearchResultItem, WebSearchSource,
 };
 pub use search::{
     build_search_url, clean_search_query, open_url_in_default_browser, percent_encode_query,

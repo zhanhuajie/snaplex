@@ -221,6 +221,7 @@ pub struct AiEndpointConfig {
     pub max_tokens: Option<u32>,
     pub reasoning_param: Option<ReasoningRequestParam>,
     pub tools: Option<Vec<Value>>,
+    pub tool_choice: Option<Value>,
     pub proxy: ProxyConfig,
     pub session_id: Option<String>,
 }
@@ -1049,6 +1050,9 @@ where
     if let Some(ref tools) = cfg.tools {
         if !tools.is_empty() {
             body["tools"] = json!(tools);
+            if let Some(ref tc) = cfg.tool_choice {
+                body["tool_choice"] = tc.clone();
+            }
         }
     }
 
@@ -1491,6 +1495,7 @@ mod tests {
             max_tokens: None,
             reasoning_param: None,
             tools: None,
+            tool_choice: None,
             proxy: ProxyConfig {
                 mode: ProxyMode::None,
                 url: String::new(),
@@ -1632,6 +1637,7 @@ mod tests {
             max_tokens: None,
             reasoning_param: None,
             tools: None,
+            tool_choice: None,
             proxy: ProxyConfig {
                 mode: ProxyMode::None,
                 url: String::new(),
@@ -2081,6 +2087,7 @@ mod tests {
             max_tokens: None,
             reasoning_param: Some(ReasoningRequestParam::Effort("low".into())),
             tools: None,
+            tool_choice: None,
             proxy: proxy.clone(),
             session_id: None,
         })
@@ -2097,6 +2104,7 @@ mod tests {
             max_tokens: None,
             reasoning_param: Some(ReasoningRequestParam::ThinkingDisabled),
             tools: None,
+            tool_choice: None,
             proxy,
             session_id: None,
         })
@@ -2141,6 +2149,7 @@ mod tests {
             max_tokens: None,
             reasoning_param: None,
             tools: Some(crate::ai::web_search::openai_web_search_tools()),
+            tool_choice: None,
             proxy: ProxyConfig {
                 mode: ProxyMode::None,
                 url: String::new(),

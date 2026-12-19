@@ -487,6 +487,7 @@ impl AppState {
             max_tokens: None,
             reasoning_param,
             tools: None,
+            tool_choice: None,
             proxy: cfg.proxy,
             session_id: None,
         })

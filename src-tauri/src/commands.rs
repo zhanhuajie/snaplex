@@ -8,14 +8,15 @@ use crate::state::{
 use snaplex_core::ai::{
     build_ask_ai_messages_with_search, build_intensive_messages, build_quick_translate_messages,
     build_vlm_ocr_messages, build_vlm_translate_messages, builtin_provider_presets,
-    deepseek_native_search_tools, encode_bgra_for_vlm, execute_read_url, execute_web_search,
-    fetch_provider_models as core_fetch_provider_models, format_fetch_result_for_tool,
-    format_search_results_for_tool, is_deepseek_official_url, merge_capabilities,
-    open_url_in_default_browser, openai_web_search_tools, refresh_models_dev_catalog,
-    resolve_intensive_mode, stream_chat_completion, test_provider_connection as core_test_provider,
-    AiError, AiErrorKind, AskAiTurn, ChatMessage, ConnectionTestResult, FetchModelsResult,
-    IntensiveMode, ModelCapabilities, ProviderPreset, StreamChunk, StreamCompletionResult,
-    WebSearchSource,
+    deepseek_native_search_tools, dsml_prefix_guard_len, encode_bgra_for_vlm, execute_read_url,
+    execute_web_search, fetch_provider_models as core_fetch_provider_models, find_dsml_start,
+    format_fetch_result_for_tool, format_search_results_for_tool, is_deepseek_official_url,
+    is_search_tracker_url, merge_capabilities, normalize_source_dedup_key,
+    open_url_in_default_browser, openai_web_search_tools, parse_dsml_tool_calls,
+    refresh_models_dev_catalog, resolve_intensive_mode, stream_chat_completion, strip_dsml_markup,
+    test_provider_connection as core_test_provider, AiError, AiErrorKind, AskAiTurn, ChatMessage,
+    ConnectionTestResult, FetchModelsResult, IntensiveMode, ModelCapabilities, ProviderPreset,
+    StreamChunk, StreamCompletionResult, WebSearchSource,
 };
 use std::collections::HashMap;
 use snaplex_core::capture::clipboard::{write_clipboard_unicode_text, write_image_dual_format};
@@ -656,18 +657,122 @@ fn send_stream_chunk(channel: &Channel<AiStreamEvent>, request_id: &str, chunk: 
     let _ = channel.send(ev);
 }
 
-fn push_unique_source(list: &mut Vec<WebSearchSource>, src: WebSearchSource) {
-    let key = src.url.trim().to_ascii_lowercase();
-    if key.is_empty() || list.len() >= 8 {
+fn push_unique_source(
+    list: &mut Vec<WebSearchSource>,
+    src: WebSearchSource,
+    max_items: usize,
+    prioritize: bool,
+) {
+    let raw_url = src.url.trim();
+    if raw_url.is_empty() || is_search_tracker_url(raw_url) {
         return;
     }
-    if list
-        .iter()
-        .any(|existing| existing.url.trim().eq_ignore_ascii_case(&key))
-    {
+    let (canon_url, host) = normalize_source_dedup_key(raw_url);
+    let norm_title = src.title.trim().to_ascii_lowercase();
+    let is_dup = list.iter().any(|existing| {
+        let (ex_canon, ex_host) = normalize_source_dedup_key(&existing.url);
+        if ex_canon == canon_url {
+            return true;
+        }
+        !norm_title.is_empty()
+            && !host.is_empty()
+            && ex_host == host
+            && existing.title.trim().to_ascii_lowercase() == norm_title
+    });
+    if is_dup {
+        return;
+    }
+    if list.len() >= max_items {
+        if prioritize && !list.is_empty() {
+            let last = list.len() - 1;
+            list[last] = src;
+        }
         return;
     }
     list.push(src);
+}
+
+#[derive(Default)]
+struct DsmlStreamFilter {
+    pending: String,
+    suppressing: bool,
+}
+
+impl DsmlStreamFilter {
+    fn push_chunk(
+        &mut self,
+        channel: &Channel<AiStreamEvent>,
+        request_id: &str,
+        chunk: StreamChunk<'_>,
+    ) {
+        match chunk {
+            StreamChunk::Content(delta) => {
+                if self.suppressing {
+                    return;
+                }
+                self.pending.push_str(delta);
+                if let Some(pos) = find_dsml_start(&self.pending) {
+                    if pos > 0 {
+                        let safe = self.pending[..pos].to_string();
+                        if !safe.is_empty() {
+                            let _ = channel.send(AiStreamEvent::Delta {
+                                request_id: request_id.to_string(),
+                                delta: safe,
+                            });
+                        }
+                    }
+                    self.pending.clear();
+                    self.suppressing = true;
+                    let _ = channel.send(AiStreamEvent::ToolStatus {
+                        request_id: request_id.to_string(),
+                        message: "正在处理联网检索...".to_string(),
+                    });
+                    return;
+                }
+                let guard = dsml_prefix_guard_len(&self.pending);
+                let mut safe_len = self.pending.len().saturating_sub(guard);
+                while safe_len > 0 && !self.pending.is_char_boundary(safe_len) {
+                    safe_len -= 1;
+                }
+                if safe_len > 0 {
+                    let emit = self.pending[..safe_len].to_string();
+                    self.pending.drain(..safe_len);
+                    let _ = channel.send(AiStreamEvent::Delta {
+                        request_id: request_id.to_string(),
+                        delta: emit,
+                    });
+                }
+            }
+            other => send_stream_chunk(channel, request_id, other),
+        }
+    }
+
+    fn flush(&mut self, channel: &Channel<AiStreamEvent>, request_id: &str) {
+        if !self.suppressing && !self.pending.is_empty() {
+            let emit = std::mem::take(&mut self.pending);
+            let _ = channel.send(AiStreamEvent::Delta {
+                request_id: request_id.to_string(),
+                delta: emit,
+            });
+        } else {
+            self.pending.clear();
+        }
+    }
+}
+
+fn append_tool_note(notes: &mut Vec<String>, total_chars: &mut usize, note: String) {
+    const MAX_TOTAL_CHARS: usize = 16_000;
+    if *total_chars >= MAX_TOTAL_CHARS {
+        return;
+    }
+    let remaining = MAX_TOTAL_CHARS - *total_chars;
+    let clipped: String = if note.chars().count() > remaining {
+        note.chars().take(remaining).collect()
+    } else {
+        note
+    };
+    *total_chars += clipped.chars().count();
+    notes.push(clipped);
 }
 
 fn display_host_or_url(raw: &str) -> String {
@@ -1014,17 +1119,26 @@ pub async fn start_ask_ai_stream(
     // Path A: Active Ask AI provider is DeepSeek official API -> try native server-side web search first.
     if is_deepseek_official_url(&endpoint.base_url) {
         endpoint.tools = Some(deepseek_native_search_tools());
+        endpoint.tool_choice = None;
+        let filter = std::sync::Arc::new(std::sync::Mutex::new(DsmlStreamFilter::default()));
+        let filter_cb = filter.clone();
         let req_id_delta = request_id.clone();
         let ch_delta = channel.clone();
         let res = stream_chat_completion(&endpoint, &msgs, cancel_token.clone(), move |chunk| {
-            send_stream_chunk(&ch_delta, &req_id_delta, chunk);
+            if let Ok(mut f) = filter_cb.lock() {
+                f.push_chunk(&ch_delta, &req_id_delta, chunk);
+            }
         })
         .await;
 
         match res {
             Ok(out) => {
+                if let Ok(mut f) = filter.lock() {
+                    f.flush(&channel, &request_id);
+                }
+                let clean_content = strip_dsml_markup(&out.content);
                 state.finish_stream(&request_id);
-                if out.content.trim().is_empty() {
+                if clean_content.trim().is_empty() {
                     tracing::warn!(
                         model = %endpoint.model,
                         finish_reason = ?out.finish_reason,
@@ -1039,13 +1153,13 @@ pub async fn start_ask_ai_stream(
                     if out.finish_reason.as_deref() == Some("length") {
                         tracing::warn!(
                             model = %endpoint.model,
-                            content_chars = out.content.chars().count(),
+                            content_chars = clean_content.chars().count(),
                             "ask ai stream truncated by length limit"
                         );
                     }
                     let _ = channel.send(AiStreamEvent::Done {
                         request_id,
-                        full_text: out.content,
+                        full_text: clean_content,
                         elapsed_ms: t0.elapsed().as_millis() as u64,
                         from_cache: false,
                         finish_reason: out.finish_reason,
@@ -1074,9 +1188,14 @@ pub async fn start_ask_ai_stream(
     }
 
     // Path B: OpenAI-compatible function tool loop backed by DeepSeek Search API (or keyless fallback).
-    const MAX_TOOL_ROUNDS: usize = 4;
+    const MAX_TOOL_ROUNDS: usize = 6;
+    const MAX_SOURCE_ITEMS: usize = 10;
     let mut collected_sources: Vec<WebSearchSource> = Vec::new();
     let mut tools_enabled = true;
+    let mut used_any_tool = false;
+    let mut synthesis_note_appended = false;
+    let mut tool_notes: Vec<String> = Vec::new();
+    let mut tool_notes_chars = 0usize;
 
     for round in 0..=MAX_TOOL_ROUNDS {
         if cancel_token.is_cancelled() {
@@ -1089,12 +1208,31 @@ pub async fn start_ask_ai_stream(
         }
 
         let allow_tools = tools_enabled && round < MAX_TOOL_ROUNDS;
-        endpoint.tools = allow_tools.then(openai_web_search_tools);
+        if allow_tools {
+            endpoint.tools = Some(openai_web_search_tools());
+            endpoint.tool_choice = None;
+        } else if tools_enabled && used_any_tool {
+            if !synthesis_note_appended {
+                if let Some(last_tool) = msgs.iter_mut().rev().find(|m| m.role == "tool") {
+                    last_tool.append_text("\n\n[系统提示：本轮联网检索次数已达上限，请勿再调用任何工具，直接根据以上已收集的信息用中文 Markdown 给出完整、结构化的最终回答。]");
+                }
+                synthesis_note_appended = true;
+            }
+            endpoint.tools = Some(openai_web_search_tools());
+            endpoint.tool_choice = Some(serde_json::json!("none"));
+        } else {
+            endpoint.tools = None;
+            endpoint.tool_choice = None;
+        }
 
+        let filter = std::sync::Arc::new(std::sync::Mutex::new(DsmlStreamFilter::default()));
+        let filter_cb = filter.clone();
         let req_id_delta = request_id.clone();
         let ch_delta = channel.clone();
         let res = stream_chat_completion(&endpoint, &msgs, cancel_token.clone(), move |chunk| {
-            send_stream_chunk(&ch_delta, &req_id_delta, chunk);
+            if let Ok(mut f) = filter_cb.lock() {
+                f.push_chunk(&ch_delta, &req_id_delta, chunk);
+            }
         })
         .await;
 
@@ -1110,6 +1248,47 @@ pub async fn start_ask_ai_stream(
                 tools_enabled = false;
                 continue;
             }
+            Err(err)
+                if !allow_tools
+                    && endpoint.tool_choice.is_some()
+                    && matches!(err.status_code, Some(400) | Some(422)) =>
+            {
+                tracing::warn!(
+                    model = %endpoint.model,
+                    status = ?err.status_code,
+                    error = %err.message,
+                    "model/gateway rejected tool_choice=none; retrying final synthesis without tools"
+                );
+                endpoint.tools = None;
+                endpoint.tool_choice = None;
+                let retry_filter =
+                    std::sync::Arc::new(std::sync::Mutex::new(DsmlStreamFilter::default()));
+                let retry_filter_cb = retry_filter.clone();
+                let req_id_retry = request_id.clone();
+                let ch_retry = channel.clone();
+                match stream_chat_completion(&endpoint, &msgs, cancel_token.clone(), move |chunk| {
+                    if let Ok(mut f) = retry_filter_cb.lock() {
+                        f.push_chunk(&ch_retry, &req_id_retry, chunk);
+                    }
+                })
+                .await
+                {
+                    Ok(retry_out) => {
+                        if let Ok(mut f) = retry_filter.lock() {
+                            f.flush(&channel, &request_id);
+                        }
+                        retry_out
+                    }
+                    Err(retry_err) => {
+                        state.finish_stream(&request_id);
+                        let _ = channel.send(AiStreamEvent::Error {
+                            request_id,
+                            error: retry_err,
+                        });
+                        return Ok(());
+                    }
+                }
+            }
             Err(err) => {
                 state.finish_stream(&request_id);
                 let _ = channel.send(AiStreamEvent::Error {
@@ -1121,18 +1300,30 @@ pub async fn start_ask_ai_stream(
         };
 
         for cite in out.citations.iter().cloned() {
-            push_unique_source(&mut collected_sources, cite);
+            push_unique_source(&mut collected_sources, cite, MAX_SOURCE_ITEMS, false);
         }
 
-        if allow_tools && !out.tool_calls.is_empty() {
+        let (clean_content, dsml_calls) = if out.tool_calls.is_empty() {
+            parse_dsml_tool_calls(&out.content)
+        } else {
+            (strip_dsml_markup(&out.content), Vec::new())
+        };
+        let effective_calls = if !out.tool_calls.is_empty() {
+            out.tool_calls.clone()
+        } else {
+            dsml_calls
+        };
+
+        if allow_tools && !effective_calls.is_empty() {
+            used_any_tool = true;
             let reasoning_opt = (!out.reasoning.is_empty()).then_some(out.reasoning);
             msgs.push(ChatMessage::assistant_tool_calls(
-                out.content,
+                clean_content,
                 reasoning_opt,
-                out.tool_calls.clone(),
+                effective_calls.clone(),
             ));
 
-            for tc in &out.tool_calls {
+            for tc in &effective_calls {
                 if cancel_token.is_cancelled() {
                     state.finish_stream(&request_id);
                     let _ = channel.send(AiStreamEvent::Error {
@@ -1177,7 +1368,7 @@ pub async fn start_ask_ai_stream(
                         .await
                         {
                             Ok(items) => {
-                                for item in &items {
+                                for item in items.iter().take(4) {
                                     push_unique_source(
                                         &mut collected_sources,
                                         WebSearchSource {
@@ -1186,9 +1377,17 @@ pub async fn start_ask_ai_stream(
                                             snippet: (!item.snippet.is_empty())
                                                 .then(|| item.snippet.clone()),
                                         },
+                                        MAX_SOURCE_ITEMS,
+                                        false,
                                     );
                                 }
-                                format_search_results_for_tool(&query, &items)
+                                let formatted = format_search_results_for_tool(&query, &items);
+                                append_tool_note(
+                                    &mut tool_notes,
+                                    &mut tool_notes_chars,
+                                    formatted.clone(),
+                                );
+                                formatted
                             }
                             Err(err) if err == "cancelled" => {
                                 state.finish_stream(&request_id);
@@ -1233,8 +1432,16 @@ pub async fn start_ask_ai_stream(
                                         url: fetched.url.clone(),
                                         snippet: None,
                                     },
+                                    MAX_SOURCE_ITEMS,
+                                    true,
                                 );
-                                format_fetch_result_for_tool(&fetched)
+                                let formatted = format_fetch_result_for_tool(&fetched);
+                                append_tool_note(
+                                    &mut tool_notes,
+                                    &mut tool_notes_chars,
+                                    formatted.clone(),
+                                );
+                                formatted
                             }
                             Err(err) if err == "cancelled" => {
                                 state.finish_stream(&request_id);
@@ -1260,8 +1467,78 @@ pub async fn start_ask_ai_stream(
             continue;
         }
 
+        // DSML-escape synthesis call: model produced only DSML / empty text after tool calls
+        if used_any_tool && clean_content.trim().is_empty() {
+            let _ = channel.send(AiStreamEvent::ToolStatus {
+                request_id: request_id.clone(),
+                message: "正在汇总检索结果...".to_string(),
+            });
+            let joined_notes = if tool_notes.is_empty() {
+                "(无有效检索摘要)".to_string()
+            } else {
+                tool_notes.join("\n\n---\n\n")
+            };
+            let synth_question = format!(
+                "{question}\n\n<web_search_context>\n{joined_notes}\n</web_search_context>\n\n请基于以上检索资料直接回答用户问题，不要调用任何工具或输出 DSML 标签。"
+            );
+            let fallback_msgs = build_ask_ai_messages_with_search(
+                selected_text.as_deref(),
+                &history,
+                &synth_question,
+                false,
+            );
+            endpoint.tools = None;
+            endpoint.tool_choice = None;
+            let synth_filter =
+                std::sync::Arc::new(std::sync::Mutex::new(DsmlStreamFilter::default()));
+            let synth_filter_cb = synth_filter.clone();
+            let req_id_synth = request_id.clone();
+            let ch_synth = channel.clone();
+            let synth_res =
+                stream_chat_completion(&endpoint, &fallback_msgs, cancel_token.clone(), move |chunk| {
+                    if let Ok(mut f) = synth_filter_cb.lock() {
+                        f.push_chunk(&ch_synth, &req_id_synth, chunk);
+                    }
+                })
+                .await;
+            state.finish_stream(&request_id);
+            match synth_res {
+                Ok(synth_out) => {
+                    if let Ok(mut f) = synth_filter.lock() {
+                        f.flush(&channel, &request_id);
+                    }
+                    let final_text = strip_dsml_markup(&synth_out.content);
+                    if final_text.trim().is_empty() {
+                        let _ = channel.send(AiStreamEvent::Error {
+                            request_id,
+                            error: empty_response_error(&synth_out),
+                        });
+                    } else {
+                        let _ = channel.send(AiStreamEvent::Done {
+                            request_id,
+                            full_text: final_text,
+                            elapsed_ms: t0.elapsed().as_millis() as u64,
+                            from_cache: false,
+                            finish_reason: synth_out.finish_reason,
+                            sources: collected_sources,
+                        });
+                    }
+                }
+                Err(synth_err) => {
+                    let _ = channel.send(AiStreamEvent::Error {
+                        request_id,
+                        error: synth_err,
+                    });
+                }
+            }
+            return Ok(());
+        }
+
+        if let Ok(mut f) = filter.lock() {
+            f.flush(&channel, &request_id);
+        }
         state.finish_stream(&request_id);
-        if out.content.trim().is_empty() {
+        if clean_content.trim().is_empty() {
             tracing::warn!(
                 model = %endpoint.model,
                 finish_reason = ?out.finish_reason,
@@ -1276,13 +1553,13 @@ pub async fn start_ask_ai_stream(
             if out.finish_reason.as_deref() == Some("length") {
                 tracing::warn!(
                     model = %endpoint.model,
-                    content_chars = out.content.chars().count(),
+                    content_chars = clean_content.chars().count(),
                     "ask ai stream truncated by length limit"
                 );
             }
             let _ = channel.send(AiStreamEvent::Done {
                 request_id,
-                full_text: out.content,
+                full_text: clean_content,
                 elapsed_ms: t0.elapsed().as_millis() as u64,
                 from_cache: false,
                 finish_reason: out.finish_reason,
