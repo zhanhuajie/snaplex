@@ -8,6 +8,8 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  Loader2,
+  MessageSquare,
   Pin,
   PinOff,
   RefreshCw,
@@ -16,8 +18,23 @@ import {
   Square,
   X,
 } from "lucide-react";
-import { MarkdownView } from "../../components/MarkdownView";
-import { Toast } from "../../components/Toast";
+import { BrandLogo } from "@/components/BrandLogo";
+import { MarkdownView } from "@/components/MarkdownView";
+import { Toast } from "@/components/Toast";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "@/components/ui/collapsible";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useTheme } from "@/hooks/useTheme";
+import { useToast } from "@/hooks/useToast";
+import { formatAiError } from "@/utils/aiError";
+import { copyTextReliable } from "@/utils/clipboard";
+import { parseVlmTags } from "@/utils/vlmParser";
 import type {
   AiError,
   AiStreamEvent,
@@ -40,32 +57,10 @@ function extractFirstTwoSentences(text: string): string {
   return parts.slice(0, 2).join(" ").trim();
 }
 
-function parseVlmTags(raw: string): { translation: string; source: string | null } {
-  const tOpen = raw.indexOf("<translation>");
-  const sOpen = raw.indexOf("<source>");
-
-  if (tOpen === -1 && sOpen === -1) {
-    return { translation: raw, source: null };
-  }
-
-  let translation = raw;
-  if (tOpen !== -1) {
-    const afterOpen = raw.slice(tOpen + "<translation>".length);
-    const tClose = afterOpen.indexOf("</translation>");
-    translation = tClose !== -1 ? afterOpen.slice(0, tClose) : afterOpen;
-  }
-
-  let source: string | null = null;
-  if (sOpen !== -1) {
-    const afterOpen = raw.slice(sOpen + "<source>".length);
-    const sClose = afterOpen.indexOf("</source>");
-    source = (sClose !== -1 ? afterOpen.slice(0, sClose) : afterOpen).trim();
-  }
-
-  return { translation: translation.trim(), source };
-}
-
 export const ResultCardWindow: React.FC = () => {
+  useTheme();
+  const { toast, showToast } = useToast(2400);
+
   const [task, setTask] = useState<ResultCardInitPayload | null>(null);
   const [markdown, setMarkdown] = useState("");
   const [streaming, setStreaming] = useState(false);
@@ -77,15 +72,13 @@ export const ResultCardWindow: React.FC = () => {
   const [sourceOpen, setSourceOpen] = useState(false);
   const [pinned, setPinned] = useState(false);
   const [copied, setCopied] = useState(false);
-  const [toast, setToast] = useState<string | null>(null);
   const [longTextAccepted, setLongTextAccepted] = useState(false);
+  const [activeTextOverride, setActiveTextOverride] = useState<string | null>(null);
+  const [retryingVlm, setRetryingVlm] = useState(false);
 
   const activeRequestIdRef = useRef<string | null>(null);
-
-  const showToast = (msg: string) => {
-    setToast(msg);
-    window.setTimeout(() => setToast(null), 2600);
-  };
+  const lastLoadedTaskIdRef = useRef<string | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
 
   const cancelActiveStream = useCallback(async () => {
     const reqId = activeRequestIdRef.current;
@@ -110,6 +103,9 @@ export const ResultCardWindow: React.FC = () => {
         setMarkdown("");
         setError(null);
         setStreaming(false);
+        setModelId(null);
+        setFromCache(false);
+        setElapsedMs(null);
         return;
       }
 
@@ -130,6 +126,9 @@ export const ResultCardWindow: React.FC = () => {
         setMarkdown("");
         setError(null);
         setStreaming(false);
+        setModelId(null);
+        setFromCache(false);
+        setElapsedMs(null);
         return;
       }
 
@@ -138,6 +137,7 @@ export const ResultCardWindow: React.FC = () => {
       setMarkdown("");
       setError(null);
       setStreaming(true);
+      setModelId(null);
       setFromCache(false);
       setElapsedMs(null);
 
@@ -213,15 +213,26 @@ export const ResultCardWindow: React.FC = () => {
 
   const loadTask = useCallback(
     (nextTask: ResultCardInitPayload) => {
+      if (nextTask.taskId && lastLoadedTaskIdRef.current === nextTask.taskId) {
+        return;
+      }
+      lastLoadedTaskIdRef.current = nextTask.taskId || null;
       setTask(nextTask);
+      setResolvedMode(nextTask.requestedMode === "auto" ? "sentence" : nextTask.requestedMode);
       setLongTextAccepted(false);
+      setActiveTextOverride(null);
       setSourceOpen(false);
+      setRetryingVlm(false);
       void runTaskStream(nextTask, nextTask.requestedMode, false, undefined, false);
     },
     [runTaskStream]
   );
 
   useEffect(() => {
+    invoke<boolean>("get_window_pinned", { label: "result-card" })
+      .then(setPinned)
+      .catch(() => {});
+
     invoke<ResultCardInitPayload | null>("get_pending_card_task")
       .then((t) => {
         if (t) loadTask(t);
@@ -232,6 +243,7 @@ export const ResultCardWindow: React.FC = () => {
       loadTask(ev.payload);
     });
     return () => {
+      if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
       void unlisten.then((fn) => fn());
       void cancelActiveStream();
     };
@@ -253,10 +265,13 @@ export const ResultCardWindow: React.FC = () => {
 
   const parsedVlm = useMemo(() => {
     if (task?.kind === "screenshot_vlm_translate") {
-      return parseVlmTags(markdown);
+      return parseVlmTags(markdown, streaming);
     }
-    return { translation: markdown, source: task?.payload?.text ?? null };
-  }, [markdown, task]);
+    return {
+      translation: markdown,
+      source: activeTextOverride ?? task?.payload?.text ?? null,
+    };
+  }, [markdown, streaming, task, activeTextOverride]);
 
   const displayBody = parsedVlm.translation;
   const sourceText = parsedVlm.source;
@@ -270,17 +285,42 @@ export const ResultCardWindow: React.FC = () => {
 
   const handleCopyResult = () => {
     if (!displayBody.trim()) return;
-    void navigator.clipboard.writeText(displayBody).then(() => {
+    void copyTextReliable(displayBody).then(() => {
       setCopied(true);
-      showToast("已复制结果");
-      window.setTimeout(() => setCopied(false), 1500);
+      showToast("已复制结果", "success");
+      if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = window.setTimeout(() => {
+        setCopied(false);
+        copiedTimerRef.current = null;
+      }, 1600);
+    });
+  };
+
+  const handleCopySource = (text: string) => {
+    void copyTextReliable(text).then(() => {
+      showToast("已复制原文", "success");
     });
   };
 
   const handleTogglePin = async () => {
     const next = !pinned;
     setPinned(next);
-    await invoke("set_window_pinned", { label: "result-card", pinned: next }).catch(() => {});
+    try {
+      await invoke("set_window_pinned", { label: "result-card", pinned: next });
+    } catch {
+      setPinned(!next);
+    }
+  };
+
+  const handleRetryWithVlm = async () => {
+    if (retryingVlm) return;
+    setRetryingVlm(true);
+    try {
+      await invoke("retry_empty_ocr_with_vlm");
+    } catch (e) {
+      setRetryingVlm(false);
+      showToast(`切换视觉大模型失败：${String(e)}`, "error");
+    }
   };
 
   const handleSwitchToIntensive = () => {
@@ -328,277 +368,393 @@ export const ResultCardWindow: React.FC = () => {
   };
 
   const titleLabel =
-    task?.kind === "intensive"
+    task === null
+      ? "Snaplex"
+      : task.kind === "intensive"
       ? "英语精翻"
-      : task?.kind === "screenshot_vlm_translate"
-      ? "截图翻译 (VLM 直译)"
-      : task?.kind === "screenshot_translate"
-      ? "截图翻译 (OCR + LLM)"
-      : task?.kind === "screenshot_ocr_empty"
+      : task.kind === "screenshot_vlm_translate"
+      ? "截图翻译 (VLM)"
+      : task.kind === "screenshot_translate" || task.kind === "screenshot_ocr_empty"
       ? "截图翻译"
       : "快速翻译";
 
+  const friendlyError = error ? formatAiError(error) : null;
+  const intensiveAnchorText =
+    task?.kind === "intensive" && !isLongIntensiveBlocked ? sourceText?.trim() || null : null;
+
   return (
-    <div className="flex h-screen w-screen flex-col bg-zinc-950 text-zinc-100">
-      {/* Header */}
-      <header className="flex items-center justify-between border-b border-zinc-800 bg-zinc-900/80 px-3.5 py-2.5">
-        <div className="flex items-center gap-2">
-          <span className="text-xs font-semibold text-sky-300">{titleLabel}</span>
+    <div className="flex h-screen w-screen flex-col overflow-hidden border border-border bg-background text-foreground">
+      {/* Frameless Draggable Header — exact same bg-background as window body */}
+      <header
+        data-tauri-drag-region
+        className="flex shrink-0 items-center justify-between border-b border-border bg-background px-3.5 py-2.5 select-none"
+      >
+        <div data-tauri-drag-region className="flex min-w-0 flex-1 items-center gap-2">
+          <BrandLogo className="pointer-events-none size-5 shrink-0" />
+          <span className="pointer-events-none shrink-0 text-[13px] font-semibold text-foreground">
+            {titleLabel}
+          </span>
           {modelId && (
-            <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+            <Badge
+              variant="secondary"
+              className="pointer-events-none truncate px-1.5 py-0 font-mono text-[11px] font-normal text-muted-foreground"
+            >
               {modelId}
-            </span>
+            </Badge>
           )}
           {fromCache && (
-            <span className="rounded bg-emerald-950/80 px-1.5 py-0.5 text-[10px] text-emerald-300 border border-emerald-800/60">
+            <Badge
+              variant="outline"
+              className="pointer-events-none shrink-0 px-1.5 py-0 text-[11px] font-normal text-emerald-600 dark:text-emerald-400"
+            >
               缓存 0 Token
-            </span>
+            </Badge>
           )}
           {elapsedMs !== null && !streaming && (
-            <span className="font-mono text-[10px] text-zinc-500">{elapsedMs} ms</span>
+            <span className="pointer-events-none hidden shrink-0 font-mono text-xs text-muted-foreground sm:inline">
+              {elapsedMs} ms
+            </span>
           )}
         </div>
 
-        <div className="flex items-center gap-1">
+        <div className="flex shrink-0 items-center gap-0.5">
           {streaming ? (
-            <button
+            <Button
               type="button"
+              variant="secondary"
+              size="sm"
               onClick={() => void cancelActiveStream()}
+              aria-label="停止生成"
               title="停止生成 (Esc)"
-              className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs text-amber-300 hover:bg-zinc-800"
+              className="h-7 gap-1 px-2 text-xs"
             >
-              <Square className="h-3.5 w-3.5 fill-current" />
+              <Square className="size-3 fill-current" />
               <span>停止</span>
-            </button>
+            </Button>
           ) : (
             task &&
-            task.kind !== "screenshot_ocr_empty" && (
-              <button
+            task.kind !== "screenshot_ocr_empty" &&
+            !isLongIntensiveBlocked && (
+              <Button
                 type="button"
-                onClick={() => void runTaskStream(task, resolvedMode, true, undefined, longTextAccepted)}
+                variant="ghost"
+                size="icon-sm"
+                onClick={() =>
+                  void runTaskStream(
+                    task,
+                    resolvedMode,
+                    true,
+                    activeTextOverride ?? undefined,
+                    longTextAccepted
+                  )
+                }
+                aria-label="重新生成"
                 title="重新生成（绕过缓存）"
-                className="rounded p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+                className="text-muted-foreground hover:text-foreground"
               >
-                <RefreshCw className="h-3.5 w-3.5" />
-              </button>
+                <RefreshCw className="size-3.5" />
+              </Button>
             )
           )}
-          <button
+          <Button
             type="button"
+            variant="ghost"
+            size="icon-sm"
             onClick={handleCopyResult}
             disabled={!displayBody.trim()}
+            aria-label="复制结果"
             title="复制结果"
-            className="rounded p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-40"
+            className="text-muted-foreground hover:text-foreground"
           >
             {copied ? (
-              <Check className="h-3.5 w-3.5 text-emerald-400" />
+              <Check className="size-3.5 text-emerald-600 dark:text-emerald-400" />
             ) : (
-              <Copy className="h-3.5 w-3.5" />
+              <Copy className="size-3.5" />
             )}
-          </button>
-          <button
+          </Button>
+          <Button
             type="button"
+            variant={pinned ? "secondary" : "ghost"}
+            size="icon-sm"
             onClick={() => void handleTogglePin()}
-            title={pinned ? "取消置顶" : "置顶窗口"}
-            className={`rounded p-1.5 hover:bg-zinc-800 ${
-              pinned ? "text-sky-400" : "text-zinc-400 hover:text-zinc-100"
-            }`}
+            aria-label={pinned ? "取消窗口置顶" : "置顶窗口"}
+            aria-pressed={pinned}
+            title={pinned ? "已置顶（点击取消置顶）" : "置顶窗口（未置顶时点击外部自动关闭）"}
+            className={pinned ? "text-foreground" : "text-muted-foreground hover:text-foreground"}
           >
-            {pinned ? <Pin className="h-3.5 w-3.5" /> : <PinOff className="h-3.5 w-3.5" />}
-          </button>
-          <button
+            {pinned ? <Pin className="size-3.5" /> : <PinOff className="size-3.5" />}
+          </Button>
+          <Button
             type="button"
+            variant="ghost"
+            size="icon-sm"
             onClick={() => void getCurrentWindow().close()}
+            aria-label="关闭窗口"
             title="关闭 (Esc)"
-            className="rounded p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-red-300"
+            className="text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
           >
-            <X className="h-3.5 w-3.5" />
-          </button>
+            <X className="size-3.5" />
+          </Button>
         </div>
       </header>
 
       {/* Intensive granularity switcher */}
       {task?.kind === "intensive" && (
-        <div className="flex items-center justify-between border-b border-zinc-800/80 bg-zinc-900/40 px-3.5 py-1.5 text-xs">
-          <div className="flex items-center gap-1">
-            {INTENSIVE_TABS.map((tab) => {
-              const active = resolvedMode === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => {
-                    setResolvedMode(tab.id);
-                    setLongTextAccepted(true);
-                    void runTaskStream(task, tab.id, false, undefined, true);
-                  }}
-                  className={`rounded px-2.5 py-1 transition ${
-                    active
-                      ? "bg-sky-600 font-medium text-white"
-                      : "text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
-                  }`}
-                >
-                  {tab.label}
-                </button>
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-background px-3.5 py-2">
+          <Tabs
+            value={resolvedMode}
+            onValueChange={(val) => {
+              const mode = val as ResolvedIntensiveMode;
+              setResolvedMode(mode);
+              setLongTextAccepted(true);
+              void runTaskStream(
+                task,
+                mode,
+                false,
+                activeTextOverride ?? undefined,
+                true
               );
-            })}
-          </div>
+            }}
+          >
+            <TabsList aria-label="精翻粒度" className="h-7 p-[2px]">
+              {INTENSIVE_TABS.map((tab) => (
+                <TabsTrigger key={tab.id} value={tab.id} className="h-6 px-2.5 text-xs">
+                  {tab.label}
+                </TabsTrigger>
+              ))}
+            </TabsList>
+          </Tabs>
           {task.payload?.sourceApp && (
-            <span className="font-mono text-[10px] text-zinc-500">{task.payload.sourceApp}</span>
+            <span className="truncate font-mono text-xs text-muted-foreground">
+              {task.payload.sourceApp}
+            </span>
           )}
         </div>
       )}
 
       {/* Collapsible Source Text */}
-      {sourceText && (
-        <div className="border-b border-zinc-800/80 bg-zinc-900/25 px-3.5 py-1.5">
-          <div className="flex items-center justify-between">
-            <button
+      {sourceText && task?.kind !== "intensive" && (
+        <Collapsible
+          open={sourceOpen}
+          onOpenChange={setSourceOpen}
+          className="shrink-0 border-b border-border bg-muted/20 px-3.5 py-1.5"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <CollapsibleTrigger asChild>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-6 gap-1 px-1.5 text-xs font-normal text-muted-foreground hover:text-foreground"
+              >
+                {sourceOpen ? (
+                  <ChevronDown className="size-3.5" />
+                ) : (
+                  <ChevronRight className="size-3.5" />
+                )}
+                <span>查看原文（{sourceText.length} 字）</span>
+              </Button>
+            </CollapsibleTrigger>
+            <Button
               type="button"
-              onClick={() => setSourceOpen((v) => !v)}
-              className="flex items-center gap-1 text-xs text-zinc-400 hover:text-zinc-200"
-            >
-              {sourceOpen ? (
-                <ChevronDown className="h-3.5 w-3.5" />
-              ) : (
-                <ChevronRight className="h-3.5 w-3.5" />
-              )}
-              <span>查看原文（{sourceText.length} 字）</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                void navigator.clipboard.writeText(sourceText);
-                showToast("已复制原文");
-              }}
-              className="rounded px-1.5 py-0.5 text-[11px] text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+              variant="ghost"
+              size="sm"
+              onClick={() => handleCopySource(sourceText)}
+              className="h-6 px-2 text-xs font-normal text-muted-foreground hover:text-foreground"
             >
               复制原文
-            </button>
+            </Button>
           </div>
-          {sourceOpen && (
-            <div className="mt-1.5 max-h-28 overflow-y-auto rounded border border-zinc-800 bg-zinc-900/70 p-2 text-xs text-zinc-300 select-text">
+          <CollapsibleContent>
+            <div className="mt-1.5 mb-1 max-h-28 overflow-y-auto rounded-md border border-border bg-background p-2.5 text-[13px] leading-relaxed text-muted-foreground select-text">
               <div className="whitespace-pre-wrap">{sourceText}</div>
               {task?.payload?.surroundingSentence && (
-                <div className="mt-1.5 border-t border-zinc-800 pt-1 text-[11px] text-zinc-500">
+                <div className="mt-1.5 border-t border-border pt-1.5 text-xs">
                   整句语境：{task.payload.surroundingSentence}
                 </div>
               )}
             </div>
-          )}
-        </div>
+          </CollapsibleContent>
+        </Collapsible>
       )}
 
       {/* Main Content */}
       <main className="flex-1 overflow-y-auto p-4">
-        {task?.kind === "screenshot_ocr_empty" && (
-          <div className="rounded-xl border border-amber-800/60 bg-amber-950/30 p-4 text-xs">
-            <div className="flex items-center gap-2 font-medium text-amber-300">
-              <AlertTriangle className="h-4 w-4" />
-              <span>本地 OCR 未识别到文字</span>
-            </div>
-            <p className="mt-1.5 text-zinc-300">
-              截图区域可能包含艺术字体、复杂背景或数学公式。你可以改用已配置的在线视觉大模型（VLM）直接识图翻译。
-            </p>
-            <div className="mt-3 flex gap-2">
-              <button
+        {/* Intensive First-Screen Target Anchor */}
+        {intensiveAnchorText && (
+          <div className="mb-3.5 rounded-lg border border-border bg-muted/40 px-3.5 py-2.5">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-2">
+                  <Badge variant="outline" className="px-1.5 py-0 text-[11px] font-normal text-muted-foreground">
+                    精讲目标
+                  </Badge>
+                  {activeTextOverride && (
+                    <Badge variant="secondary" className="px-1.5 py-0 text-[11px] font-normal">
+                      已截取前 2 句
+                    </Badge>
+                  )}
+                </div>
+                <div className="mt-1.5 max-h-24 overflow-y-auto whitespace-pre-wrap text-[15px] font-semibold leading-snug text-foreground select-text">
+                  {intensiveAnchorText}
+                </div>
+                {task?.payload?.surroundingSentence &&
+                  task.payload.surroundingSentence !== intensiveAnchorText && (
+                    <div className="mt-1.5 text-xs leading-relaxed text-muted-foreground select-text">
+                      语境：{task.payload.surroundingSentence}
+                    </div>
+                  )}
+              </div>
+              <Button
                 type="button"
-                onClick={() => void invoke("retry_empty_ocr_with_vlm")}
-                className="rounded-md bg-sky-600 px-3 py-1.5 font-medium text-white hover:bg-sky-500"
+                variant="ghost"
+                size="icon-sm"
+                onClick={() => handleCopySource(intensiveAnchorText)}
+                aria-label="复制原文"
+                title="复制原文"
+                className="shrink-0 text-muted-foreground hover:text-foreground"
               >
-                改用视觉大模型识图翻译
-              </button>
-              <button
-                type="button"
-                onClick={() => void invoke("open_settings_window", { section: "providers" })}
-                className="rounded-md border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-zinc-200 hover:bg-zinc-700"
-              >
-                检查 VLM 模型设置
-              </button>
+                <Copy className="size-3.5" />
+              </Button>
             </div>
           </div>
+        )}
+
+        {task?.kind === "screenshot_ocr_empty" && (
+          <Alert>
+            <AlertTriangle className="size-4 text-amber-600 dark:text-amber-400" />
+            <AlertTitle>本地 OCR 未识别到文字</AlertTitle>
+            <AlertDescription className="space-y-3">
+              <p>
+                截图区域可能包含艺术字体、复杂背景或数学公式。你可以改用已配置的在线视觉大模型（VLM）直接识图翻译。
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={retryingVlm}
+                  onClick={() => void handleRetryWithVlm()}
+                >
+                  {retryingVlm && <Loader2 className="size-3.5 animate-spin" />}
+                  <span>{retryingVlm ? "正在切换 VLM..." : "改用视觉大模型识图翻译"}</span>
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void invoke("open_settings_window", { section: "providers" })}
+                >
+                  检查 VLM 模型设置
+                </Button>
+              </div>
+            </AlertDescription>
+          </Alert>
         )}
 
         {isLongIntensiveBlocked && task?.payload && (
-          <div className="rounded-xl border border-amber-800/60 bg-amber-950/30 p-4 text-xs">
-            <div className="flex items-center gap-2 font-medium text-amber-300">
-              <AlertTriangle className="h-4 w-4" />
-              <span>文本较长（{task.payload.text.length} 字符）</span>
-            </div>
-            <p className="mt-1.5 text-zinc-300">
-              「英语精翻」会对逐句语法与词汇做深度拆解，超长文本会产生较高 Token 消耗与等待时间。
-            </p>
-            <div className="mt-3 flex flex-wrap gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  const first2 = extractFirstTwoSentences(task.payload!.text);
-                  setLongTextAccepted(true);
-                  void runTaskStream(task, resolvedMode, false, first2, true);
-                }}
-                className="rounded-md bg-sky-600 px-3 py-1.5 font-medium text-white hover:bg-sky-500"
-              >
-                仅精翻前 2 句
-              </button>
-              <button
-                type="button"
-                onClick={handleSwitchToTranslate}
-                className="rounded-md border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-zinc-100 hover:bg-zinc-700"
-              >
-                改用快速翻译
-              </button>
-              <button
-                type="button"
-                onClick={handleOpenAskAi}
-                className="rounded-md border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-zinc-100 hover:bg-zinc-700"
-              >
-                带入问 AI 总结
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setLongTextAccepted(true);
-                  void runTaskStream(task, resolvedMode, false, task.payload!.text, true);
-                }}
-                className="rounded-md px-2.5 py-1.5 text-zinc-400 hover:text-zinc-200"
-              >
-                仍精翻全文
-              </button>
-            </div>
-          </div>
+          <Alert>
+            <AlertTriangle className="size-4 text-amber-600 dark:text-amber-400" />
+            <AlertTitle>文本较长（{task.payload.text.length} 字符）</AlertTitle>
+            <AlertDescription className="space-y-3">
+              <p>
+                「英语精翻」会对逐句语法与词汇做深度拆解，超长文本会产生较高 Token 消耗与等待时间。
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => {
+                    const first2 = extractFirstTwoSentences(task.payload!.text);
+                    setActiveTextOverride(first2);
+                    setLongTextAccepted(true);
+                    void runTaskStream(task, task.requestedMode, false, first2, true);
+                  }}
+                >
+                  仅精翻前 2 句
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={handleSwitchToTranslate}
+                >
+                  改用快速翻译
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={handleOpenAskAi}
+                >
+                  带入问 AI 总结
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    setActiveTextOverride(null);
+                    setLongTextAccepted(true);
+                    void runTaskStream(task, task.requestedMode, false, task.payload!.text, true);
+                  }}
+                >
+                  仍精翻全文
+                </Button>
+              </div>
+            </AlertDescription>
+          </Alert>
         )}
 
-        {error && (
-          <div className="mb-3 rounded-xl border border-red-800/70 bg-red-950/40 p-3.5 text-xs">
-            <div className="font-medium text-red-300">请求失败：{error.kind}</div>
-            <p className="mt-1 text-red-200/90">{error.message}</p>
-            <div className="mt-3 flex gap-2">
-              {task && (
-                <button
+        {friendlyError && (
+          <Alert variant="destructive" className="mb-3">
+            <AlertTriangle className="size-4" />
+            <AlertTitle>{friendlyError.title}</AlertTitle>
+            <AlertDescription className="space-y-3">
+              <p>{friendlyError.detail}</p>
+              <div className="flex flex-wrap gap-2">
+                {task && (
+                  <Button
+                    type="button"
+                    variant="destructive"
+                    size="sm"
+                    onClick={() =>
+                      void runTaskStream(
+                        task,
+                        resolvedMode,
+                        true,
+                        activeTextOverride ?? undefined,
+                        longTextAccepted
+                      )
+                    }
+                  >
+                    <RefreshCw className="size-3.5" />
+                    <span>重试</span>
+                  </Button>
+                )}
+                <Button
                   type="button"
-                  onClick={() => void runTaskStream(task, resolvedMode, true, undefined, longTextAccepted)}
-                  className="rounded bg-red-700/80 px-2.5 py-1 text-white hover:bg-red-600"
+                  variant="outline"
+                  size="sm"
+                  onClick={() =>
+                    void invoke("open_settings_window", {
+                      section: friendlyError.settingsSection,
+                    })
+                  }
+                  className="text-foreground"
                 >
-                  重试
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => void invoke("open_settings_window", { section: "providers" })}
-                className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-zinc-200 hover:bg-zinc-800"
-              >
-                <Settings className="h-3 w-3" />
-                <span>打开设置</span>
-              </button>
-            </div>
-          </div>
+                  <Settings className="size-3.5" />
+                  <span>{friendlyError.actionLabel}</span>
+                </Button>
+              </div>
+            </AlertDescription>
+          </Alert>
         )}
 
         {displayBody ? (
           <MarkdownView content={displayBody} />
         ) : streaming ? (
-          <div className="flex items-center gap-2 text-xs text-zinc-400">
-            <span className="h-2 w-2 animate-pulse rounded-full bg-sky-400" />
+          <div className="flex items-center gap-2 py-2 text-[13px] text-muted-foreground">
+            <Loader2 className="size-3.5 animate-spin" />
             <span>正在流式生成...</span>
           </div>
         ) : null}
@@ -606,33 +762,38 @@ export const ResultCardWindow: React.FC = () => {
 
       {/* Footer Handoff */}
       {task && task.kind !== "screenshot_ocr_empty" && (
-        <footer className="flex items-center justify-between border-t border-zinc-800 bg-zinc-900/60 px-3.5 py-2 text-xs">
+        <footer className="flex shrink-0 items-center justify-between border-t border-border bg-background px-3.5 py-2 text-xs">
           <div className="flex items-center gap-2">
             {task.kind !== "intensive" && (
-              <button
+              <Button
                 type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 gap-1.5 px-2.5 text-xs"
                 onClick={handleSwitchToIntensive}
-                className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-zinc-200 hover:bg-zinc-700"
               >
-                <Sparkles className="h-3 w-3 text-sky-400" />
+                <Sparkles className="size-3.5" />
                 <span>转入精翻</span>
-              </button>
+              </Button>
             )}
-            <button
+            <Button
               type="button"
+              variant="outline"
+              size="sm"
+              className="h-7 gap-1.5 px-2.5 text-xs"
               onClick={handleOpenAskAi}
-              className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-zinc-200 hover:bg-zinc-700"
             >
+              <MessageSquare className="size-3.5" />
               <span>带入问 AI</span>
-            </button>
+            </Button>
           </div>
-          <span className="text-[11px] text-zinc-500">
+          <span className="text-xs text-muted-foreground">
             {streaming ? "Esc 停止生成" : "Esc 关闭"}
           </span>
         </footer>
       )}
 
-      <Toast message={toast} />
+      <Toast toast={toast} />
     </div>
   );
 };

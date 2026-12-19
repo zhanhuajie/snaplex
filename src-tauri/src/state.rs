@@ -1,27 +1,40 @@
 use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
-use snaplex_core::action_bar::{clamp_window_near_cursor, NativeActionBar, NativeToast};
+use snaplex_core::action_bar::{
+    apply_dwm_window_theme, attach_outside_deactivate_guard, clamp_window_near_cursor,
+    is_hwnd_or_owned_foreground, monitor_scale_at_point, NativeActionBar, NativeToast,
+};
+#[cfg(not(windows))]
+use snaplex_core::action_bar::reveal_overlay_window;
+#[cfg(windows)]
+use snaplex_core::capture::{NativeOverlay, OverlayMode};
 use snaplex_core::ai::{
-    AiEndpointConfig, AiError, AiErrorKind, AskAiTurn, IntensiveMode, ResolvedIntensiveMode,
+    auto_model_params, AiEndpointConfig, AiError, AiErrorKind, AskAiTurn, AutoParamScenario,
+    IntensiveMode, ResolvedIntensiveMode,
 };
 use snaplex_core::capture::{
     release_capture_gpu_resources, release_capture_gpu_resources_if_idle, FrameStore,
 };
-use snaplex_core::models::{
-    ActionBarAction, FrameMetadata, SelectionEvent, TextPayload,
-};
-use snaplex_core::ocr::worker::OcrWorkerClient;
+use snaplex_core::models::{ActionBarAction, FrameMetadata, SelectionEvent, TextPayload};
+#[cfg(not(windows))]
+use snaplex_core::models::VirtualDesktopBounds;
 use snaplex_core::ocr::trim_process_working_set;
+use snaplex_core::ocr::worker::OcrWorkerClient;
 use snaplex_core::selection::{SelectionMonitor, SelectionTrace};
 use snaplex_core::storage::{
-    default_data_dir, AppConfig, ConfigStore, IntensiveCache, SecretVault,
+    default_data_dir, resolve_theme_is_dark, AppConfig, ConfigStore, IntensiveCache, SecretVault,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder};
+use std::time::{Duration, Instant};
+use tauri::menu::MenuItem;
+use tauri::window::Color;
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    WindowEvent,
+};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +43,12 @@ pub enum FeatureSlot {
     Intensive,
     AskAi,
     Vlm,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamScope {
+    ResultCard,
+    AskAi,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,12 +127,35 @@ pub struct ActionBarEventPayload {
     pub selection: Option<SelectionEvent>,
 }
 
+#[derive(Debug, Clone)]
+pub struct ActiveOverlayState {
+    pub frame_id: String,
+    #[cfg(not(windows))]
+    pub bounds: VirtualDesktopBounds,
+    #[cfg(not(windows))]
+    pub cloaked: bool,
+    #[cfg(not(windows))]
+    pub revealed: bool,
+}
+
+pub struct TrayMenuItems {
+    pub capture: MenuItem<tauri::Wry>,
+    pub silent_ocr: MenuItem<tauri::Wry>,
+    pub shot_translate: MenuItem<tauri::Wry>,
+    pub toggle_sel: MenuItem<tauri::Wry>,
+    pub restore_ai: MenuItem<tauri::Wry>,
+}
+
 pub struct AppState {
+    pub data_dir: PathBuf,
     pub frames: Arc<FrameStore>,
     pub selection_monitor: Mutex<Option<SelectionMonitor>>,
     pub user_selection_paused: AtomicBool,
     pub native_bar: Mutex<Option<NativeActionBar>>,
     pub native_toast: Mutex<Option<NativeToast>>,
+    #[cfg(windows)]
+    pub native_overlay: Mutex<Option<NativeOverlay>>,
+    pub window_build_lock: Arc<tokio::sync::Mutex<()>>,
     pub last_selection: Mutex<Option<SelectionEvent>>,
     pub ocr_worker: Arc<OcrWorkerClient>,
     pub ocr_model_dir: PathBuf,
@@ -123,13 +165,22 @@ pub struct AppState {
     pub config: Mutex<AppConfig>,
     pub vault: Mutex<SecretVault>,
     pub cache: Mutex<IntensiveCache>,
-    pub active_streams: Mutex<HashMap<String, CancellationToken>>,
+    pub active_streams: Mutex<HashMap<String, (StreamScope, CancellationToken)>>,
     pub pending_card_task: Mutex<Option<ResultCardInitPayload>>,
     pub ask_ai_session: Mutex<Option<AskAiSessionState>>,
+    pub ask_ai_history: Mutex<Vec<AskAiSessionState>>,
+    pub result_card_pinned: AtomicBool,
+    pub ask_ai_pinned: AtomicBool,
+    pub result_card_opened_at: Mutex<Option<Instant>>,
+    pub ask_ai_opened_at: Mutex<Option<Instant>>,
     pub recent_source_apps: Mutex<Vec<String>>,
     pub selection_traces: Mutex<Vec<SelectionTrace>>,
     pub last_ocr_crop_vlm_fallback: Mutex<Option<String>>,
     pub registered_hotkeys: Mutex<Vec<String>>,
+    pub hotkey_conflicts: Mutex<Vec<HotkeyConflict>>,
+    pub tray_items: Mutex<Option<TrayMenuItems>>,
+    pub active_overlay: Mutex<Option<ActiveOverlayState>>,
+    pub overlay_capturing: AtomicBool,
 }
 
 impl AppState {
@@ -152,7 +203,7 @@ impl AppState {
     ) -> Self {
         let _ = std::fs::create_dir_all(&data_dir);
         let config_store = ConfigStore::new(data_dir.join("config.json"));
-        let config = config_store.load_or_default().unwrap_or_else(|e| {
+        let mut config = config_store.load_or_default().unwrap_or_else(|e| {
             tracing::error!(error = %e, "failed to load config.json; using defaults");
             AppConfig::default()
         });
@@ -160,6 +211,11 @@ impl AppState {
             tracing::error!(error = %e, "failed to load secrets.json; using empty vault");
             SecretVault::open(data_dir.join("secrets_fallback.json")).expect("fallback vault")
         });
+        if config.migrate_v1_if_needed(&vault) {
+            if let Err(e) = config_store.save(&config) {
+                tracing::warn!(error = %e, "failed to persist migrated v2 config.json");
+            }
+        }
         let cache = IntensiveCache::open(data_dir.join("snaplex.db")).unwrap_or_else(|e| {
             tracing::error!(error = %e, "failed to open snaplex.db; falling back to temp db");
             IntensiveCache::open(std::env::temp_dir().join("snaplex_fallback.db"))
@@ -167,11 +223,15 @@ impl AppState {
         });
 
         Self {
+            data_dir,
             frames,
             selection_monitor: Mutex::new(None),
             user_selection_paused: AtomicBool::new(false),
             native_bar: Mutex::new(None),
             native_toast: Mutex::new(None),
+            #[cfg(windows)]
+            native_overlay: Mutex::new(None),
+            window_build_lock: Arc::new(tokio::sync::Mutex::new(())),
             last_selection: Mutex::new(None),
             ocr_worker,
             ocr_model_dir,
@@ -184,15 +244,123 @@ impl AppState {
             active_streams: Mutex::new(HashMap::new()),
             pending_card_task: Mutex::new(None),
             ask_ai_session: Mutex::new(None),
+            ask_ai_history: Mutex::new(Vec::new()),
+            result_card_pinned: AtomicBool::new(false),
+            ask_ai_pinned: AtomicBool::new(false),
+            result_card_opened_at: Mutex::new(None),
+            ask_ai_opened_at: Mutex::new(None),
             recent_source_apps: Mutex::new(Vec::new()),
             selection_traces: Mutex::new(Vec::new()),
             last_ocr_crop_vlm_fallback: Mutex::new(None),
             registered_hotkeys: Mutex::new(Vec::new()),
+            hotkey_conflicts: Mutex::new(Vec::new()),
+            tray_items: Mutex::new(None),
+            active_overlay: Mutex::new(None),
+            overlay_capturing: AtomicBool::new(false),
         }
     }
 
     pub fn is_shutting_down(&self) -> bool {
         *self.watchdog_stop.0.lock()
+    }
+
+    pub fn resolved_dark_mode(&self) -> bool {
+        let theme = self.config.lock().general.theme.clone();
+        resolve_theme_is_dark(&theme)
+    }
+
+    pub fn has_any_usable_provider(&self) -> bool {
+        let cfg = self.config.lock();
+        let vault = self.vault.lock();
+        cfg.has_any_usable_provider(&vault)
+    }
+
+    pub fn is_window_pinned(&self, label: &str) -> bool {
+        match label {
+            "result-card" => self.result_card_pinned.load(Ordering::Acquire),
+            "ask-ai" => self.ask_ai_pinned.load(Ordering::Acquire),
+            _ => false,
+        }
+    }
+
+    pub fn set_window_pinned_state(&self, label: &str, pinned: bool) {
+        match label {
+            "result-card" => self.result_card_pinned.store(pinned, Ordering::SeqCst),
+            "ask-ai" => {
+                self.ask_ai_pinned.store(pinned, Ordering::SeqCst);
+                if let Some(sess) = self.ask_ai_session.lock().as_mut() {
+                    sess.pinned = pinned;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn archive_ask_ai_session(&self, session: AskAiSessionState) {
+        if session.turns.is_empty() && session.selected_text.as_deref().unwrap_or("").trim().is_empty() {
+            return;
+        }
+        let mut hist = self.ask_ai_history.lock();
+        if let Some(pos) = hist.iter().position(|s| s.session_id == session.session_id) {
+            hist.remove(pos);
+        }
+        hist.insert(0, session);
+        if hist.len() > 10 {
+            hist.truncate(10);
+        }
+    }
+
+    /// Persist updates to the active Ask AI session while preserving authoritative window pin state
+    /// and preventing stale async saves from a previous session from clobbering a newly switched one.
+    pub fn save_ask_ai_session_state(&self, mut session: AskAiSessionState) {
+        let pinned = self.is_window_pinned("ask-ai");
+        session.pinned = pinned;
+
+        let mut active = self.ask_ai_session.lock();
+        if let Some(cur) = active.as_ref() {
+            if !cur.session_id.is_empty() && cur.session_id != session.session_id {
+                drop(active);
+                let mut hist = self.ask_ai_history.lock();
+                if let Some(archived) = hist.iter_mut().find(|s| s.session_id == session.session_id)
+                {
+                    *archived = session;
+                }
+                return;
+            }
+        }
+        *active = Some(session);
+    }
+
+    /// Switch the active Ask AI session to an archived history entry, archiving the current
+    /// non-empty session and syncing both `AppState` and the returned session to `actual_pinned`.
+    pub fn switch_ask_ai_session_state(
+        &self,
+        session_id: &str,
+        actual_pinned: bool,
+    ) -> Result<AskAiSessionState, String> {
+        let mut chosen = {
+            let mut hist = self.ask_ai_history.lock();
+            let Some(pos) = hist.iter().position(|s| s.session_id == session_id) else {
+                return Err("未找到指定历史会话".into());
+            };
+            let chosen = hist.remove(pos);
+            let current = self.ask_ai_session.lock().clone();
+            if let Some(cur) = current {
+                let has_content = !cur.turns.is_empty()
+                    || !cur.selected_text.as_deref().unwrap_or("").trim().is_empty();
+                if has_content && !hist.iter().any(|s| s.session_id == cur.session_id) {
+                    hist.insert(0, cur);
+                    if hist.len() > 10 {
+                        hist.truncate(10);
+                    }
+                }
+            }
+            chosen
+        };
+        self.set_window_pinned_state("ask-ai", actual_pinned);
+        chosen.pinned = actual_pinned;
+        *self.ask_ai_session.lock() = Some(chosen.clone());
+        Ok(chosen)
     }
 
     pub fn resume_selection_monitor(&self) {
@@ -227,12 +395,26 @@ impl AppState {
 
     pub fn resolve_endpoint(&self, slot: FeatureSlot) -> Result<AiEndpointConfig, AiError> {
         let cfg = self.config.lock().clone();
-        let binding = match slot {
-            FeatureSlot::Translate => &cfg.bindings.translate,
-            FeatureSlot::Intensive => &cfg.bindings.intensive,
-            FeatureSlot::AskAi => &cfg.bindings.ask_ai,
-            FeatureSlot::Vlm => &cfg.bindings.vlm,
+        let (binding, scenario) = match slot {
+            FeatureSlot::Translate => (&cfg.bindings.translate, AutoParamScenario::Fast),
+            FeatureSlot::Intensive => (
+                if !cfg.bindings.ask_ai.provider_id.trim().is_empty() {
+                    &cfg.bindings.ask_ai
+                } else {
+                    &cfg.bindings.intensive
+                },
+                AutoParamScenario::Intensive,
+            ),
+            FeatureSlot::AskAi => (&cfg.bindings.ask_ai, AutoParamScenario::Chat),
+            FeatureSlot::Vlm => (&cfg.bindings.vlm, AutoParamScenario::Vision),
         };
+
+        if binding.provider_id.trim().is_empty() {
+            return Err(AiError::new(
+                AiErrorKind::MissingConfig,
+                "尚未为该场景绑定 AI 模型，请前往设置中心配置。",
+            ));
+        }
 
         let provider = cfg.provider(&binding.provider_id).ok_or_else(|| {
             AiError::new(
@@ -272,23 +454,25 @@ impl AppState {
             binding.model.clone()
         };
 
+        let (temperature, max_tokens) = auto_model_params(&model, scenario);
+
         Ok(AiEndpointConfig {
             base_url: provider.base_url.clone(),
             api_key,
             model,
-            temperature: binding.temperature,
-            max_tokens: binding.max_tokens,
+            temperature,
+            max_tokens,
             proxy: cfg.proxy,
             session_id: None,
         })
     }
 
-    pub fn register_stream(&self, request_id: &str) -> CancellationToken {
+    pub fn register_stream(&self, request_id: &str, scope: StreamScope) -> CancellationToken {
         let token = CancellationToken::new();
-        if let Some(prev) = self
+        if let Some((_, prev)) = self
             .active_streams
             .lock()
-            .insert(request_id.to_string(), token.clone())
+            .insert(request_id.to_string(), (scope, token.clone()))
         {
             prev.cancel();
         }
@@ -300,7 +484,7 @@ impl AppState {
     }
 
     pub fn cancel_stream(&self, request_id: &str) -> bool {
-        if let Some(token) = self.active_streams.lock().remove(request_id) {
+        if let Some((_, token)) = self.active_streams.lock().remove(request_id) {
             token.cancel();
             true
         } else {
@@ -308,9 +492,23 @@ impl AppState {
         }
     }
 
+    pub fn cancel_streams_in_scope(&self, scope: StreamScope) {
+        let mut map = self.active_streams.lock();
+        let keys: Vec<String> = map
+            .iter()
+            .filter(|(_, (sc, _))| *sc == scope)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in keys {
+            if let Some((_, tok)) = map.remove(&k) {
+                tok.cancel();
+            }
+        }
+    }
+
     pub fn cancel_all_streams(&self) {
         let mut map = self.active_streams.lock();
-        for (_, tok) in map.drain() {
+        for (_, (_, tok)) in map.drain() {
             tok.cancel();
         }
     }
@@ -340,10 +538,80 @@ impl AppState {
         let toast = self.native_toast.lock().take();
         drop(toast);
 
+        #[cfg(windows)]
+        {
+            let ov = self.native_overlay.lock().take();
+            drop(ov);
+        }
+
         let _ = self.ocr_worker.close();
 
         self.frames.clear();
         release_capture_gpu_resources();
+    }
+}
+
+pub fn window_bg_color(dark: bool) -> Color {
+    if dark {
+        Color(10, 10, 10, 255) // #0A0A0A
+    } else {
+        Color(255, 255, 255, 255) // #FFFFFF
+    }
+}
+
+pub fn apply_window_chrome(win: &WebviewWindow, dark: bool, round_corners: bool) {
+    let _ = win.set_background_color(Some(window_bg_color(dark)));
+    #[cfg(windows)]
+    if let Ok(hwnd) = win.hwnd() {
+        apply_dwm_window_theme(hwnd.0 as isize, dark, round_corners);
+    }
+}
+
+pub fn sync_all_themes(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let dark = state.resolved_dark_mode();
+    if let Some(bar) = state.native_bar.lock().as_ref() {
+        bar.set_dark_mode(dark);
+    }
+    if let Some(toast) = state.native_toast.lock().as_ref() {
+        toast.set_dark_mode(dark);
+    }
+    for (label, round) in [("settings", false), ("result-card", true), ("ask-ai", true)] {
+        if let Some(w) = app.get_webview_window(label) {
+            apply_window_chrome(&w, dark, round);
+        }
+    }
+}
+
+pub fn sync_tray_menu_labels(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let paused = state.user_selection_paused.load(Ordering::Acquire);
+    let hk = state.config.lock().hotkeys.clone();
+    let guard = state.tray_items.lock();
+    if let Some(items) = guard.as_ref() {
+        let fmt_sc = |label: &str, sc: &str| {
+            let trimmed = sc.trim();
+            if trimmed.is_empty() {
+                label.to_string()
+            } else {
+                format!("{label} ({trimmed})")
+            }
+        };
+        let _ = items.capture.set_text(fmt_sc("截图取景 / 复制", &hk.screenshot));
+        let _ = items
+            .silent_ocr
+            .set_text(fmt_sc("静默识别文本 (复制)", &hk.silent_ocr));
+        let _ = items
+            .shot_translate
+            .set_text(fmt_sc("截图翻译", &hk.screenshot_translate));
+        let _ = items.toggle_sel.set_text(if paused {
+            "全局划词：已暂停（点击恢复）"
+        } else {
+            "全局划词：已开启（点击暂停）"
+        });
+        let _ = items
+            .restore_ai
+            .set_text(fmt_sc("恢复上次 AI 对话", &hk.restore_ask_ai));
     }
 }
 
@@ -382,27 +650,151 @@ pub fn shutdown_runtime_resources(app: &AppHandle) {
     app.state::<AppState>().shutdown();
 }
 
+/// Show a single non-overlapping desktop notification when `show_toast` is enabled.
+/// Prefers `NativeToast` (always-on-top, multi-monitor, DPI-aware, zero WebView overlap)
+/// and falls back to the WebView event only if `NativeToast` failed to initialize.
 pub fn emit_toast(app: &AppHandle, message: impl Into<String>) {
-    let msg = message.into();
-    let _ = app.emit("snaplex-toast", &msg);
     let state = app.state::<AppState>();
     let show_toast = state.config.lock().general.show_toast;
-    if show_toast {
-        if let Some(toast) = state.native_toast.lock().as_ref() {
-            toast.show(&msg);
-        }
+    if !show_toast {
+        return;
+    }
+    let msg = message.into();
+    let guard = state.native_toast.lock();
+    if let Some(toast) = guard.as_ref() {
+        toast.show(&msg);
+    } else {
+        drop(guard);
+        let _ = app.emit("snaplex-toast", &msg);
     }
 }
 
 pub fn close_overlay_and_resume(app: &AppHandle, state: &AppState) {
+    if let Some(active) = state.active_overlay.lock().take() {
+        state.frames.remove(&active.frame_id);
+    }
+    #[cfg(windows)]
+    if let Some(ov) = state.native_overlay.lock().as_ref() {
+        ov.hide();
+    }
     if let Some(win) = app.get_webview_window("overlay") {
         let _ = win.destroy();
     }
     state.resume_selection_monitor();
 }
 
+/// Reveal the prepared screenshot overlay once WebView2 has decoded and painted the frozen desktop
+/// frame into the GPU swapchain (or from the safety fallback timeout). Idempotent per `frame_id`.
+/// On Windows, `NativeOverlay` renders natively without WebView2 so this is a harmless no-op.
+#[cfg(windows)]
+pub fn reveal_overlay_impl(_app: &AppHandle, _frame_id: &str) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn reveal_overlay_impl(app: &AppHandle, frame_id: &str) -> bool {
+    let (bounds, was_cloaked) = {
+        let state = app.state::<AppState>();
+        let mut guard = state.active_overlay.lock();
+        let Some(active) = guard.as_mut() else {
+            return false;
+        };
+        if active.frame_id != frame_id || active.revealed {
+            return false;
+        }
+        active.revealed = true;
+        (active.bounds, active.cloaked)
+    };
+
+    let app_main = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(win) = app_main.get_webview_window("overlay") {
+            if !was_cloaked {
+                let _ = win.show();
+            }
+            let _ = win.set_position(tauri::PhysicalPosition::new(bounds.x, bounds.y));
+            let _ = win.set_size(tauri::PhysicalSize::new(bounds.width, bounds.height));
+            let _ = win.set_focus();
+        }
+    });
+    true
+}
+
+/// Schedule an auto-dismiss check for unpinned floating card windows (`result-card` / `ask-ai`)
+/// after `WM_ACTIVATE(WA_INACTIVE)` fires on the top-level HWND.
+fn schedule_floating_card_deactivate_check(
+    app: AppHandle,
+    label: &'static str,
+    scope: StreamScope,
+) {
+    tauri::async_runtime::spawn(async move {
+        // Short settle lets Windows finalize GetForegroundWindow & any owned popup transition
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        let state = app.state::<AppState>();
+        if state.is_window_pinned(label) {
+            return;
+        }
+        let opened_at = match label {
+            "result-card" => *state.result_card_opened_at.lock(),
+            "ask-ai" => *state.ask_ai_opened_at.lock(),
+            _ => None,
+        };
+        if opened_at
+            .map(|t| t.elapsed() < Duration::from_millis(350))
+            .unwrap_or(false)
+        {
+            return;
+        }
+        if let Some(w) = app.get_webview_window(label) {
+            #[cfg(windows)]
+            if let Ok(hwnd) = w.hwnd() {
+                if is_hwnd_or_owned_foreground(hwnd.0 as isize) {
+                    return;
+                }
+            }
+            state.cancel_streams_in_scope(scope);
+            let _ = w.close();
+        }
+    });
+}
+
+/// Install the Win32 `WM_ACTIVATE(WA_INACTIVE)` outside-click guard on the Win32 UI thread
+/// that owns `win`.
+#[cfg(windows)]
+async fn install_card_deactivate_guard_on_main_thread(
+    app: &AppHandle,
+    win: &WebviewWindow,
+    label: &'static str,
+    scope: StreamScope,
+) {
+    let Some(hwnd_raw) = win.hwnd().ok().map(|h| h.0 as isize) else {
+        return;
+    };
+    let app_cb = app.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let _ = app.run_on_main_thread(move || {
+        if let Err(e) = attach_outside_deactivate_guard(hwnd_raw, move || {
+            schedule_floating_card_deactivate_check(app_cb.clone(), label, scope);
+        }) {
+            tracing::warn!(label, error = %e, "failed to attach outside deactivate guard");
+        }
+        let _ = tx.send(());
+    });
+    if tokio::time::timeout(Duration::from_secs(2), rx).await.is_err() {
+        tracing::warn!(label, "timed out waiting for outside deactivate guard install");
+    }
+}
+
 pub async fn open_or_focus_settings_window(app: AppHandle, section: Option<String>) {
+    let build_guard = app
+        .state::<AppState>()
+        .window_build_lock
+        .clone()
+        .lock_owned()
+        .await;
+    let dark = app.state::<AppState>().resolved_dark_mode();
     if let Some(w) = app.get_webview_window("settings") {
+        apply_window_chrome(&w, dark, false);
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
@@ -418,14 +810,17 @@ pub async fn open_or_focus_settings_window(app: AppHandle, section: Option<Strin
     };
     let url = WebviewUrl::App(url_str.into());
     match WebviewWindowBuilder::new(&app, "settings", url)
-        .title("Snaplex — 设置中心与控制台")
+        .title("Snaplex — 设置中心")
         .inner_size(1040.0, 720.0)
         .min_inner_size(820.0, 560.0)
+        .background_color(window_bg_color(dark))
         .resizable(true)
         .center()
+        .visible(false)
         .build()
     {
         Ok(w) => {
+            apply_window_chrome(&w, dark, false);
             let _ = w.show();
             let _ = w.set_focus();
         }
@@ -433,6 +828,7 @@ pub async fn open_or_focus_settings_window(app: AppHandle, section: Option<Strin
             tracing::error!(error = %e, "failed to recreate settings window");
         }
     }
+    drop(build_guard);
 }
 
 pub async fn open_result_card_window(
@@ -440,20 +836,38 @@ pub async fn open_result_card_window(
     task: ResultCardInitPayload,
     cursor: Option<(i32, i32)>,
 ) -> Result<(), String> {
-    {
+    let (dark, pinned) = {
         let state = app.state::<AppState>();
-        state.cancel_all_streams();
+        // Only cancel ResultCard-scoped streams so active Ask AI streams are never interrupted!
+        state.cancel_streams_in_scope(StreamScope::ResultCard);
         *state.pending_card_task.lock() = Some(task.clone());
-    }
+        *state.result_card_opened_at.lock() = Some(Instant::now());
+        (
+            state.resolved_dark_mode(),
+            state.is_window_pinned("result-card"),
+        )
+    };
 
+    let build_guard = app
+        .state::<AppState>()
+        .window_build_lock
+        .clone()
+        .lock_owned()
+        .await;
     if let Some(w) = app.get_webview_window("result-card") {
-        if let Some((cx, cy)) = cursor {
-            let scale = w.scale_factor().unwrap_or(1.0);
-            let pw = (540.0 * scale).round() as i32;
-            let ph = (480.0 * scale).round() as i32;
-            let (px, py) = clamp_window_near_cursor(cx, cy, pw, ph);
-            let _ = w.set_position(PhysicalPosition::new(px, py));
+        apply_window_chrome(&w, dark, true);
+        let _ = w.set_always_on_top(pinned);
+        // Only reposition if NOT pinned; pinned cards keep the user's chosen screen position.
+        if !pinned {
+            if let Some((cx, cy)) = cursor {
+                let scale = monitor_scale_at_point(cx, cy);
+                let pw = (540.0 * scale).round() as i32;
+                let ph = (480.0 * scale).round() as i32;
+                let (px, py) = clamp_window_near_cursor(cx, cy, pw, ph);
+                let _ = w.set_position(PhysicalPosition::new(px, py));
+            }
         }
+        *app.state::<AppState>().result_card_opened_at.lock() = Some(Instant::now());
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
@@ -467,15 +881,52 @@ pub async fn open_result_card_window(
         WebviewUrl::App("index.html?win=result-card".into()),
     )
     .title("Snaplex — 翻译与精讲")
+    .decorations(false)
+    .shadow(true)
+    .background_color(window_bg_color(dark))
     .inner_size(540.0, 480.0)
     .min_inner_size(380.0, 300.0)
     .resizable(true)
-    .always_on_top(true)
+    .always_on_top(pinned)
     .visible(false);
 
     let win = builder.build().map_err(|e| e.to_string())?;
+    drop(build_guard);
+    apply_window_chrome(&win, dark, true);
+
+    // On Windows, install a Win32 WM_ACTIVATE(WA_INACTIVE) subclass on the UI thread instead of
+    // relying on tao 0.38's WindowEvent::Focused(false), which misfires on WebView2 child WM_KILLFOCUS.
+    #[cfg(windows)]
+    {
+        install_card_deactivate_guard_on_main_thread(
+            &app,
+            &win,
+            "result-card",
+            StreamScope::ResultCard,
+        )
+        .await;
+    }
+
+    let app_ev = app.clone();
+    win.on_window_event(move |event| match event {
+        #[cfg(not(windows))]
+        WindowEvent::Focused(false) => {
+            schedule_floating_card_deactivate_check(
+                app_ev.clone(),
+                "result-card",
+                StreamScope::ResultCard,
+            );
+        }
+        WindowEvent::Destroyed => {
+            app_ev
+                .state::<AppState>()
+                .cancel_streams_in_scope(StreamScope::ResultCard);
+        }
+        _ => {}
+    });
+
     if let Some((cx, cy)) = cursor {
-        let scale = win.scale_factor().unwrap_or(1.0);
+        let scale = monitor_scale_at_point(cx, cy);
         let pw = (540.0 * scale).round() as i32;
         let ph = (480.0 * scale).round() as i32;
         let (px, py) = clamp_window_near_cursor(cx, cy, pw, ph);
@@ -483,6 +934,8 @@ pub async fn open_result_card_window(
     } else {
         let _ = win.center();
     }
+    // Refresh grace timestamp right when showing (builder.build() can take 200-500ms on cold start)
+    *app.state::<AppState>().result_card_opened_at.lock() = Some(Instant::now());
     let _ = win.show();
     let _ = win.set_focus();
     Ok(())
@@ -493,38 +946,72 @@ pub async fn open_ask_ai_window(
     new_payload: Option<TextPayload>,
     cursor: Option<(i32, i32)>,
 ) -> Result<(), String> {
-    let session = {
+    let is_new_session = new_payload.is_some();
+    let (session, dark, pinned) = {
         let state = app.state::<AppState>();
-        if let Some(p) = new_payload {
+        let is_pinned = state.is_window_pinned("ask-ai");
+        *state.ask_ai_opened_at.lock() = Some(Instant::now());
+        let sess = if let Some(p) = new_payload {
+            // Cancel any in-flight Ask AI stream before archiving and switching sessions
+            state.cancel_streams_in_scope(StreamScope::AskAi);
+            // Archive previous non-empty session before starting a new selection conversation
+            if let Some(prev) = state.ask_ai_session.lock().clone() {
+                state.archive_ask_ai_session(prev);
+            }
             let next = AskAiSessionState {
                 session_id: uuid::Uuid::new_v4().to_string(),
                 selected_text: Some(p.text),
                 source_app: Some(p.source_app),
                 turns: Vec::new(),
-                pinned: false,
+                pinned: is_pinned,
             };
             *state.ask_ai_session.lock() = Some(next.clone());
             next
         } else {
             let mut guard = state.ask_ai_session.lock();
-            if let Some(existing) = guard.as_ref() {
+            if let Some(existing) = guard.as_mut() {
+                existing.pinned = is_pinned;
                 existing.clone()
             } else {
                 let empty = AskAiSessionState {
                     session_id: uuid::Uuid::new_v4().to_string(),
+                    pinned: is_pinned,
                     ..Default::default()
                 };
                 *guard = Some(empty.clone());
                 empty
             }
-        }
+        };
+        (sess, state.resolved_dark_mode(), is_pinned)
     };
 
+    let build_guard = app
+        .state::<AppState>()
+        .window_build_lock
+        .clone()
+        .lock_owned()
+        .await;
     if let Some(w) = app.get_webview_window("ask-ai") {
+        apply_window_chrome(&w, dark, true);
+        let _ = w.set_always_on_top(pinned);
+        if !pinned {
+            if let Some((cx, cy)) = cursor {
+                let scale = monitor_scale_at_point(cx, cy);
+                let pw = (580.0 * scale).round() as i32;
+                let ph = (560.0 * scale).round() as i32;
+                let (px, py) = clamp_window_near_cursor(cx, cy, pw, ph);
+                let _ = w.set_position(PhysicalPosition::new(px, py));
+            }
+        }
+        *app.state::<AppState>().ask_ai_opened_at.lock() = Some(Instant::now());
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
-        let _ = w.emit("ask-ai-session-update", &session);
+        // Only push session reset when starting a new selection payload; focusing an already-open
+        // Ask AI window (Ctrl+Alt+I / tray restore) must NOT abort active streams or wipe drafts!
+        if is_new_session {
+            let _ = w.emit("ask-ai-session-update", &session);
+        }
         return Ok(());
     }
 
@@ -534,16 +1021,40 @@ pub async fn open_ask_ai_window(
         WebviewUrl::App("index.html?win=ask-ai".into()),
     )
     .title("Snaplex — 问 AI")
+    .decorations(false)
+    .shadow(true)
+    .background_color(window_bg_color(dark))
     .inner_size(580.0, 560.0)
     .min_inner_size(400.0, 380.0)
     .resizable(true)
-    .always_on_top(true)
+    .always_on_top(pinned)
     .visible(false)
     .build()
     .map_err(|e| e.to_string())?;
+    drop(build_guard);
+    apply_window_chrome(&win, dark, true);
+
+    #[cfg(windows)]
+    {
+        install_card_deactivate_guard_on_main_thread(&app, &win, "ask-ai", StreamScope::AskAi).await;
+    }
+
+    let app_ev = app.clone();
+    win.on_window_event(move |event| match event {
+        #[cfg(not(windows))]
+        WindowEvent::Focused(false) => {
+            schedule_floating_card_deactivate_check(app_ev.clone(), "ask-ai", StreamScope::AskAi);
+        }
+        WindowEvent::Destroyed => {
+            app_ev
+                .state::<AppState>()
+                .cancel_streams_in_scope(StreamScope::AskAi);
+        }
+        _ => {}
+    });
 
     if let Some((cx, cy)) = cursor {
-        let scale = win.scale_factor().unwrap_or(1.0);
+        let scale = monitor_scale_at_point(cx, cy);
         let pw = (580.0 * scale).round() as i32;
         let ph = (560.0 * scale).round() as i32;
         let (px, py) = clamp_window_near_cursor(cx, cy, pw, ph);
@@ -551,75 +1062,213 @@ pub async fn open_ask_ai_window(
     } else {
         let _ = win.center();
     }
+    *app.state::<AppState>().ask_ai_opened_at.lock() = Some(Instant::now());
     let _ = win.show();
     let _ = win.set_focus();
     Ok(())
+}
+
+struct OverlayCaptureGuard<'a>(&'a AtomicBool);
+impl Drop for OverlayCaptureGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 pub async fn start_screenshot_overlay_impl(
     app: AppHandle,
     mode: &str,
 ) -> Result<FrameMetadata, String> {
+    let t_ov = Instant::now();
     let state = app.state::<AppState>();
     if state.is_shutting_down() {
         return Err("application is shutting down".into());
     }
 
+    // Prevent concurrent hotkey double-trigger from racing on the single overlay instance
+    if state
+        .overlay_capturing
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        if let Some(active) = state.active_overlay.lock().as_ref() {
+            if let Some(frame) = state.frames.get(&active.frame_id) {
+                return Ok(frame.metadata());
+            }
+        }
+        return Err("screenshot capture already in progress".into());
+    }
+    let _capture_guard = OverlayCaptureGuard(&state.overlay_capturing);
+
     if let Some(mon) = state.selection_monitor.lock().as_ref() {
         mon.set_paused(true);
     }
+
+    // Hide our own floating UI & any active overlay BEFORE capturing the desktop
+    // so neither the ActionBar nor a previous dimmed overlay ever leaks into the new screenshot.
+    let mut hid_any_ui = false;
     if let Some(bar) = state.native_bar.lock().as_ref() {
+        if bar.is_visible() {
+            hid_any_ui = true;
+        }
         bar.hide();
     }
+    if let Some(toast) = state.native_toast.lock().as_ref() {
+        if toast.is_visible() {
+            hid_any_ui = true;
+        }
+        toast.hide();
+    }
+    #[cfg(windows)]
+    if let Some(ov) = state.native_overlay.lock().as_ref() {
+        if ov.is_visible() {
+            hid_any_ui = true;
+        }
+        ov.hide();
+    }
     if let Some(wb) = app.get_webview_window("action-bar") {
+        if wb.is_visible().unwrap_or(false) {
+            hid_any_ui = true;
+        }
         let _ = wb.hide();
     }
+    if let Some(prev) = state.active_overlay.lock().take() {
+        state.frames.remove(&prev.frame_id);
+        hid_any_ui = true;
+    }
+    if let Some(existing) = app.get_webview_window("overlay") {
+        hid_any_ui = true;
+        let _ = existing.destroy();
+    }
+    if hid_any_ui {
+        // Let DWM finish removing hidden/destroyed Snaplex windows before desktop capture
+        tokio::time::sleep(Duration::from_millis(45)).await;
+    }
 
-    let frame = match tokio::task::spawn_blocking(snaplex_core::capture::capture_virtual_desktop).await
-    {
-        Ok(Ok(frame)) => frame,
-        Ok(Err(e)) => {
-            state.resume_selection_monitor();
-            return Err(e.to_string());
-        }
-        Err(e) => {
-            state.resume_selection_monitor();
-            return Err(format!("capture task join error: {e}"));
-        }
-    };
+    let frame =
+        match tokio::task::spawn_blocking(snaplex_core::capture::capture_virtual_desktop).await {
+            Ok(Ok(frame)) => frame,
+            Ok(Err(e)) => {
+                state.resume_selection_monitor();
+                return Err(e.to_string());
+            }
+            Err(e) => {
+                state.resume_selection_monitor();
+                return Err(format!("capture task join error: {e}"));
+            }
+        };
     if state.is_shutting_down() {
         release_capture_gpu_resources();
         return Err("application is shutting down".into());
     }
     let meta = frame.metadata();
     let frame_id = meta.id.clone();
-    state.frames.insert(frame);
+    let frame_arc = state.frames.insert(frame);
+    *state.active_overlay.lock() = Some(ActiveOverlayState {
+        frame_id: frame_id.clone(),
+        #[cfg(not(windows))]
+        bounds: meta.bounds,
+        #[cfg(not(windows))]
+        cloaked: false,
+        #[cfg(not(windows))]
+        revealed: false,
+    });
 
-    if let Some(existing) = app.get_webview_window("overlay") {
-        let _ = existing.destroy();
+    // Windows: display immediately with pure-Rust Win32 NativeOverlay (zero WebView2 / zero hang / zero black flash)
+    #[cfg(windows)]
+    {
+        let ov_mode = OverlayMode::from_str_lossy(mode);
+        let showed = {
+            let guard = state.native_overlay.lock();
+            if let Some(ov) = guard.as_ref() {
+                ov.show(frame_arc, ov_mode);
+                true
+            } else {
+                false
+            }
+        };
+        if showed {
+            tracing::info!(
+                mode,
+                frame_id = %frame_id,
+                capture_backend = %meta.capture_backend,
+                capture_ms = meta.capture_ms,
+                total_ms = t_ov.elapsed().as_millis() as u64,
+                "native screenshot overlay shown"
+            );
+            return Ok(meta);
+        }
+        close_overlay_and_resume(&app, &state);
+        Err("native screenshot overlay unavailable".into())
     }
 
-    let url = WebviewUrl::App(
-        format!("index.html?win=overlay&frameId={frame_id}&mode={mode}").into(),
-    );
-    let win = WebviewWindowBuilder::new(&app, "overlay", url)
-        .title("Snaplex Capture Overlay")
-        .decorations(false)
-        .shadow(false)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .resizable(false)
-        .visible(false)
-        .build()
-        .map_err(|e| {
-            close_overlay_and_resume(&app, &state);
-            e.to_string()
-        })?;
+    #[cfg(not(windows))]
+    {
+        let _ = frame_arc;
+        let _ = t_ov;
+        let url = WebviewUrl::App(
+            format!("index.html?win=overlay&frameId={frame_id}&mode={mode}").into(),
+        );
+        let build_guard = state.window_build_lock.clone().lock_owned().await;
+        let win = WebviewWindowBuilder::new(&app, "overlay", url)
+            .title("Snaplex Capture Overlay")
+            .decorations(false)
+            .shadow(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(false)
+            .focused(false)
+            .visible(false)
+            .build()
+            .map_err(|e| {
+                close_overlay_and_resume(&app, &state);
+                e.to_string()
+            })?;
+        drop(build_guard);
 
-    let _ = win.set_position(tauri::PhysicalPosition::new(meta.bounds.x, meta.bounds.y));
-    let _ = win.set_size(tauri::PhysicalSize::new(meta.bounds.width, meta.bounds.height));
-    let _ = win.show();
-    let _ = win.set_focus();
+        let app_destroy = app.clone();
+        let frame_id_destroy = frame_id.clone();
+        win.on_window_event(move |event| {
+            if let WindowEvent::Destroyed = event {
+                let st = app_destroy.state::<AppState>();
+                st.frames.remove(&frame_id_destroy);
+                let should_resume = {
+                    let mut guard = st.active_overlay.lock();
+                    if guard
+                        .as_ref()
+                        .map(|a| a.frame_id == frame_id_destroy)
+                        .unwrap_or(false)
+                    {
+                        *guard = None;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_resume {
+                    st.resume_selection_monitor();
+                }
+            }
+        });
 
-    Ok(meta)
+        let _ = win.set_position(tauri::PhysicalPosition::new(meta.bounds.x, meta.bounds.y));
+        let _ = win.set_size(tauri::PhysicalSize::new(
+            meta.bounds.width,
+            meta.bounds.height,
+        ));
+
+        let app_fallback = app.clone();
+        let frame_id_fallback = frame_id.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(3000)).await;
+            if reveal_overlay_impl(&app_fallback, &frame_id_fallback) {
+                tracing::warn!(
+                    frame_id = %frame_id_fallback,
+                    "overlay reveal fallback timer fired after 3000ms"
+                );
+            }
+        });
+
+        Ok(meta)
+    }
 }

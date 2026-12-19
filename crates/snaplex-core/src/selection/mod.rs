@@ -58,17 +58,45 @@ pub struct HookMetrics {
 
 #[cfg(windows)]
 fn is_point_in_self_process(x: i32, y: i32) -> bool {
-    use windows::Win32::Foundation::POINT;
-    use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, WindowFromPoint};
+    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetWindowThreadProcessId, WindowFromPoint, GA_ROOT, GA_ROOTOWNER,
+    };
+
+    let self_pid = std::process::id();
+    let belongs_to_self = |h: HWND| -> bool {
+        if h.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(h, Some(&mut pid));
+        }
+        pid != 0 && pid == self_pid
+    };
 
     unsafe {
         let hwnd = WindowFromPoint(POINT { x, y });
         if hwnd.0.is_null() {
             return false;
         }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        pid != 0 && pid == std::process::id()
+        // Check child HWND directly AND top-level root/owner ancestors so WebView2 child HWNDs
+        // (owned by msedgewebview2.exe inside our own pinned result-card/ask-ai windows) are caught!
+        belongs_to_self(hwnd)
+            || belongs_to_self(GetAncestor(hwnd, GA_ROOT))
+            || belongs_to_self(GetAncestor(hwnd, GA_ROOTOWNER))
+    }
+}
+
+#[cfg(windows)]
+fn is_ctrl_alt_or_win_held() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN,
+    };
+    unsafe {
+        [VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
+            .iter()
+            .any(|vk| (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0)
     }
 }
 
@@ -110,9 +138,22 @@ pub fn extract_current_selection_with_trace(
         );
     }
 
-    // Because NativeActionBar uses WS_EX_NOACTIVATE, clicking/dragging on our own action bar
-    // keeps GetForegroundWindow() pointing at the external app. Check WindowFromPoint first!
-    if trigger.kind != TriggerKind::ManualHotkey && is_point_in_self_process(trigger.x, trigger.y) {
+    // Skip automatic mouse selection when Ctrl/Alt/Win is held (e.g. Ctrl+Click links, Alt+Drag)
+    // so we never misfire or break the user's held modifier keys via Safe Ctrl+C fallback.
+    if trigger.kind != TriggerKind::ManualHotkey && is_ctrl_alt_or_win_held() {
+        tracing::debug!("selection skipped: Ctrl/Alt/Win modifier held");
+        return (
+            None,
+            mk_trace(String::new(), "blocked_modifier", "按下修饰键（Ctrl/Alt/Win）跳过自动取词".into()),
+        );
+    }
+
+    // Because NativeActionBar uses WS_EX_NOACTIVATE and pinned WebView2 cards may not be foreground,
+    // check WindowFromPoint (including root ancestors) at both mouse-up and mouse-down points!
+    if trigger.kind != TriggerKind::ManualHotkey
+        && (is_point_in_self_process(trigger.x, trigger.y)
+            || is_point_in_self_process(trigger.down_x, trigger.down_y))
+    {
         tracing::debug!("selection skipped: mouse trigger occurred over self process window");
         return (
             None,

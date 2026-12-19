@@ -1,14 +1,16 @@
 use crate::state::{
     close_overlay_and_resume, emit_toast, open_ask_ai_window, open_or_focus_settings_window,
-    open_result_card_window, start_screenshot_overlay_impl, AiStreamEvent, AppState,
-    AskAiSessionState, FeatureSlot, ResultCardInitPayload, ResultCardKind, SaveConfigResult,
+    open_result_card_window, reveal_overlay_impl, start_screenshot_overlay_impl, sync_all_themes,
+    sync_tray_menu_labels, AiStreamEvent, AppState, AskAiSessionState, FeatureSlot, HotkeyConflict,
+    ResultCardInitPayload, ResultCardKind, SaveConfigResult, StreamScope,
 };
 use snaplex_core::ai::{
     build_ask_ai_messages, build_intensive_messages, build_quick_translate_messages,
     build_vlm_ocr_messages, build_vlm_translate_messages, builtin_provider_presets,
-    encode_bgra_for_vlm, resolve_intensive_mode, stream_chat_completion,
+    encode_bgra_for_vlm, fetch_provider_models as core_fetch_provider_models,
+    open_url_in_default_browser, resolve_intensive_mode, stream_chat_completion,
     test_provider_connection as core_test_provider, AiError, AiErrorKind, AskAiTurn,
-    ConnectionTestResult, IntensiveMode, ProviderPreset,
+    ConnectionTestResult, FetchModelsResult, IntensiveMode, ProviderPreset,
 };
 use snaplex_core::capture::clipboard::{write_clipboard_unicode_text, write_image_dual_format};
 use snaplex_core::capture::enumerate_displays;
@@ -21,13 +23,14 @@ use snaplex_core::ocr::{current_process_memory_stats, merge_paragraphs, RapidOcr
 use snaplex_core::selection::filter::SelectionBlacklist;
 use snaplex_core::selection::{current_cursor_pos, SelectionTrace};
 use snaplex_core::storage::{
-    compute_cache_key, normalize_cache_text, AppConfig, CacheStats, OcrEngineMode,
-    ScreenshotTranslateEngine,
+    compute_cache_key, default_quick_prompts, is_process_elevated, normalize_cache_text,
+    open_path_in_explorer, set_launch_at_startup, AppConfig, CacheStats, OcrEngineMode,
+    ProviderConfig, ProxyConfig, QuickPrompt, ScreenshotTranslateEngine,
 };
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 use tauri::ipc::Channel;
-use tauri::{AppHandle, Manager, PhysicalPosition, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State, WebviewUrl, WebviewWindowBuilder};
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -48,6 +51,11 @@ pub fn get_memory_stats() -> ProcessMemoryStats {
 }
 
 #[tauri::command]
+pub fn is_running_as_admin() -> bool {
+    is_process_elevated()
+}
+
+#[tauri::command]
 pub fn get_provider_presets() -> Vec<ProviderPreset> {
     builtin_provider_presets()
 }
@@ -58,11 +66,13 @@ pub fn get_selection_paused(state: State<'_, AppState>) -> bool {
 }
 
 #[tauri::command]
-pub fn set_selection_paused(state: State<'_, AppState>, paused: bool) -> bool {
+pub fn set_selection_paused(app: AppHandle, state: State<'_, AppState>, paused: bool) -> bool {
     state.user_selection_paused.store(paused, Ordering::SeqCst);
     if let Some(mon) = state.selection_monitor.lock().as_ref() {
         mon.set_paused(paused);
     }
+    sync_tray_menu_labels(&app);
+    let _ = app.emit("selection-paused-changed", paused);
     paused
 }
 
@@ -87,13 +97,12 @@ pub fn get_frame_metadata(
         .ok_or_else(|| format!("frame not found: {frame_id}"))
 }
 
-#[tauri::command]
-pub async fn copy_cropped_frame(
+pub(crate) async fn execute_copy_cropped_frame(
     app: AppHandle,
-    state: State<'_, AppState>,
     frame_id: String,
     rect: PhysicalRect,
 ) -> Result<CropCopySummary, String> {
+    let state = app.state::<AppState>();
     let frame = state
         .frames
         .get(&frame_id)
@@ -118,6 +127,16 @@ pub async fn copy_cropped_frame(
         height: ch,
         dpi_scale,
     })
+}
+
+#[tauri::command]
+pub async fn copy_cropped_frame(
+    app: AppHandle,
+    _state: State<'_, AppState>,
+    frame_id: String,
+    rect: PhysicalRect,
+) -> Result<CropCopySummary, String> {
+    execute_copy_cropped_frame(app, frame_id, rect).await
 }
 
 async fn run_ocr_on_crop(
@@ -178,14 +197,13 @@ async fn run_ocr_on_crop(
     .map_err(|e| format!("ocr task join error: {e}"))?
 }
 
-#[tauri::command]
-pub async fn ocr_cropped_frame(
+pub(crate) async fn execute_ocr_cropped_frame(
     app: AppHandle,
-    state: State<'_, AppState>,
     frame_id: String,
     rect: PhysicalRect,
     merge_paragraphs: Option<bool>,
 ) -> Result<OcrOutput, String> {
+    let state = app.state::<AppState>();
     let frame = state
         .frames
         .get(&frame_id)
@@ -231,12 +249,22 @@ pub async fn ocr_cropped_frame(
 }
 
 #[tauri::command]
-pub async fn translate_cropped_frame(
+pub async fn ocr_cropped_frame(
     app: AppHandle,
-    state: State<'_, AppState>,
+    _state: State<'_, AppState>,
+    frame_id: String,
+    rect: PhysicalRect,
+    merge_paragraphs: Option<bool>,
+) -> Result<OcrOutput, String> {
+    execute_ocr_cropped_frame(app, frame_id, rect, merge_paragraphs).await
+}
+
+pub(crate) async fn execute_translate_cropped_frame(
+    app: AppHandle,
     frame_id: String,
     rect: PhysicalRect,
 ) -> Result<(), String> {
+    let state = app.state::<AppState>();
     let frame = state
         .frames
         .get(&frame_id)
@@ -327,6 +355,16 @@ pub async fn translate_cropped_frame(
 }
 
 #[tauri::command]
+pub async fn translate_cropped_frame(
+    app: AppHandle,
+    _state: State<'_, AppState>,
+    frame_id: String,
+    rect: PhysicalRect,
+) -> Result<(), String> {
+    execute_translate_cropped_frame(app, frame_id, rect).await
+}
+
+#[tauri::command]
 pub async fn retry_empty_ocr_with_vlm(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -357,6 +395,11 @@ pub fn cancel_overlay(app: AppHandle, state: State<'_, AppState>, frame_id: Opti
 }
 
 #[tauri::command]
+pub fn reveal_overlay(app: AppHandle, frame_id: String) -> bool {
+    reveal_overlay_impl(&app, &frame_id)
+}
+
+#[tauri::command]
 pub fn show_native_action_bar(state: State<'_, AppState>, x: i32, y: i32) -> Result<(), String> {
     if let Some(bar) = state.native_bar.lock().as_ref() {
         bar.show_at(x, y);
@@ -375,6 +418,12 @@ pub fn hide_native_action_bar(state: State<'_, AppState>) {
 
 #[tauri::command]
 pub async fn show_webview_action_bar(app: AppHandle, x: i32, y: i32) -> Result<usize, String> {
+    let build_guard = app
+        .state::<AppState>()
+        .window_build_lock
+        .clone()
+        .lock_owned()
+        .await;
     let win = if let Some(w) = app.get_webview_window("action-bar") {
         w
     } else {
@@ -395,14 +444,23 @@ pub async fn show_webview_action_bar(app: AppHandle, x: i32, y: i32) -> Result<u
         .build()
         .map_err(|e| e.to_string())?
     };
+    drop(build_guard);
 
     let _ = win.set_position(PhysicalPosition::new(x, y));
 
     #[cfg(windows)]
     let subclassed = {
-        let hwnd = win.hwnd().map_err(|e| e.to_string())?;
-        snaplex_core::action_bar::apply_webview_noactivate_guard(hwnd.0 as isize)
-            .map_err(|e| e.to_string())?
+        let hwnd_raw = win.hwnd().map_err(|e| e.to_string())?.0 as isize;
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<usize, String>>();
+        let _ = app.run_on_main_thread(move || {
+            let res = snaplex_core::action_bar::apply_webview_noactivate_guard(hwnd_raw)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), rx)
+            .await
+            .map_err(|_| "main thread subclass task timed out".to_string())?
+            .map_err(|_| "main thread subclass task cancelled".to_string())??
     };
     #[cfg(not(windows))]
     let subclassed = 0usize;
@@ -458,7 +516,7 @@ pub async fn start_translate_stream(
     endpoint.session_id = Some(format!("snaplex-tr-{request_id}"));
     let lang = target_lang.unwrap_or_else(|| state.config.lock().screenshot.target_language.clone());
     let msgs = build_quick_translate_messages(&payload.text, &lang);
-    let cancel_token = state.register_stream(&request_id);
+    let cancel_token = state.register_stream(&request_id, StreamScope::ResultCard);
 
     let _ = channel.send(AiStreamEvent::Started {
         request_id: request_id.clone(),
@@ -549,7 +607,7 @@ pub async fn start_intensive_stream(
     };
     endpoint.session_id = Some(format!("snaplex-int-{request_id}"));
     let msgs = build_intensive_messages(&payload, resolved_mode);
-    let cancel_token = state.register_stream(&request_id);
+    let cancel_token = state.register_stream(&request_id, StreamScope::ResultCard);
 
     let _ = channel.send(AiStreamEvent::Started {
         request_id: request_id.clone(),
@@ -620,7 +678,7 @@ pub async fn start_vlm_translate_stream(
     endpoint.session_id = Some(format!("snaplex-vlm-{request_id}"));
     let lang = target_lang.unwrap_or_else(|| state.config.lock().screenshot.target_language.clone());
     let msgs = build_vlm_translate_messages(&image_data_url, &lang);
-    let cancel_token = state.register_stream(&request_id);
+    let cancel_token = state.register_stream(&request_id, StreamScope::ResultCard);
 
     let _ = channel.send(AiStreamEvent::Started {
         request_id: request_id.clone(),
@@ -689,7 +747,7 @@ pub async fn start_ask_ai_stream(
             .unwrap_or_else(|| format!("snaplex-ask-{request_id}")),
     );
     let msgs = build_ask_ai_messages(selected_text.as_deref(), &history, &question);
-    let cancel_token = state.register_stream(&request_id);
+    let cancel_token = state.register_stream(&request_id, StreamScope::AskAi);
 
     let _ = channel.send(AiStreamEvent::Started {
         request_id: request_id.clone(),
@@ -734,13 +792,39 @@ pub fn cancel_ai_stream(state: State<'_, AppState>, request_id: String) -> bool 
 }
 
 #[tauri::command]
-pub fn get_ask_ai_session(state: State<'_, AppState>) -> Option<AskAiSessionState> {
-    state.ask_ai_session.lock().clone()
+pub fn get_ask_ai_session(app: AppHandle, state: State<'_, AppState>) -> Option<AskAiSessionState> {
+    let actual_pinned = app
+        .get_webview_window("ask-ai")
+        .and_then(|w| w.is_always_on_top().ok())
+        .unwrap_or_else(|| state.is_window_pinned("ask-ai"));
+    state.set_window_pinned_state("ask-ai", actual_pinned);
+    state.ask_ai_session.lock().clone().map(|mut s| {
+        s.pinned = actual_pinned;
+        s
+    })
 }
 
 #[tauri::command]
 pub fn save_ask_ai_session(state: State<'_, AppState>, session: AskAiSessionState) {
-    *state.ask_ai_session.lock() = Some(session);
+    state.save_ask_ai_session_state(session);
+}
+
+#[tauri::command]
+pub fn get_ask_ai_history(state: State<'_, AppState>) -> Vec<AskAiSessionState> {
+    state.ask_ai_history.lock().clone()
+}
+
+#[tauri::command]
+pub fn switch_ask_ai_session(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<AskAiSessionState, String> {
+    let actual_pinned = app
+        .get_webview_window("ask-ai")
+        .and_then(|w| w.is_always_on_top().ok())
+        .unwrap_or_else(|| state.is_window_pinned("ask-ai"));
+    state.switch_ask_ai_session_state(&session_id, actual_pinned)
 }
 
 #[tauri::command]
@@ -757,11 +841,42 @@ pub async fn restore_last_ask_ai(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn set_window_pinned(app: AppHandle, label: String, pinned: bool) -> Result<(), String> {
+pub fn get_window_pinned(app: AppHandle, state: State<'_, AppState>, label: String) -> bool {
+    if let Some(actual) = app
+        .get_webview_window(&label)
+        .and_then(|w| w.is_always_on_top().ok())
+    {
+        state.set_window_pinned_state(&label, actual);
+        return actual;
+    }
+    state.is_window_pinned(&label)
+}
+
+#[tauri::command]
+pub fn set_window_pinned(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    label: String,
+    pinned: bool,
+) -> Result<(), String> {
     if let Some(w) = app.get_webview_window(&label) {
         w.set_always_on_top(pinned).map_err(|e| e.to_string())?;
     }
+    state.set_window_pinned_state(&label, pinned);
     Ok(())
+}
+
+#[tauri::command]
+pub fn sync_system_theme(app: AppHandle) {
+    sync_all_themes(&app);
+}
+
+#[tauri::command]
+pub fn preview_settings_window_theme(app: AppHandle, theme: String) {
+    let dark = snaplex_core::storage::resolve_theme_is_dark(&theme);
+    if let Some(w) = app.get_webview_window("settings") {
+        crate::state::apply_window_chrome(&w, dark, false);
+    }
 }
 
 #[tauri::command]
@@ -772,6 +887,21 @@ pub async fn open_settings_window(app: AppHandle, section: Option<String>) {
 #[tauri::command]
 pub fn get_app_config(state: State<'_, AppState>) -> AppConfig {
     state.config.lock().clone()
+}
+
+#[tauri::command]
+pub fn get_default_quick_prompts() -> Vec<QuickPrompt> {
+    default_quick_prompts()
+}
+
+#[tauri::command]
+pub fn has_any_usable_provider(state: State<'_, AppState>) -> bool {
+    state.has_any_usable_provider()
+}
+
+#[tauri::command]
+pub fn get_hotkey_conflicts(state: State<'_, AppState>) -> Vec<HotkeyConflict> {
+    state.hotkey_conflicts.lock().clone()
 }
 
 #[tauri::command]
@@ -797,9 +927,18 @@ pub async fn save_app_config(
             config.screenshot.ocr_idle_unload_secs,
         ));
 
+    if let Err(e) = set_launch_at_startup(config.general.launch_at_startup) {
+        tracing::warn!(error = %e, "failed to sync launch-at-startup registry entry");
+    }
+
     *state.config.lock() = config.clone();
 
+    sync_all_themes(&app);
     let hotkey_conflicts = crate::register_configured_hotkeys(&app);
+    *state.hotkey_conflicts.lock() = hotkey_conflicts.clone();
+    sync_tray_menu_labels(&app);
+    let _ = app.emit("config-updated", &config);
+
     Ok(SaveConfigResult {
         config,
         hotkey_conflicts,
@@ -826,7 +965,10 @@ pub fn set_provider_api_key(
 }
 
 #[tauri::command]
-pub fn delete_provider_api_key(state: State<'_, AppState>, provider_id: String) -> Result<(), String> {
+pub fn delete_provider_api_key(
+    state: State<'_, AppState>,
+    provider_id: String,
+) -> Result<(), String> {
     let key_ref = {
         let cfg = state.config.lock();
         cfg.provider(&provider_id)
@@ -856,23 +998,28 @@ pub async fn test_provider_connection(
     state: State<'_, AppState>,
     provider_id: String,
     api_key_override: Option<String>,
+    provider_override: Option<ProviderConfig>,
+    proxy_override: Option<ProxyConfig>,
     model: String,
     test_vision: bool,
 ) -> Result<ConnectionTestResult, AiError> {
     let (provider, proxy, stored_key) = {
         let cfg = state.config.lock();
-        let p = cfg.provider(&provider_id).cloned().ok_or_else(|| {
-            AiError::new(
-                AiErrorKind::MissingConfig,
-                format!("未找到供应商 {provider_id}，请先保存配置后再测试。"),
-            )
-        })?;
+        let p = match provider_override {
+            Some(ov) => ov,
+            None => cfg.provider(&provider_id).cloned().ok_or_else(|| {
+                AiError::new(
+                    AiErrorKind::MissingConfig,
+                    format!("未找到供应商 {provider_id}，请先保存配置后再测试。"),
+                )
+            })?,
+        };
         let key = state
             .vault
             .lock()
             .get_secret(&p.key_ref)
             .map_err(|e| AiError::new(AiErrorKind::MissingConfig, e.to_string()))?;
-        (p, cfg.proxy.clone(), key)
+        (p, proxy_override.unwrap_or_else(|| cfg.proxy.clone()), key)
     };
 
     let effective_key = api_key_override
@@ -883,6 +1030,94 @@ pub async fn test_provider_connection(
         .or(stored_key);
 
     core_test_provider(&provider, effective_key.as_deref(), &model, &proxy, test_vision).await
+}
+
+#[tauri::command]
+pub async fn fetch_provider_models(
+    state: State<'_, AppState>,
+    provider_id: String,
+    api_key_override: Option<String>,
+    provider_override: Option<ProviderConfig>,
+    proxy_override: Option<ProxyConfig>,
+) -> Result<FetchModelsResult, AiError> {
+    let (provider, proxy, stored_key) = {
+        let cfg = state.config.lock();
+        let p = match provider_override {
+            Some(ov) => ov,
+            None => cfg.provider(&provider_id).cloned().ok_or_else(|| {
+                AiError::new(
+                    AiErrorKind::MissingConfig,
+                    format!("未找到供应商 {provider_id}，请先保存配置后再拉取模型。"),
+                )
+            })?,
+        };
+        let key = state
+            .vault
+            .lock()
+            .get_secret(&p.key_ref)
+            .map_err(|e| AiError::new(AiErrorKind::MissingConfig, e.to_string()))?;
+        (p, proxy_override.unwrap_or_else(|| cfg.proxy.clone()), key)
+    };
+
+    let effective_key = api_key_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or(stored_key);
+
+    core_fetch_provider_models(&provider, effective_key.as_deref(), &proxy).await
+}
+
+#[tauri::command]
+pub fn copy_text_to_clipboard(text: String) -> Result<(), String> {
+    write_clipboard_unicode_text(&text).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("mailto:"))
+    {
+        return Err("仅允许打开 http / https / mailto 外部链接".into());
+    }
+    open_url_in_default_browser(trimmed).map_err(|e| e.to_string())
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogInfo {
+    pub data_dir: String,
+    pub log_path: String,
+    pub content: String,
+}
+
+#[tauri::command]
+pub fn open_data_dir(state: State<'_, AppState>) -> Result<(), String> {
+    let _ = std::fs::create_dir_all(&state.data_dir);
+    open_path_in_explorer(&state.data_dir).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_recent_logs(state: State<'_, AppState>, max_lines: Option<usize>) -> LogInfo {
+    let log_path = state.data_dir.join("snaplex.log");
+    let limit = max_lines.unwrap_or(160).clamp(20, 1000);
+    let content = match std::fs::read_to_string(&log_path) {
+        Ok(raw) => {
+            let lines: Vec<&str> = raw.lines().collect();
+            let start = lines.len().saturating_sub(limit);
+            lines[start..].join("\n")
+        }
+        Err(_) => "暂无运行日志（日志文件将在运行过程中自动生成）。".into(),
+    };
+    LogInfo {
+        data_dir: state.data_dir.display().to_string(),
+        log_path: log_path.display().to_string(),
+        content,
+    }
 }
 
 #[tauri::command]

@@ -1,4 +1,9 @@
 pub mod clipboard;
+pub mod overlay;
+
+pub use overlay::{OverlayAction, OverlayEvent, OverlayMode};
+#[cfg(windows)]
+pub use overlay::NativeOverlay;
 
 use crate::models::{
     DisplayInfo, FrameMetadata, PhysicalRect, Result, SnaplexError, VirtualDesktopBounds,
@@ -677,6 +682,75 @@ fn capture_via_dxgi_cached(
     }
 }
 
+/// Per Microsoft DXGI Desktop Duplication semantics, `LastPresentTime == 0` indicates a
+/// cursor-only metadata update or an uninitialized initial surface with no valid desktop image.
+#[inline]
+fn should_accept_dxgi_frame(last_present_time: i64) -> bool {
+    last_present_time != 0
+}
+
+/// Sample pixels inside a `[x0..x0+w, y0..y0+h]` sub-rectangle of a BGRA canvas
+/// to detect uninitialized / all-black monitor surfaces.
+fn region_has_non_zero(
+    canvas: &[u8],
+    canvas_w: usize,
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+) -> bool {
+    if w == 0 || h == 0 || canvas_w == 0 {
+        return false;
+    }
+    let stride = canvas_w * 4;
+    let step_y = (h / 32).max(1);
+    let step_x = (w / 64).max(1);
+    let mut y = 0usize;
+    while y < h {
+        let row_off = (y0 + y) * stride;
+        let mut x = 0usize;
+        while x < w {
+            let off = row_off + (x0 + x) * 4;
+            if off + 3 <= canvas.len()
+                && (canvas[off] != 0 || canvas[off + 1] != 0 || canvas[off + 2] != 0)
+            {
+                return true;
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+    false
+}
+
+#[cfg(windows)]
+fn backfill_monitor_via_gdi(
+    canvas: &mut [u8],
+    bounds: VirtualDesktopBounds,
+    disp: &DisplayInfo,
+) -> Result<()> {
+    let mon_bounds = VirtualDesktopBounds {
+        x: disp.x,
+        y: disp.y,
+        width: disp.width,
+        height: disp.height,
+    };
+    let mon_bgra = capture_via_gdi(mon_bounds)?;
+    let dst_x0 = (disp.x - bounds.x).max(0) as usize;
+    let dst_y0 = (disp.y - bounds.y).max(0) as usize;
+    let copy_w = (disp.width as usize).min(bounds.width as usize - dst_x0);
+    let copy_h = (disp.height as usize).min(bounds.height as usize - dst_y0);
+    let src_stride = disp.width as usize * 4;
+    let dst_stride = bounds.width as usize * 4;
+    for row in 0..copy_h {
+        let src_off = row * src_stride;
+        let dst_off = (dst_y0 + row) * dst_stride + dst_x0 * 4;
+        canvas[dst_off..dst_off + copy_w * 4]
+            .copy_from_slice(&mon_bgra[src_off..src_off + copy_w * 4]);
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 fn capture_via_dxgi_cached_once(
     displays: &[DisplayInfo],
@@ -710,12 +784,18 @@ fn capture_via_dxgi_cached_once(
         .checked_mul(bounds.height as usize)
         .and_then(|n| n.checked_mul(4))
         .ok_or_else(|| SnaplexError::Capture("virtual desktop size overflow".into()))?;
+    let has_prev_frame = cache
+        .last_frame_bgra
+        .as_ref()
+        .map(|b| b.len() == total_bytes)
+        .unwrap_or(false);
     let mut canvas = cache
         .last_frame_bgra
         .clone()
         .filter(|b| b.len() == total_bytes)
         .unwrap_or_else(|| vec![0u8; total_bytes]);
     let mut got_any_new_frame = false;
+    let mut needs_gdi_backfill: Vec<DisplayInfo> = Vec::new();
 
     unsafe {
         for out in &mut cache.outputs {
@@ -731,10 +811,13 @@ fn capture_via_dxgi_cached_once(
                 } else {
                     20
                 };
-                match out.dupl.AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource) {
+                match out
+                    .dupl
+                    .AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource)
+                {
                     Ok(()) => {
                         if let Some(res) = resource {
-                            if frame_info.LastPresentTime != 0 || attempt + 1 >= max_attempts {
+                            if should_accept_dxgi_frame(frame_info.LastPresentTime) {
                                 acquired = Some(res);
                                 break;
                             }
@@ -742,7 +825,7 @@ fn capture_via_dxgi_cached_once(
                         let _ = out.dupl.ReleaseFrame();
                     }
                     Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                        if was_warm && cache.last_frame_bgra.is_some() {
+                        if was_warm && has_prev_frame {
                             // Screen unchanged since last DXGI frame; reuse previous buffer cleanly!
                             break;
                         }
@@ -760,6 +843,11 @@ fn capture_via_dxgi_cached_once(
             }
 
             let Some(resource) = acquired else {
+                // On cold start (no previous cached desktop), a static secondary monitor can
+                // time out on DXGI; backfill its exact rect from GDI so it is NEVER solid black!
+                if !has_prev_frame {
+                    needs_gdi_backfill.push(out.display.clone());
+                }
                 continue;
             };
 
@@ -769,6 +857,13 @@ fn capture_via_dxgi_cached_once(
             })?;
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             src_tex.GetDesc(&mut desc);
+
+            // Guard against rotated/mismatched surface dimensions by falling back to GDI for this output
+            if desc.Width != out.display.width || desc.Height != out.display.height {
+                let _ = out.dupl.ReleaseFrame();
+                needs_gdi_backfill.push(out.display.clone());
+                continue;
+            }
 
             if out.staging.is_none()
                 || out.staging_w != desc.Width
@@ -864,18 +959,38 @@ fn capture_via_dxgi_cached_once(
 
             out.context.Unmap(staging, 0);
             copy_result?;
-            got_any_new_frame = true;
+
+            // Detect blank uninitialized per-monitor DXGI surface on cold start
+            if !has_prev_frame
+                && !region_has_non_zero(&canvas, bounds.width as usize, dst_x0, dst_y0, copy_w, copy_h)
+            {
+                needs_gdi_backfill.push(out.display.clone());
+            } else {
+                got_any_new_frame = true;
+            }
         }
     }
 
-    if !got_any_new_frame && cache.last_frame_bgra.is_none() {
-        return Err(SnaplexError::Capture("DXGI acquired 0 frames".into()));
+    if !got_any_new_frame && !has_prev_frame {
+        return Err(SnaplexError::Capture("DXGI acquired 0 non-blank frames".into()));
     }
 
-    let sample_non_zero = canvas
-        .chunks_exact(4)
-        .step_by((canvas.len() / 4 / 2048).max(1))
-        .any(|px| px[0] != 0 || px[1] != 0 || px[2] != 0);
+    for disp in &needs_gdi_backfill {
+        tracing::info!(
+            display = %disp.device_name,
+            "backfilling static/blank DXGI output via GDI BitBlt"
+        );
+        backfill_monitor_via_gdi(&mut canvas, bounds, disp)?;
+    }
+
+    let sample_non_zero = region_has_non_zero(
+        &canvas,
+        bounds.width as usize,
+        0,
+        0,
+        bounds.width as usize,
+        bounds.height as usize,
+    );
     if !sample_non_zero {
         return Err(SnaplexError::Capture(
             "DXGI returned blank initial frame".into(),
@@ -1150,5 +1265,26 @@ mod tests {
         assert_eq!(&cropped[4..8], &[2, 2, 100, 255]);
         assert_eq!(&cropped[8..12], &[1, 3, 100, 255]);
         assert_eq!(&cropped[12..16], &[2, 3, 100, 255]);
+    }
+
+    #[test]
+    fn region_has_non_zero_detects_single_blank_monitor_in_dual_canvas() {
+        // Simulated 8x4 dual-monitor canvas: left half (0..4) populated, right half (4..8) all black
+        let mut canvas = vec![0u8; 8 * 4 * 4];
+        for y in 0..4usize {
+            for x in 0..4usize {
+                let off = (y * 8 + x) * 4;
+                canvas[off..off + 4].copy_from_slice(&[30, 40, 50, 255]);
+            }
+        }
+        assert!(region_has_non_zero(&canvas, 8, 0, 0, 4, 4));
+        assert!(!region_has_non_zero(&canvas, 8, 4, 0, 4, 4));
+    }
+
+    #[test]
+    fn dxgi_frame_acceptance_rejects_zero_present_time() {
+        assert!(!should_accept_dxgi_frame(0));
+        assert!(should_accept_dxgi_frame(1));
+        assert!(should_accept_dxgi_frame(123_456_789));
     }
 }

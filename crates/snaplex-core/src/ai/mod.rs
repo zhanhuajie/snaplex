@@ -3,9 +3,11 @@ pub mod prompts;
 pub mod search;
 
 pub use gateway::{
-    build_http_client, chat_completions_url, encode_bgra_for_vlm, stream_chat_completion,
-    test_provider_connection, AiEndpointConfig, AiError, AiErrorKind, ConnectionTestResult,
-    SseLineParser, SseParsedEvent,
+    auto_model_params, build_http_client, chat_completions_url, encode_bgra_for_vlm,
+    fetch_provider_models, is_reasoning_model, models_url, parse_models_response,
+    stream_chat_completion, test_provider_connection, AiEndpointConfig, AiError, AiErrorKind,
+    AutoParamScenario, ConnectionTestResult, FetchModelsResult, RemoteModelInfo, SseLineParser,
+    SseParsedEvent,
 };
 pub use prompts::{
     build_ask_ai_messages, build_intensive_messages, build_quick_translate_messages,

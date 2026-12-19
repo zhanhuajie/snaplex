@@ -1,9 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { AlertCircle, Copy, Languages, Loader2, ScanText, X } from "lucide-react";
+import {
+  computeOverlayToolbarAndBadge,
+  resizeOverlayRect,
+  type OverlayResizeHandle,
+} from "../../utils/overlayLayout";
 import type { FrameMetadata, PhysicalRect } from "../../types";
 
 type OverlayMode = "normal" | "silent_ocr" | "translate";
-type HandleId = "n" | "s" | "e" | "w" | "nw" | "ne" | "sw" | "se";
+type HandleId = OverlayResizeHandle;
 
 interface CssRect {
   x: number;
@@ -29,6 +35,25 @@ function clampRect(r: CssRect, maxW: number, maxH: number): CssRect {
   return { x, y, w, h };
 }
 
+function findScaleAtPhysicalPoint(
+  meta: FrameMetadata | null,
+  localPx: number,
+  localPy: number
+): number | null {
+  if (!meta) return null;
+  const gx = meta.bounds.x + localPx;
+  const gy = meta.bounds.y + localPy;
+  const hit = meta.displays.find(
+    (d) =>
+      !d.isVirtual &&
+      gx >= d.x &&
+      gx < d.x + d.width &&
+      gy >= d.y &&
+      gy < d.y + d.height
+  );
+  return hit ? hit.scaleFactor : meta.primaryScale;
+}
+
 export const OverlayWindow: React.FC<{ frameId: string }> = ({ frameId }) => {
   const overlayMode = useMemo<OverlayMode>(() => {
     const m = new URLSearchParams(window.location.search).get("mode");
@@ -37,15 +62,82 @@ export const OverlayWindow: React.FC<{ frameId: string }> = ({ frameId }) => {
   }, []);
 
   const [meta, setMeta] = useState<FrameMetadata | null>(null);
-  const [imgLoadedMs, setImgLoadedMs] = useState<number | null>(null);
-  const [imgError, setImgError] = useState<string | null>(null);
+  const [imgLoaded, setImgLoaded] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [rect, setRect] = useState<CssRect | null>(null);
   const [interaction, setInteraction] = useState<InteractionState | null>(null);
   const [cursor, setCursor] = useState({ x: 0, y: 0 });
+  const [hasMoved, setHasMoved] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
-  const mountTs = useRef<number>(performance.now());
+  const [viewport, setViewport] = useState(() => ({
+    vw: window.innerWidth || 1920,
+    vh: window.innerHeight || 1080,
+  }));
+
+  useEffect(() => {
+    const onResize = () => {
+      setViewport({
+        vw: window.innerWidth || 1920,
+        vh: window.innerHeight || 1080,
+      });
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
   const imgRef = useRef<HTMLImageElement | null>(null);
   const magCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const rectRef = useRef<CssRect | null>(null);
+  const interactionRef = useRef<InteractionState | null>(null);
+  const busyRef = useRef<boolean>(false);
+  const revealSentRef = useRef<boolean>(false);
+
+  const updateRect = useCallback((next: CssRect | null) => {
+    rectRef.current = next;
+    setRect(next);
+  }, []);
+
+  const triggerReveal = useCallback(() => {
+    if (revealSentRef.current) return;
+    revealSentRef.current = true;
+    void invoke("reveal_overlay", { frameId }).catch(() => {});
+  }, [frameId]);
+
+  const handleImageReady = useCallback(() => {
+    const img = imgRef.current;
+    const finishAndReveal = () => {
+      setImgLoaded(true);
+      // Wait 2 animation frames so Chromium commits the decoded frozen screenshot to the GPU
+      // swapchain BEFORE uncloaking, with an 80ms cap in case rAF is throttled on non-cloaked fallback.
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        triggerReveal();
+      };
+      const cap = window.setTimeout(done, 80);
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          window.clearTimeout(cap);
+          done();
+        });
+      });
+    };
+
+    if (img && typeof img.decode === "function") {
+      img.decode().then(finishAndReveal).catch(finishAndReveal);
+    } else {
+      finishAndReveal();
+    }
+  }, [triggerReveal]);
+
+  // Handle cached/already-complete <img> before React attaches onLoad
+  useEffect(() => {
+    const img = imgRef.current;
+    if (img && img.complete && img.naturalWidth > 0) {
+      handleImageReady();
+    }
+  }, [frameId, handleImageReady]);
 
   // On Windows WebView2, Tauri custom protocol `snap` is served on `http://snap.localhost/...`
   const frameUrl = useMemo(
@@ -56,16 +148,30 @@ export const OverlayWindow: React.FC<{ frameId: string }> = ({ frameId }) => {
   useEffect(() => {
     invoke<FrameMetadata>("get_frame_metadata", { frameId })
       .then(setMeta)
-      .catch((e) => setImgError(String(e)));
+      .catch((e) => setActionError(`加载截屏元数据失败：${String(e)}`));
   }, [frameId]);
+
+  const getScales = useCallback(() => {
+    const vw = window.innerWidth || 1;
+    const vh = window.innerHeight || 1;
+    const img = imgRef.current;
+    const scaleX = meta
+      ? meta.width / vw
+      : img && img.naturalWidth
+      ? img.naturalWidth / vw
+      : window.devicePixelRatio || 1;
+    const scaleY = meta
+      ? meta.height / vh
+      : img && img.naturalHeight
+      ? img.naturalHeight / vh
+      : window.devicePixelRatio || 1;
+    return { scaleX, scaleY, vw, vh };
+  }, [meta]);
 
   const toPhysicalRect = useCallback(
     (r: CssRect | null): PhysicalRect | null => {
       if (!r) return null;
-      const vw = window.innerWidth || 1;
-      const vh = window.innerHeight || 1;
-      const scaleX = meta ? meta.width / vw : window.devicePixelRatio;
-      const scaleY = meta ? meta.height / vh : window.devicePixelRatio;
+      const { scaleX, scaleY } = getScales();
       return {
         x: Math.round(r.x * scaleX),
         y: Math.round(r.y * scaleY),
@@ -73,26 +179,43 @@ export const OverlayWindow: React.FC<{ frameId: string }> = ({ frameId }) => {
         height: Math.max(1, Math.round(r.h * scaleY)),
       };
     },
-    [meta]
+    [getScales]
   );
 
   const physicalRect = useMemo(() => toPhysicalRect(rect), [rect, toPhysicalRect]);
 
+  const physicalCursor = useMemo(() => {
+    const { scaleX, scaleY } = getScales();
+    return {
+      x: Math.round(cursor.x * scaleX),
+      y: Math.round(cursor.y * scaleY),
+    };
+  }, [cursor, getScales]);
+
+  const activeDpiScale = useMemo(() => {
+    if (physicalRect) {
+      return findScaleAtPhysicalPoint(
+        meta,
+        physicalRect.x + Math.round(physicalRect.width / 2),
+        physicalRect.y + Math.round(physicalRect.height / 2)
+      );
+    }
+    return findScaleAtPhysicalPoint(meta, physicalCursor.x, physicalCursor.y);
+  }, [meta, physicalRect, physicalCursor]);
+
   // Draw zoomed 4x magnifier preview around cursor
   useEffect(() => {
+    if (!hasMoved) return;
     const canvas = magCanvasRef.current;
     const img = imgRef.current;
-    if (!canvas || !img || imgLoadedMs === null) return;
+    if (!canvas || !img || !imgLoaded) return;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    const vw = window.innerWidth || 1;
-    const vh = window.innerHeight || 1;
-    const scaleX = (meta ? meta.width : img.naturalWidth) / vw;
-    const scaleY = (meta ? meta.height : img.naturalHeight) / vh;
+    const { scaleX, scaleY } = getScales();
     const px = cursor.x * scaleX;
     const py = cursor.y * scaleY;
-    const sampleSize = 28; // 28x28 physical pixels -> 112x112 canvas (4x zoom)
+    const sampleSize = 28;
 
     ctx.imageSmoothingEnabled = false;
     ctx.fillStyle = "#09090b";
@@ -108,7 +231,7 @@ export const OverlayWindow: React.FC<{ frameId: string }> = ({ frameId }) => {
       canvas.width,
       canvas.height
     );
-  }, [cursor, imgLoadedMs, meta]);
+  }, [cursor, hasMoved, imgLoaded, getScales]);
 
   const handleCancel = useCallback(() => {
     void invoke("cancel_overlay", { frameId });
@@ -116,21 +239,26 @@ export const OverlayWindow: React.FC<{ frameId: string }> = ({ frameId }) => {
 
   const runCopyImage = useCallback(
     async (target: PhysicalRect | null) => {
-      if (!target || target.width < 2 || target.height < 2 || busy) return;
+      if (!target || target.width < 2 || target.height < 2 || busyRef.current) return;
+      busyRef.current = true;
+      setActionError(null);
       setBusy("正在复制图像...");
       try {
         await invoke("copy_cropped_frame", { frameId, rect: target });
       } catch (e) {
-        console.error(e);
+        setActionError(`复制图像失败：${String(e)}`);
+        busyRef.current = false;
         setBusy(null);
       }
     },
-    [busy, frameId]
+    [frameId]
   );
 
   const runOcrCopy = useCallback(
     async (target: PhysicalRect | null) => {
-      if (!target || target.width < 2 || target.height < 2 || busy) return;
+      if (!target || target.width < 2 || target.height < 2 || busyRef.current) return;
+      busyRef.current = true;
+      setActionError(null);
       setBusy("正在识别文本...");
       try {
         await invoke("ocr_cropped_frame", {
@@ -138,16 +266,19 @@ export const OverlayWindow: React.FC<{ frameId: string }> = ({ frameId }) => {
           rect: target,
         });
       } catch (e) {
-        console.error(e);
+        setActionError(`文字识别失败：${String(e)}`);
+        busyRef.current = false;
         setBusy(null);
       }
     },
-    [busy, frameId]
+    [frameId]
   );
 
   const runTranslateCrop = useCallback(
     async (target: PhysicalRect | null) => {
-      if (!target || target.width < 2 || target.height < 2 || busy) return;
+      if (!target || target.width < 2 || target.height < 2 || busyRef.current) return;
+      busyRef.current = true;
+      setActionError(null);
       setBusy("正在启动截图翻译...");
       try {
         await invoke("translate_cropped_frame", {
@@ -155,21 +286,40 @@ export const OverlayWindow: React.FC<{ frameId: string }> = ({ frameId }) => {
           rect: target,
         });
       } catch (e) {
-        console.error(e);
+        setActionError(`截图翻译失败：${String(e)}`);
+        busyRef.current = false;
         setBusy(null);
       }
     },
-    [busy, frameId]
+    [frameId]
   );
 
-  const keyHandlersRef = useRef({ handleCancel, runCopyImage, physicalRect });
-  keyHandlersRef.current = { handleCancel, runCopyImage, physicalRect };
+  const runPrimaryAction = useCallback(
+    (target: PhysicalRect | null) => {
+      if (overlayMode === "silent_ocr") {
+        void runOcrCopy(target);
+      } else if (overlayMode === "translate") {
+        void runTranslateCrop(target);
+      } else {
+        void runCopyImage(target);
+      }
+    },
+    [overlayMode, runCopyImage, runOcrCopy, runTranslateCrop]
+  );
+
+  const keyHandlersRef = useRef({ handleCancel, runPrimaryAction, runCopyImage, physicalRect });
+  keyHandlersRef.current = { handleCancel, runPrimaryAction, runCopyImage, physicalRect };
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        e.preventDefault();
         keyHandlersRef.current.handleCancel();
-      } else if (e.key === "Enter" || (e.ctrlKey && e.key.toLowerCase() === "c")) {
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        keyHandlersRef.current.runPrimaryAction(keyHandlersRef.current.physicalRect);
+      } else if (e.ctrlKey && e.key.toLowerCase() === "c") {
+        e.preventDefault();
         void keyHandlersRef.current.runCopyImage(keyHandlersRef.current.physicalRect);
       }
     };
@@ -179,91 +329,105 @@ export const OverlayWindow: React.FC<{ frameId: string }> = ({ frameId }) => {
 
   const beginHandle = (kind: InteractionState["kind"], e: React.MouseEvent) => {
     e.stopPropagation();
-    if (e.button !== 0 || busy || !rect) return;
-    setInteraction({
+    const curRect = rectRef.current;
+    if (e.button !== 0 || busyRef.current || !curRect) return;
+    const next: InteractionState = {
       kind,
       startX: e.clientX,
       startY: e.clientY,
-      orig: { ...rect },
-    });
+      orig: { ...curRect },
+    };
+    interactionRef.current = next;
+    setInteraction(next);
   };
+
+  const applyPointerMove = useCallback(
+    (clientX: number, clientY: number) => {
+      setHasMoved((prev) => (prev ? prev : true));
+      setCursor({ x: clientX, y: clientY });
+      const active = interactionRef.current;
+      if (!active) return;
+
+      const vw = window.innerWidth || 1;
+      const vh = window.innerHeight || 1;
+      const clampedX = Math.max(0, Math.min(clientX, vw));
+      const clampedY = Math.max(0, Math.min(clientY, vh));
+      const dx = clampedX - active.startX;
+      const dy = clampedY - active.startY;
+      const o = active.orig;
+
+      if (active.kind === "create") {
+        const x = Math.min(active.startX, clampedX);
+        const y = Math.min(active.startY, clampedY);
+        const w = Math.abs(dx);
+        const h = Math.abs(dy);
+        updateRect({ x, y, w, h });
+        return;
+      }
+
+      if (active.kind === "move") {
+        updateRect(clampRect({ x: o.x + dx, y: o.y + dy, w: o.w, h: o.h }, vw, vh));
+        return;
+      }
+
+      updateRect(resizeOverlayRect(o, active.kind, dx, dy, vw, vh, MIN_SELECT_CSS));
+    },
+    [updateRect]
+  );
 
   const handleMouseMove = (e: React.MouseEvent) => {
-    setCursor({ x: e.clientX, y: e.clientY });
-    if (!interaction) return;
-
-    const vw = window.innerWidth || 1;
-    const vh = window.innerHeight || 1;
-    const dx = e.clientX - interaction.startX;
-    const dy = e.clientY - interaction.startY;
-    const o = interaction.orig;
-
-    if (interaction.kind === "create") {
-      const x = Math.min(interaction.startX, e.clientX);
-      const y = Math.min(interaction.startY, e.clientY);
-      const w = Math.abs(dx);
-      const h = Math.abs(dy);
-      setRect({ x, y, w, h });
-      return;
-    }
-
-    if (interaction.kind === "move") {
-      setRect(clampRect({ x: o.x + dx, y: o.y + dy, w: o.w, h: o.h }, vw, vh));
-      return;
-    }
-
-    let left = o.x;
-    let top = o.y;
-    let right = o.x + o.w;
-    let bottom = o.y + o.h;
-
-    if (interaction.kind.includes("w")) left = Math.min(o.x + dx, right - MIN_SELECT_CSS);
-    if (interaction.kind.includes("e")) right = Math.max(o.x + o.w + dx, left + MIN_SELECT_CSS);
-    if (interaction.kind.includes("n")) top = Math.min(o.y + dy, bottom - MIN_SELECT_CSS);
-    if (interaction.kind.includes("s")) bottom = Math.max(o.y + o.h + dy, top + MIN_SELECT_CSS);
-
-    setRect(
-      clampRect(
-        {
-          x: Math.max(0, left),
-          y: Math.max(0, top),
-          w: Math.max(MIN_SELECT_CSS, right - left),
-          h: Math.max(MIN_SELECT_CSS, bottom - top),
-        },
-        vw,
-        vh
-      )
-    );
+    applyPointerMove(e.clientX, e.clientY);
   };
 
-  const handleMouseUp = () => {
-    if (!interaction) return;
-    const kind = interaction.kind;
+  const handleMouseUp = useCallback(() => {
+    // Atomically consume active interaction so React onMouseUp + window mouseup never fire twice
+    const active = interactionRef.current;
+    if (!active) return;
+    interactionRef.current = null;
+    const kind = active.kind;
     setInteraction(null);
 
-    if (kind === "create" && rect && rect.w >= MIN_SELECT_CSS && rect.h >= MIN_SELECT_CSS) {
-      const target = toPhysicalRect(rect);
+    if (kind === "create") {
+      // Always read synchronous rectRef so fast flick-drags in the same frame never see stale state
+      const latestRect = rectRef.current;
+      // Clear tiny accidental drags (< 4px) so no ghost selection lingers
+      if (!latestRect || latestRect.w < MIN_SELECT_CSS || latestRect.h < MIN_SELECT_CSS) {
+        updateRect(null);
+        return;
+      }
+      const target = toPhysicalRect(latestRect);
       if (overlayMode === "silent_ocr") {
         void runOcrCopy(target);
       } else if (overlayMode === "translate") {
         void runTranslateCrop(target);
       }
     }
-  };
+  }, [overlayMode, runOcrCopy, runTranslateCrop, toPhysicalRect, updateRect]);
+
+  // Guarantee mousemove/mouseup finish interaction cleanly even at screen edges
+  useEffect(() => {
+    if (!interaction) return;
+    const onWindowMove = (e: MouseEvent) => applyPointerMove(e.clientX, e.clientY);
+    window.addEventListener("mousemove", onWindowMove);
+    window.addEventListener("mouseup", handleMouseUp);
+    return () => {
+      window.removeEventListener("mousemove", onWindowMove);
+      window.removeEventListener("mouseup", handleMouseUp);
+    };
+  }, [interaction, applyPointerMove, handleMouseUp]);
 
   const hasSelection = Boolean(rect && rect.w >= MIN_SELECT_CSS && rect.h >= MIN_SELECT_CSS);
-  const modeBadge =
+  const modeHint =
     overlayMode === "silent_ocr"
-      ? "静默识别复制模式（松手即复制）"
+      ? "静默识别文本 · 框选松手即复制 · Esc / 右键取消"
       : overlayMode === "translate"
-      ? "截图翻译模式（松手即翻译）"
-      : "截图取景模式";
+      ? "截图翻译 · 框选松手即翻译 · Esc / 右键取消"
+      : "截图取景 · 拖拽选区，双击或 Enter 复制 · Esc / 右键取消";
 
-  const showMagnifier = !hasSelection || Boolean(interaction);
-  const magLeft =
-    cursor.x + 148 <= window.innerWidth ? cursor.x + 18 : Math.max(8, cursor.x - 134);
-  const magTop =
-    cursor.y + 156 <= window.innerHeight ? cursor.y + 18 : Math.max(8, cursor.y - 148);
+  const showMagnifier = hasMoved && (!hasSelection || Boolean(interaction));
+  const { vw, vh } = viewport;
+  const magLeft = cursor.x + 150 <= vw ? cursor.x + 18 : Math.max(8, cursor.x - 134);
+  const magTop = cursor.y + 158 <= vh ? cursor.y + 18 : Math.max(8, cursor.y - 148);
 
   const handles: { id: HandleId; cursor: string; x: number; y: number }[] = rect
     ? [
@@ -278,46 +442,72 @@ export const OverlayWindow: React.FC<{ frameId: string }> = ({ frameId }) => {
       ]
     : [];
 
+  // Smart clamped, non-overlapping placement for toolbar and size badge
+  const { toolbar: toolbarPos, badge: badgePos } = useMemo(() => {
+    if (!rect) {
+      return {
+        toolbar: { left: 8, top: 8, placement: "below" as const },
+        badge: { left: 8, top: 8 },
+      };
+    }
+    const showToolbar = !interaction && overlayMode === "normal";
+    return computeOverlayToolbarAndBadge(rect, vw, vh, showToolbar);
+  }, [rect, vw, vh, interaction, overlayMode]);
+
   return (
     <div
-      className="relative h-screen w-screen overflow-hidden select-none cursor-crosshair bg-black"
+      className="relative h-screen w-screen overflow-hidden select-none cursor-crosshair bg-transparent"
       onContextMenu={(e) => {
         e.preventDefault();
         handleCancel();
       }}
       onMouseDown={(e) => {
-        if (e.button !== 0 || busy) return;
+        if (e.button !== 0 || busyRef.current) return;
+        setHasMoved(true);
+        setCursor({ x: e.clientX, y: e.clientY });
         const orig = { x: e.clientX, y: e.clientY, w: 0, h: 0 };
-        setRect(orig);
-        setInteraction({ kind: "create", startX: e.clientX, startY: e.clientY, orig });
+        updateRect(orig);
+        const next: InteractionState = { kind: "create", startX: e.clientX, startY: e.clientY, orig };
+        interactionRef.current = next;
+        setInteraction(next);
       }}
       onMouseMove={handleMouseMove}
       onMouseUp={handleMouseUp}
       onDoubleClick={() => {
-        void runCopyImage(physicalRect);
+        if (hasSelection) {
+          runPrimaryAction(physicalRect);
+        }
       }}
     >
       <img
         ref={imgRef}
         src={frameUrl}
         alt="Frozen Desktop"
+        crossOrigin="anonymous"
         draggable={false}
-        onLoad={() => setImgLoadedMs(Math.round(performance.now() - mountTs.current))}
-        onError={() => setImgError("snap:// 图像加载失败")}
+        onLoad={handleImageReady}
+        onError={() => {
+          setActionError("截屏图像加载失败，请按 Esc 取消后重试");
+          triggerReveal();
+        }}
         className="pointer-events-none absolute inset-0 h-full w-full object-fill"
       />
 
       {!hasSelection ? (
         <>
           <div className="pointer-events-none absolute inset-0 bg-black/45" />
-          <div
-            className="pointer-events-none absolute top-0 bottom-0 w-px bg-sky-400/60"
-            style={{ left: cursor.x }}
-          />
-          <div
-            className="pointer-events-none absolute left-0 right-0 h-px bg-sky-400/60"
-            style={{ top: cursor.y }}
-          />
+          {hasMoved && (
+            <>
+            <div
+              className="pointer-events-none absolute top-0 bottom-0 w-px bg-white/60"
+              style={{ left: cursor.x }}
+            />
+            <div
+              className="pointer-events-none absolute left-0 right-0 h-px bg-white/60"
+              style={{ top: cursor.y }}
+            />
+            </>
+          )}
         </>
       ) : (
         rect && (
@@ -341,53 +531,78 @@ export const OverlayWindow: React.FC<{ frameId: string }> = ({ frameId }) => {
 
             {/* Interior drag-to-move zone */}
             <div
-              className="absolute cursor-move ring-2 ring-sky-400"
+              className="absolute cursor-move ring-1.5 ring-white/90"
               style={{ left: rect.x, top: rect.y, width: rect.w, height: rect.h }}
               onMouseDown={(e) => beginHandle("move", e)}
             />
 
-            {/* 8 resize handles */}
+            {/* Four 6px invisible edge drag strips */}
+            {!busy && overlayMode === "normal" && (
+              <>
+                <div
+                  onMouseDown={(e) => beginHandle("n", e)}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                  style={{ left: rect.x + 8, top: rect.y - 3, width: Math.max(0, rect.w - 16), height: 6, cursor: "ns-resize" }}
+                  className="absolute z-10"
+                />
+                <div
+                  onMouseDown={(e) => beginHandle("s", e)}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                  style={{ left: rect.x + 8, top: rect.y + rect.h - 3, width: Math.max(0, rect.w - 16), height: 6, cursor: "ns-resize" }}
+                  className="absolute z-10"
+                />
+                <div
+                  onMouseDown={(e) => beginHandle("w", e)}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                  style={{ left: rect.x - 3, top: rect.y + 8, width: 6, height: Math.max(0, rect.h - 16), cursor: "ew-resize" }}
+                  className="absolute z-10"
+                />
+                <div
+                  onMouseDown={(e) => beginHandle("e", e)}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                  style={{ left: rect.x + rect.w - 3, top: rect.y + 8, width: 6, height: Math.max(0, rect.h - 16), cursor: "ew-resize" }}
+                  className="absolute z-10"
+                />
+              </>
+            )}
+
+            {/* 8 resize handles: 16x16px transparent hit zone wrapping crisp 8x8px visual dot */}
             {!busy &&
               overlayMode === "normal" &&
               handles.map((h) => (
                 <div
                   key={h.id}
                   onMouseDown={(e) => beginHandle(h.id, e)}
+                  onDoubleClick={(e) => e.stopPropagation()}
                   style={{
-                    left: h.x - 4,
-                    top: h.y - 4,
+                    left: h.x - 8,
+                    top: h.y - 8,
                     cursor: h.cursor,
                   }}
-                  className="absolute z-10 h-2 w-2 rounded-xs border border-white bg-sky-400 shadow"
-                />
+                  className="absolute z-20 flex h-4 w-4 items-center justify-center"
+                >
+                  <span className="h-2.5 w-2.5 rounded-xs border border-neutral-900 bg-white shadow" />
+                </div>
               ))}
 
+            {/* Dimension & local-monitor DPI badge */}
             {physicalRect && (
               <div
-                className="pointer-events-none absolute rounded bg-zinc-950/90 px-2 py-0.5 font-mono text-xs text-sky-300 shadow"
-                style={{
-                  left: Math.min(window.innerWidth - 220, Math.max(8, rect.x)),
-                  top: rect.y >= 32 ? rect.y - 26 : rect.y + 8,
-                }}
+                className="pointer-events-none absolute z-20 rounded-md border border-white/15 bg-neutral-950/90 px-2.5 py-0.5 font-mono text-xs font-medium text-neutral-100 shadow-lg backdrop-blur-sm"
+                style={{ left: badgePos.left, top: badgePos.top }}
               >
                 {physicalRect.width} × {physicalRect.height} px
-                {meta ? ` (${Math.round(meta.primaryScale * 100)}% DPI)` : ""}
+                {activeDpiScale ? ` · ${Math.round(activeDpiScale * 100)}%` : ""}
               </div>
             )}
 
+            {/* Floating Action Toolbar */}
             {!interaction && overlayMode === "normal" && (
               <div
-                className="absolute z-20 flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900/95 p-1 text-xs text-zinc-100 shadow-2xl"
-                style={{
-                  left: Math.min(
-                    Math.max(8, window.innerWidth - 310),
-                    Math.max(8, rect.x + rect.w - 290)
-                  ),
-                  top:
-                    rect.y + rect.h + 48 <= window.innerHeight
-                      ? rect.y + rect.h + 8
-                      : Math.max(8, rect.y - 44),
-                }}
+                role="toolbar"
+                aria-label="截图选区操作"
+                className="absolute z-30 flex items-center gap-1 rounded-lg border border-white/15 bg-neutral-950/90 p-1 text-xs text-neutral-100 shadow-2xl backdrop-blur-md"
+                style={{ left: toolbarPos.left, top: toolbarPos.top }}
                 onMouseDown={(e) => e.stopPropagation()}
                 onDoubleClick={(e) => e.stopPropagation()}
               >
@@ -395,33 +610,44 @@ export const OverlayWindow: React.FC<{ frameId: string }> = ({ frameId }) => {
                   type="button"
                   disabled={Boolean(busy)}
                   onClick={() => void runCopyImage(physicalRect)}
-                  className="rounded px-2.5 py-1 hover:bg-zinc-700/80"
+                  title="复制图像到剪贴板 (Enter / Ctrl+C)"
+                  className="inline-flex items-center gap-1.5 rounded-md bg-white px-3 py-1.5 font-medium text-neutral-950 transition-colors hover:bg-neutral-200 disabled:opacity-50 cursor-pointer"
                 >
-                  复制
+                  <Copy className="h-3.5 w-3.5" />
+                  <span>复制</span>
+                  <span className="text-xs opacity-70">↵</span>
                 </button>
                 <button
                   type="button"
                   disabled={Boolean(busy)}
                   onClick={() => void runOcrCopy(physicalRect)}
-                  className="rounded px-2.5 py-1 text-sky-300 hover:bg-zinc-700/80"
+                  title="识别文字并直接复制到剪贴板"
+                  className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 font-medium text-neutral-200 transition-colors hover:bg-white/10 hover:text-white disabled:opacity-50 cursor-pointer"
                 >
-                  识别文本
+                  <ScanText className="h-3.5 w-3.5" />
+                  <span>识别文本</span>
                 </button>
                 <button
                   type="button"
                   disabled={Boolean(busy)}
                   onClick={() => void runTranslateCrop(physicalRect)}
-                  className="rounded px-2.5 py-1 text-emerald-300 hover:bg-zinc-700/80"
+                  title="识别并翻译选区内容"
+                  className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 font-medium text-neutral-200 transition-colors hover:bg-white/10 hover:text-white disabled:opacity-50 cursor-pointer"
                 >
-                  翻译
+                  <Languages className="h-3.5 w-3.5" />
+                  <span>翻译</span>
                 </button>
+                <div className="mx-0.5 h-4 w-px bg-white/15" />
                 <button
                   type="button"
                   disabled={Boolean(busy)}
                   onClick={handleCancel}
-                  className="rounded px-2.5 py-1 text-zinc-400 hover:bg-zinc-700/80 hover:text-zinc-100"
+                  aria-label="取消截图"
+                  title="取消截图 (Esc)"
+                  className="inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-neutral-300 transition-colors hover:bg-white/10 hover:text-white disabled:opacity-50 cursor-pointer"
                 >
-                  取消
+                  <X className="h-3.5 w-3.5" />
+                  <span>取消</span>
                 </button>
               </div>
             )}
@@ -429,36 +655,61 @@ export const OverlayWindow: React.FC<{ frameId: string }> = ({ frameId }) => {
         )
       )}
 
-      {/* Live 4x Magnifier */}
+      {/* Live 4x Magnifier (hidden until first cursor movement) */}
       {showMagnifier && (
         <div
-          className="pointer-events-none fixed z-30 overflow-hidden rounded-lg border border-zinc-600 bg-zinc-950/95 shadow-2xl"
-          style={{ left: magLeft, top: magTop, width: 114 }}
+          className="pointer-events-none fixed z-30 overflow-hidden rounded-lg border border-white/20 bg-neutral-950/95 shadow-2xl"
+          style={{ left: magLeft, top: magTop, width: 116 }}
         >
           <div className="relative h-28 w-28">
             <canvas ref={magCanvasRef} width={112} height={112} className="h-full w-full" />
-            <div className="pointer-events-none absolute inset-y-0 left-1/2 w-px bg-sky-400/75" />
-            <div className="pointer-events-none absolute inset-x-0 top-1/2 h-px bg-sky-400/75" />
+            <div className="pointer-events-none absolute inset-y-0 left-1/2 w-px bg-white/75" />
+            <div className="pointer-events-none absolute inset-x-0 top-1/2 h-px bg-white/75" />
           </div>
-          <div className="border-t border-zinc-800 px-1.5 py-0.5 text-center font-mono text-[10px] text-zinc-300">
-            {physicalRect
+          <div className="border-t border-white/15 px-1.5 py-1 text-center font-mono text-xs text-neutral-200">
+            {physicalRect && hasSelection
               ? `${physicalRect.width}×${physicalRect.height}`
-              : `${Math.round(cursor.x * (meta?.primaryScale || 1))},${Math.round(
-                  cursor.y * (meta?.primaryScale || 1)
-                )}`}
+              : `${physicalCursor.x}, ${physicalCursor.y}`}
           </div>
         </div>
       )}
 
-      {/* Telemetry & Mode pill */}
-      <div className="pointer-events-none fixed left-3 top-3 rounded bg-zinc-950/85 px-2.5 py-1 font-mono text-[11px] text-zinc-300">
-        {imgError
-          ? imgError
-          : meta
-          ? `${modeBadge} · ${meta.width}×${meta.height} · ${meta.captureBackend} ${meta.captureMs}ms · snap:// ${imgLoadedMs ?? "..."}ms`
-          : "Loading frozen frame..."}
-        {busy ? ` · ${busy}` : " · Esc / 右键取消"}
+      {/* Clean Top-Center Mode Capsule (auto-fades while dragging or when selection is active) */}
+      <div
+        className={`pointer-events-none fixed left-1/2 top-4 z-30 -translate-x-1/2 rounded-full border border-white/15 bg-neutral-950/85 px-4 py-1.5 text-xs font-medium text-neutral-100 shadow-xl backdrop-blur-md transition-opacity duration-150 ${
+          busy || !hasSelection ? "opacity-100" : "opacity-0"
+        }`}
+      >
+        {busy ? (
+          <span className="inline-flex items-center gap-2 text-neutral-100">
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            <span>{busy}</span>
+          </span>
+        ) : (
+          <span>{modeHint}</span>
+        )}
       </div>
+
+      {/* Visible Error Banner */}
+      {actionError && (
+        <div
+          role="alert"
+          onMouseDown={(e) => e.stopPropagation()}
+          onDoubleClick={(e) => e.stopPropagation()}
+          className="fixed left-1/2 top-16 z-40 flex max-w-lg -translate-x-1/2 items-center gap-2.5 rounded-xl border border-red-500/60 bg-red-950/95 px-4 py-2.5 text-xs text-red-100 shadow-2xl backdrop-blur"
+        >
+          <AlertCircle className="h-4 w-4 shrink-0 text-red-300" />
+          <span className="flex-1">{actionError}</span>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            aria-label="关闭错误提示"
+            className="rounded px-2 py-0.5 text-red-200 hover:bg-red-900/70"
+          >
+            知道了
+          </button>
+        </div>
+      )}
     </div>
   );
 };

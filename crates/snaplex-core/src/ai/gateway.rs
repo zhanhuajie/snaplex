@@ -56,12 +56,52 @@ impl AiError {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoParamScenario {
+    Fast,
+    Intensive,
+    Chat,
+    Vision,
+}
+
+pub fn is_reasoning_model(model: &str) -> bool {
+    let raw = model.trim().to_ascii_lowercase();
+    let base = raw.rsplit('/').next().unwrap_or(&raw);
+    let is_o_series = ["o1", "o3", "o4"].iter().any(|prefix| {
+        base == *prefix
+            || base.starts_with(&format!("{prefix}-"))
+            || base.starts_with(&format!("{prefix}."))
+            || base.starts_with(&format!("{prefix}_"))
+    });
+    is_o_series
+        || base.contains("reasoner")
+        || base == "r1"
+        || base.contains("-r1")
+        || base.contains("_r1")
+        || base.starts_with("qwq")
+        || base.contains("thinking")
+}
+
+/// Automatically determine optimal `(temperature, max_tokens)` for the given model and scenario.
+/// Returns `temperature: None` for reasoning models so APIs that reject custom temperature succeed.
+pub fn auto_model_params(model: &str, scenario: AutoParamScenario) -> (Option<f32>, u32) {
+    if is_reasoning_model(model) {
+        return (None, 8192);
+    }
+    match scenario {
+        AutoParamScenario::Fast => (Some(0.2), 2048),
+        AutoParamScenario::Intensive => (Some(0.3), 4096),
+        AutoParamScenario::Chat => (Some(0.6), 4096),
+        AutoParamScenario::Vision => (Some(0.2), 2048),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AiEndpointConfig {
     pub base_url: String,
     pub api_key: Option<String>,
     pub model: String,
-    pub temperature: f32,
+    pub temperature: Option<f32>,
     pub max_tokens: u32,
     pub proxy: ProxyConfig,
     pub session_id: Option<String>,
@@ -76,6 +116,21 @@ pub struct ConnectionTestResult {
     pub vision_tested: bool,
     pub vision_ok: Option<bool>,
     pub vision_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteModelInfo {
+    pub id: String,
+    pub owned_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchModelsResult {
+    pub models: Vec<RemoteModelInfo>,
+    pub latency_ms: u64,
+    pub endpoint: String,
 }
 
 pub fn build_http_client(
@@ -341,6 +396,116 @@ pub fn chat_completions_url(base_url: &str) -> String {
     }
 }
 
+pub fn models_url(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let stripped = trimmed
+        .strip_suffix("/chat/completions")
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    if stripped.ends_with("/models") {
+        stripped.to_string()
+    } else {
+        format!("{stripped}/models")
+    }
+}
+
+fn ollama_tags_fallback_url(base_url: &str) -> Option<String> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let stripped = trimmed
+        .strip_suffix("/chat/completions")
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    let stripped = stripped
+        .strip_suffix("/models")
+        .unwrap_or(stripped)
+        .trim_end_matches('/');
+    let base = stripped
+        .strip_suffix("/v1")
+        .unwrap_or(stripped)
+        .trim_end_matches('/');
+    let parsed = reqwest::Url::parse(base).ok()?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return None;
+    }
+    let candidate = format!("{base}/api/tags");
+    if candidate == models_url(base_url) {
+        None
+    } else {
+        Some(candidate)
+    }
+}
+
+pub fn parse_models_response(
+    raw: &str,
+    strip_google_models_prefix: bool,
+) -> std::result::Result<Vec<RemoteModelInfo>, AiError> {
+    let val: Value = serde_json::from_str(raw).map_err(|e| {
+        AiError::new(
+            AiErrorKind::InvalidResponse,
+            format!("解析模型列表 JSON 失败: {e}"),
+        )
+    })?;
+
+    let items = if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
+        arr
+    } else if let Some(arr) = val.get("models").and_then(|v| v.as_array()) {
+        arr
+    } else if let Some(arr) = val.as_array() {
+        arr
+    } else {
+        return Err(AiError::new(
+            AiErrorKind::InvalidResponse,
+            "无法识别上游返回的模型列表格式",
+        ));
+    };
+
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        let (raw_id, owned_by) = if let Some(s) = item.as_str() {
+            (s, None)
+        } else if let Some(obj) = item.as_object() {
+            let id_str = obj
+                .get("id")
+                .and_then(|v| v.as_str())
+                .or_else(|| obj.get("name").and_then(|v| v.as_str()))
+                .unwrap_or("");
+            let owner = obj
+                .get("owned_by")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            (id_str, owner)
+        } else {
+            continue;
+        };
+
+        let mut id = raw_id.trim();
+        if strip_google_models_prefix {
+            if let Some(rest) = id.strip_prefix("models/") {
+                id = rest.trim();
+            }
+        }
+        if id.is_empty() {
+            continue;
+        }
+        if seen.insert(id.to_string()) {
+            out.push(RemoteModelInfo {
+                id: id.to_string(),
+                owned_by,
+            });
+        }
+    }
+
+    out.sort_by(|a, b| {
+        a.id.to_ascii_lowercase()
+            .cmp(&b.id.to_ascii_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Ok(out)
+}
+
 /// Detect whether `url` targets OpenCode's hosted Go / Zen endpoints (`opencode.ai` or subdomains),
 /// which require `x-opencode-session` and a non-generic `User-Agent`.
 pub fn is_opencode_url(url: &str) -> bool {
@@ -389,13 +554,15 @@ where
 
     let client = build_http_client(&cfg.proxy, Duration::from_secs(90))?;
     let url = chat_completions_url(&cfg.base_url);
-    let body = json!({
+    let mut body = json!({
         "model": cfg.model,
         "messages": messages,
-        "temperature": cfg.temperature,
         "max_tokens": cfg.max_tokens,
         "stream": true,
     });
+    if let Some(t) = cfg.temperature {
+        body["temperature"] = json!(t);
+    }
 
     let mut req = client.post(&url).json(&body);
     if let Some(key) = cfg.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -612,6 +779,84 @@ pub async fn test_provider_connection(
     })
 }
 
+/// Fetch available model IDs from an OpenAI-compatible `GET /models` endpoint,
+/// falling back to Ollama's native `GET /api/tags` when a keyless server returns 404/405.
+pub async fn fetch_provider_models(
+    provider: &ProviderConfig,
+    api_key: Option<&str>,
+    proxy: &ProxyConfig,
+) -> std::result::Result<FetchModelsResult, AiError> {
+    let trimmed_base = provider.base_url.trim();
+    if trimmed_base.is_empty() {
+        return Err(AiError::new(
+            AiErrorKind::MissingConfig,
+            "请先填写有效的 Base URL",
+        ));
+    }
+    let clean_key = api_key.map(str::trim).filter(|s| !s.is_empty());
+    if provider.requires_api_key && clean_key.is_none() {
+        return Err(AiError::new(
+            AiErrorKind::MissingConfig,
+            "该供应商需要配置 API Key",
+        ));
+    }
+
+    let client = build_http_client(proxy, Duration::from_secs(20))?;
+    let mut endpoint = models_url(trimmed_base);
+    let is_google = trimmed_base
+        .to_ascii_lowercase()
+        .contains("generativelanguage.googleapis.com");
+    let t0 = Instant::now();
+
+    let mut req = client.get(&endpoint);
+    if let Some(key) = clean_key {
+        req = req.bearer_auth(key);
+    }
+    req = attach_provider_headers(req, &endpoint, None);
+
+    let mut resp = req
+        .send()
+        .await
+        .map_err(|e| classify_reqwest_error(e, proxy))?;
+    let mut status = resp.status();
+
+    if (status.as_u16() == 404 || status.as_u16() == 405) && !provider.requires_api_key {
+        if let Some(fallback_url) = ollama_tags_fallback_url(trimmed_base) {
+            let mut fb_req = client.get(&fallback_url);
+            if let Some(key) = clean_key {
+                fb_req = fb_req.bearer_auth(key);
+            }
+            fb_req = attach_provider_headers(fb_req, &fallback_url, None);
+            if let Ok(fb_resp) = fb_req.send().await {
+                if fb_resp.status().is_success() {
+                    endpoint = fallback_url;
+                    status = fb_resp.status();
+                    resp = fb_resp;
+                }
+            }
+        }
+    }
+
+    if !status.is_success() {
+        let code = status.as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(classify_http_error(code, &body));
+    }
+
+    let raw = resp
+        .text()
+        .await
+        .map_err(|e| classify_reqwest_error(e, proxy))?;
+    let models = parse_models_response(&raw, is_google)?;
+    let latency_ms = t0.elapsed().as_millis() as u64;
+
+    Ok(FetchModelsResult {
+        models,
+        latency_ms,
+        endpoint,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -669,7 +914,7 @@ mod tests {
             base_url: format!("http://{addr}/v1"),
             api_key: Some("test-key".into()),
             model: "test-model".into(),
-            temperature: 0.2,
+            temperature: Some(0.2),
             max_tokens: 128,
             proxy: ProxyConfig {
                 mode: ProxyMode::None,
@@ -804,7 +1049,7 @@ mod tests {
             base_url: format!("http://{addr}/v1"),
             api_key: None,
             model: "test".into(),
-            temperature: 0.0,
+            temperature: Some(0.0),
             max_tokens: 16,
             proxy: ProxyConfig {
                 mode: ProxyMode::None,
@@ -853,5 +1098,248 @@ mod tests {
         .build()
         .unwrap();
         assert!(req_other.headers().get("x-opencode-session").is_none());
+    }
+
+    #[test]
+    fn models_url_normalizes_standard_and_completions_urls() {
+        assert_eq!(
+            models_url("https://api.openai.com/v1"),
+            "https://api.openai.com/v1/models"
+        );
+        assert_eq!(
+            models_url("https://api.openai.com/v1/"),
+            "https://api.openai.com/v1/models"
+        );
+        assert_eq!(
+            models_url("https://api.openai.com/v1/chat/completions"),
+            "https://api.openai.com/v1/models"
+        );
+        assert_eq!(
+            models_url("https://api.openai.com/v1/models/"),
+            "https://api.openai.com/v1/models"
+        );
+        assert_eq!(
+            ollama_tags_fallback_url("http://127.0.0.1:11434/v1"),
+            Some("http://127.0.0.1:11434/api/tags".into())
+        );
+        assert_eq!(
+            ollama_tags_fallback_url("http://127.0.0.1:11434/v1/chat/completions"),
+            Some("http://127.0.0.1:11434/api/tags".into())
+        );
+    }
+
+    #[test]
+    fn parse_models_response_supports_openai_ollama_gemini_and_dedup() {
+        let openai_raw = r#"{"data":[{"id":"gpt-4o","owned_by":"openai"},{"id":"b-model","owned_by":"  "},{"id":"gpt-4o","owned_by":"dup"},{"id":"Alpha","owned_by":"acme"}]}"#;
+        let parsed = parse_models_response(openai_raw, false).unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                RemoteModelInfo {
+                    id: "Alpha".into(),
+                    owned_by: Some("acme".into()),
+                },
+                RemoteModelInfo {
+                    id: "b-model".into(),
+                    owned_by: None,
+                },
+                RemoteModelInfo {
+                    id: "gpt-4o".into(),
+                    owned_by: Some("openai".into()),
+                },
+            ]
+        );
+
+        let ollama_raw = r#"{"models":[{"name":"qwen2.5:7b"},{"name":"llama3.2-vision:latest"},{"name":""}]}"#;
+        let ollama = parse_models_response(ollama_raw, false).unwrap();
+        assert_eq!(
+            ollama.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["llama3.2-vision:latest", "qwen2.5:7b"]
+        );
+
+        let gemini_raw = r#"{"data":[{"id":"models/gemini-2.5-pro"},{"id":"models/gemini-2.5-flash"}]}"#;
+        let gemini = parse_models_response(gemini_raw, true).unwrap();
+        assert_eq!(
+            gemini.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["gemini-2.5-flash", "gemini-2.5-pro"]
+        );
+
+        let bare_array = r#"["z-model", {"id": "a-model"}, {"name": "m-model"}]"#;
+        let bare = parse_models_response(bare_array, false).unwrap();
+        assert_eq!(
+            bare.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["a-model", "m-model", "z-model"]
+        );
+
+        let err = parse_models_response(r#"{"unexpected":true}"#, false).unwrap_err();
+        assert_eq!(err.kind, AiErrorKind::InvalidResponse);
+    }
+
+    #[tokio::test]
+    async fn fetch_provider_models_mock_http_and_ollama_fallback() {
+        let proxy = ProxyConfig {
+            mode: ProxyMode::None,
+            url: String::new(),
+        };
+
+        // 1. OpenAI-compatible GET /v1/models with Bearer auth
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = r#"{"data":[{"id":"gpt-4o","owned_by":"openai"},{"id":"gpt-4.1-mini","owned_by":"openai"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            req
+        });
+        let provider = ProviderConfig {
+            id: "openai".into(),
+            name: "OpenAI".into(),
+            base_url: format!("http://{addr}/v1"),
+            models: vec![],
+            requires_api_key: true,
+            supports_vision: true,
+            enabled: true,
+            is_builtin: true,
+            key_ref: "openai".into(),
+        };
+        let res = fetch_provider_models(&provider, Some("sk-secret-123"), &proxy)
+            .await
+            .expect("fetch models ok");
+        let captured = server.await.unwrap();
+        assert!(captured.starts_with("GET /v1/models "));
+        assert!(captured
+            .to_ascii_lowercase()
+            .contains("authorization: bearer sk-secret-123"));
+        assert_eq!(res.models.len(), 2);
+        assert_eq!(res.models[0].id, "gpt-4.1-mini");
+        assert_eq!(res.endpoint, format!("http://{addr}/v1/models"));
+
+        // 2. HTTP 401 classification
+        let listener401 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr401 = listener401.local_addr().unwrap();
+        let server401 = tokio::spawn(async move {
+            let (mut sock, _) = listener401.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"error":{"message":"invalid key"}}"#;
+            let resp = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        let mut p401 = provider.clone();
+        p401.base_url = format!("http://{addr401}/v1");
+        let err = fetch_provider_models(&p401, Some("bad-key"), &proxy)
+            .await
+            .expect_err("must return 401");
+        assert_eq!(err.kind, AiErrorKind::Unauthorized401);
+        let _ = server401.await;
+
+        // 3. Keyless Ollama 404 -> /api/tags fallback
+        let listener_fb = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_fb = listener_fb.local_addr().unwrap();
+        let server_fb = tokio::spawn(async move {
+            let mut seen_paths = Vec::new();
+            for _ in 0..2 {
+                let (mut sock, _) = listener_fb.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req.lines().next().unwrap_or("").to_string();
+                seen_paths.push(first_line.clone());
+                let resp = if first_line.starts_with("GET /v1/models ") {
+                    let body = "not found";
+                    format!(
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    let body = r#"{"models":[{"name":"qwen2.5:7b"}]}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+            seen_paths
+        });
+        let ollama = ProviderConfig {
+            id: "ollama".into(),
+            name: "Ollama".into(),
+            base_url: format!("http://{addr_fb}/v1"),
+            models: vec![],
+            requires_api_key: false,
+            supports_vision: true,
+            enabled: true,
+            is_builtin: true,
+            key_ref: "ollama".into(),
+        };
+        let fb_res = fetch_provider_models(&ollama, None, &proxy)
+            .await
+            .expect("ollama fallback ok");
+        let seen = server_fb.await.unwrap();
+        assert!(seen[0].starts_with("GET /v1/models "));
+        assert!(seen[1].starts_with("GET /api/tags "));
+        assert_eq!(fb_res.endpoint, format!("http://{addr_fb}/api/tags"));
+        assert_eq!(fb_res.models.len(), 1);
+        assert_eq!(fb_res.models[0].id, "qwen2.5:7b");
+    }
+
+    #[test]
+    fn auto_model_params_handles_standard_and_reasoning_models() {
+        for standard in ["deepseek-chat", "gpt-4.1-mini", "gpt-4o", "gemini-2.5-flash"] {
+            assert!(!is_reasoning_model(standard), "{standard} should be standard");
+        }
+        assert_eq!(
+            auto_model_params("deepseek-chat", AutoParamScenario::Fast),
+            (Some(0.2), 2048)
+        );
+        assert_eq!(
+            auto_model_params("deepseek-chat", AutoParamScenario::Intensive),
+            (Some(0.3), 4096)
+        );
+        assert_eq!(
+            auto_model_params("gpt-4.1-mini", AutoParamScenario::Chat),
+            (Some(0.6), 4096)
+        );
+        assert_eq!(
+            auto_model_params("gpt-4o", AutoParamScenario::Vision),
+            (Some(0.2), 2048)
+        );
+
+        for reasoning in [
+            "o4-mini",
+            "openai/o3-mini",
+            "o1",
+            "o1-preview",
+            "deepseek-reasoner",
+            "deepseek-r1",
+            "deepseek_r1",
+            "qwq-32b",
+            "claude-3.7-sonnet-thinking",
+        ] {
+            assert!(is_reasoning_model(reasoning), "{reasoning} should be reasoning");
+            assert_eq!(
+                auto_model_params(reasoning, AutoParamScenario::Fast),
+                (None, 8192)
+            );
+            assert_eq!(
+                auto_model_params(reasoning, AutoParamScenario::Chat),
+                (None, 8192)
+            );
+        }
     }
 }

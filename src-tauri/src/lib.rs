@@ -2,7 +2,7 @@ mod commands;
 mod state;
 
 use parking_lot::{Condvar, Mutex};
-use snaplex_core::action_bar::{NativeActionBar, NativeToast};
+use snaplex_core::action_bar::{NativeActionBar, NativeToast, SingleInstanceGuard};
 use snaplex_core::ai::{
     build_search_url, open_url_in_default_browser, IntensiveMode, DEFAULT_SEARCH_MAX_CHARS,
 };
@@ -17,7 +17,8 @@ use snaplex_core::selection::{
 use state::{
     emit_toast, open_ask_ai_window, open_or_focus_settings_window, open_result_card_window,
     shutdown_runtime_resources, spawn_idle_watchdog, start_screenshot_overlay_impl,
-    ActionBarEventPayload, AppState, HotkeyConflict, ResultCardInitPayload, ResultCardKind,
+    sync_all_themes, sync_tray_menu_labels, ActionBarEventPayload, AppState, HotkeyConflict,
+    ResultCardInitPayload, ResultCardKind, TrayMenuItems,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -166,7 +167,7 @@ pub(crate) async fn trigger_manual_selection_impl(app: AppHandle) -> Result<bool
         state.record_source_app(&ev.payload.source_app);
         *state.last_selection.lock() = Some(ev.clone());
         if let Some(bar) = state.native_bar.lock().as_ref() {
-            bar.show_at(ev.cursor_x, ev.cursor_y);
+            bar.show_at_keyboard(ev.cursor_x, ev.cursor_y);
         }
         let _ = app.emit("selection-detected", ev);
         Ok(true)
@@ -256,14 +257,68 @@ pub(crate) fn register_configured_hotkeys(app: &AppHandle) -> Vec<HotkeyConflict
     conflicts
 }
 
-pub fn run() {
-    ensure_per_monitor_v2_dpi_awareness();
+struct DualLogWriter {
+    file: Option<Arc<Mutex<std::fs::File>>>,
+}
+
+impl std::io::Write for DualLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), buf);
+        if let Some(f) = &self.file {
+            let _ = std::io::Write::write_all(&mut *f.lock(), buf);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let _ = std::io::Write::flush(&mut std::io::stderr());
+        if let Some(f) = &self.file {
+            let _ = std::io::Write::flush(&mut *f.lock());
+        }
+        Ok(())
+    }
+}
+
+fn init_logging() {
+    let data_dir = snaplex_core::storage::default_data_dir();
+    let _ = std::fs::create_dir_all(&data_dir);
+    let log_path = data_dir.join("snaplex.log");
+    if let Ok(meta) = std::fs::metadata(&log_path) {
+        if meta.len() > 1_048_576 {
+            let _ = std::fs::write(&log_path, b"");
+        }
+    }
+    let log_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .ok()
+        .map(|f| Arc::new(Mutex::new(f)));
+
     let _ = tracing_subscriber::fmt()
+        .with_ansi(false)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
+        .with_writer(move || DualLogWriter {
+            file: log_file.clone(),
+        })
         .try_init();
+}
+
+pub fn run() {
+    ensure_per_monitor_v2_dpi_awareness();
+    init_logging();
+
+    let Some(_single_instance_guard) =
+        SingleInstanceGuard::try_acquire("Local\\SnaplexDesktopSingleInstance")
+    else {
+        tracing::warn!(
+            "another Snaplex instance is already running; exiting duplicate instance to avoid hotkey/hook conflicts"
+        );
+        return;
+    };
 
     let frames = Arc::new(FrameStore::new(2));
     let frames_proto = frames.clone();
@@ -369,6 +424,69 @@ pub fn run() {
                     tracing::warn!(error = %e, "failed to spawn NativeToast");
                 }
             }
+            #[cfg(windows)]
+            {
+                let app_for_overlay = app.handle().clone();
+                match snaplex_core::capture::NativeOverlay::spawn(move |ev| match ev {
+                    snaplex_core::capture::OverlayEvent::Cancel { frame_id } => {
+                        let st = app_for_overlay.state::<AppState>();
+                        st.frames.remove(&frame_id);
+                        state::close_overlay_and_resume(&app_for_overlay, &st);
+                    }
+                    snaplex_core::capture::OverlayEvent::Action {
+                        frame_id,
+                        action,
+                        rect,
+                    } => {
+                        let app_handle = app_for_overlay.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let res = match action {
+                                snaplex_core::capture::OverlayAction::Copy => {
+                                    commands::execute_copy_cropped_frame(
+                                        app_handle.clone(),
+                                        frame_id,
+                                        rect,
+                                    )
+                                    .await
+                                    .map(|_| ())
+                                }
+                                snaplex_core::capture::OverlayAction::OcrCopy => {
+                                    commands::execute_ocr_cropped_frame(
+                                        app_handle.clone(),
+                                        frame_id,
+                                        rect,
+                                        None,
+                                    )
+                                    .await
+                                    .map(|_| ())
+                                }
+                                snaplex_core::capture::OverlayAction::Translate => {
+                                    commands::execute_translate_cropped_frame(
+                                        app_handle.clone(),
+                                        frame_id,
+                                        rect,
+                                    )
+                                    .await
+                                }
+                            };
+                            if let Err(e) = res {
+                                tracing::error!(error = %e, ?action, "native overlay action failed");
+                                let st = app_handle.state::<AppState>();
+                                state::close_overlay_and_resume(&app_handle, &st);
+                                emit_toast(&app_handle, format!("操作失败：{e}"));
+                            }
+                        });
+                    }
+                }) {
+                    Ok(ov) => {
+                        *app.state::<AppState>().native_overlay.lock() = Some(ov);
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "failed to spawn NativeOverlay");
+                    }
+                }
+            }
+            sync_all_themes(app.handle());
 
             // 3. Global WH_MOUSE_LL selection monitor with custom blacklist from config
             let initial_blacklist = {
@@ -445,6 +563,15 @@ pub fn run() {
                 ],
             )?;
 
+            *app.state::<AppState>().tray_items.lock() = Some(TrayMenuItems {
+                capture: item_capture,
+                silent_ocr: item_silent_ocr,
+                shot_translate: item_shot_translate,
+                toggle_sel: item_toggle_sel,
+                restore_ai: item_restore_ai,
+            });
+            sync_tray_menu_labels(app.handle());
+
             let mut tray_builder = TrayIconBuilder::with_id("snaplex-tray")
                 .menu(&menu)
                 .tooltip("Snaplex — 桌面截图与划词助手")
@@ -457,6 +584,8 @@ pub fn run() {
                         };
                         let app_handle = app.clone();
                         tauri::async_runtime::spawn(async move {
+                            // Let the Win32 system tray popup menu finish closing before capturing
+                            tokio::time::sleep(Duration::from_millis(160)).await;
                             if let Err(e) =
                                 start_screenshot_overlay_impl(app_handle.clone(), mode).await
                             {
@@ -468,7 +597,7 @@ pub fn run() {
                     "toggle_sel" => {
                         let state = app.state::<AppState>();
                         let cur = commands::get_selection_paused(state.clone());
-                        let next = commands::set_selection_paused(state, !cur);
+                        let next = commands::set_selection_paused(app.clone(), state, !cur);
                         emit_toast(
                             app,
                             if next {
@@ -518,10 +647,23 @@ pub fn run() {
             }
             let _tray = tray_builder.build(app)?;
 
-            // 5. Register configured global shortcuts asynchronously after event loop starts
+            // 5. Cold-start window policy:
+            // Never create-then-destroy a pre-declared WebView2 window inside setup().
+            // Stay silently tray-resident when configured; lazily open settings if no usable provider exists.
+            let has_provider = app.state::<AppState>().has_any_usable_provider();
+            if !has_provider {
+                let app_for_settings = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    open_or_focus_settings_window(app_for_settings, None).await;
+                });
+            }
+
+            // 6. Register configured global shortcuts asynchronously after event loop starts
             let app_for_hk = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let conflicts = register_configured_hotkeys(&app_for_hk);
+                *app_for_hk.state::<AppState>().hotkey_conflicts.lock() = conflicts.clone();
+                let _ = app_for_hk.emit("hotkey-conflicts-updated", &conflicts);
                 if !conflicts.is_empty() {
                     let msg = conflicts
                         .iter()
@@ -537,6 +679,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_displays,
             commands::get_memory_stats,
+            commands::is_running_as_admin,
             commands::get_provider_presets,
             commands::get_selection_paused,
             commands::set_selection_paused,
@@ -547,6 +690,7 @@ pub fn run() {
             commands::translate_cropped_frame,
             commands::retry_empty_ocr_with_vlm,
             commands::cancel_overlay,
+            commands::reveal_overlay,
             commands::show_native_action_bar,
             commands::hide_native_action_bar,
             commands::show_webview_action_bar,
@@ -561,16 +705,29 @@ pub fn run() {
             commands::cancel_ai_stream,
             commands::get_ask_ai_session,
             commands::save_ask_ai_session,
+            commands::get_ask_ai_history,
+            commands::switch_ask_ai_session,
             commands::open_ask_ai_with_payload,
             commands::restore_last_ask_ai,
+            commands::get_window_pinned,
             commands::set_window_pinned,
+            commands::sync_system_theme,
+            commands::preview_settings_window_theme,
             commands::open_settings_window,
             commands::get_app_config,
+            commands::get_default_quick_prompts,
+            commands::has_any_usable_provider,
+            commands::get_hotkey_conflicts,
             commands::save_app_config,
             commands::set_provider_api_key,
             commands::delete_provider_api_key,
             commands::get_configured_api_key_ids,
             commands::test_provider_connection,
+            commands::fetch_provider_models,
+            commands::copy_text_to_clipboard,
+            commands::open_external_url,
+            commands::open_data_dir,
+            commands::get_recent_logs,
             commands::get_cache_stats,
             commands::clear_intensive_cache,
             commands::get_recent_source_apps,
@@ -717,6 +874,142 @@ mod tests {
         state.selection_monitor.lock().as_ref().unwrap().set_paused(true);
         state.resume_selection_monitor();
         assert!(state.selection_monitor.lock().as_ref().unwrap().is_paused());
+
+        state.shutdown();
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn scoped_stream_cancel_does_not_kill_other_window_streams() {
+        let data_dir =
+            std::env::temp_dir().join(format!("snaplex_scope_test_{}", uuid::Uuid::new_v4()));
+        let state = AppState::with_data_dir(
+            data_dir.clone(),
+            Arc::new(FrameStore::new(1)),
+            Arc::new(OcrWorkerClient::new(
+                PathBuf::from("snaplex.exe"),
+                vec!["--ocr-worker".into()],
+                Duration::from_secs(60),
+            )),
+            PathBuf::from("models/ppocrv5"),
+            Arc::new((Mutex::new(false), Condvar::new())),
+        );
+
+        let tok_card = state.register_stream("req-card", state::StreamScope::ResultCard);
+        let tok_ai = state.register_stream("req-ai", state::StreamScope::AskAi);
+        assert!(!tok_card.is_cancelled());
+        assert!(!tok_ai.is_cancelled());
+
+        state.cancel_streams_in_scope(state::StreamScope::ResultCard);
+        assert!(tok_card.is_cancelled(), "ResultCard stream should be cancelled");
+        assert!(!tok_ai.is_cancelled(), "AskAi stream must survive ResultCard reset");
+
+        // Verify pin state & history archiving
+        assert!(!state.is_window_pinned("result-card"));
+        state.set_window_pinned_state("result-card", true);
+        assert!(state.is_window_pinned("result-card"));
+
+        state.archive_ask_ai_session(state::AskAiSessionState {
+            session_id: "s1".into(),
+            selected_text: Some("hello".into()),
+            source_app: Some("Code.exe".into()),
+            turns: vec![snaplex_core::ai::AskAiTurn {
+                role: "user".into(),
+                content: "explain".into(),
+            }],
+            pinned: false,
+        });
+        assert_eq!(state.ask_ai_history.lock().len(), 1);
+
+        state.shutdown();
+        assert!(tok_ai.is_cancelled(), "shutdown cancels all streams");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn ask_ai_history_switch_preserves_real_pin_state_and_guards_stale_saves() {
+        let data_dir =
+            std::env::temp_dir().join(format!("snaplex_ask_pin_test_{}", uuid::Uuid::new_v4()));
+        let state = AppState::with_data_dir(
+            data_dir.clone(),
+            Arc::new(FrameStore::new(1)),
+            Arc::new(OcrWorkerClient::new(
+                PathBuf::from("snaplex.exe"),
+                vec!["--ocr-worker".into()],
+                Duration::from_secs(60),
+            )),
+            PathBuf::from("models/ppocrv5"),
+            Arc::new((Mutex::new(false), Condvar::new())),
+        );
+
+        let session_a = state::AskAiSessionState {
+            session_id: "sess-a".into(),
+            selected_text: Some("alpha".into()),
+            source_app: Some("Code.exe".into()),
+            turns: vec![snaplex_core::ai::AskAiTurn {
+                role: "user".into(),
+                content: "question A".into(),
+            }],
+            pinned: true,
+        };
+        let session_b = state::AskAiSessionState {
+            session_id: "sess-b".into(),
+            selected_text: Some("beta".into()),
+            source_app: Some("Chrome.exe".into()),
+            turns: vec![snaplex_core::ai::AskAiTurn {
+                role: "user".into(),
+                content: "question B".into(),
+            }],
+            pinned: false,
+        };
+
+        state.set_window_pinned_state("ask-ai", true);
+        *state.ask_ai_session.lock() = Some(session_a.clone());
+        state.archive_ask_ai_session(session_b.clone());
+
+        // Switching from a pinned window to an archived session with pinned=false must keep pinned=true
+        let switched = state
+            .switch_ask_ai_session_state("sess-b", true)
+            .expect("switch to sess-b");
+        assert_eq!(switched.session_id, "sess-b");
+        assert!(switched.pinned, "switched session must inherit true real window pin state");
+        assert!(state.is_window_pinned("ask-ai"));
+        assert_eq!(
+            state.ask_ai_session.lock().as_ref().map(|s| (s.session_id.as_str(), s.pinned)),
+            Some(("sess-b", true))
+        );
+        assert_eq!(state.ask_ai_history.lock()[0].session_id, "sess-a");
+
+        // A stale async save from sess-a with pinned=false must NOT clobber active sess-b,
+        // and should update archived sess-a in history instead.
+        let mut stale_a = session_a;
+        stale_a.pinned = false;
+        stale_a.turns.push(snaplex_core::ai::AskAiTurn {
+            role: "assistant".into(),
+            content: "partial reply\n\n*(已中断)*".into(),
+        });
+        state.save_ask_ai_session_state(stale_a);
+        assert_eq!(
+            state.ask_ai_session.lock().as_ref().map(|s| (s.session_id.as_str(), s.pinned)),
+            Some(("sess-b", true)),
+            "stale save from archived session must never overwrite active session"
+        );
+        assert_eq!(
+            state.ask_ai_history.lock()[0].turns.len(),
+            2,
+            "archived session should retain its late interrupted turn"
+        );
+
+        // Switching back while unpinned (actual_pinned=false) must propagate false cleanly
+        let switched_back = state
+            .switch_ask_ai_session_state("sess-a", false)
+            .expect("switch back to sess-a");
+        assert_eq!(switched_back.session_id, "sess-a");
+        assert!(!switched_back.pinned, "switched session must reflect unpinned window");
+        assert!(!state.is_window_pinned("ask-ai"));
+        assert_eq!(switched_back.turns.len(), 2);
 
         state.shutdown();
         drop(state);

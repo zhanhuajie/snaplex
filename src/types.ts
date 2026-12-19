@@ -186,6 +186,17 @@ export interface ConnectionTestResult {
   visionNote?: string;
 }
 
+export interface RemoteModelInfo {
+  id: string;
+  ownedBy?: string;
+}
+
+export interface FetchModelsResult {
+  models: RemoteModelInfo[];
+  latencyMs: number;
+  endpoint: string;
+}
+
 export interface CacheStats {
   entryCount: number;
   dbSizeBytes: number;
@@ -264,4 +275,17 @@ export interface AskAiSessionState {
   sourceApp?: string;
   turns: AskAiTurn[];
   pinned: boolean;
+}
+
+export interface LogInfo {
+  dataDir: string;
+  logPath: string;
+  content: string;
+}
+
+export type ToastTone = "info" | "success" | "warning" | "error";
+
+export interface ToastState {
+  message: string;
+  tone: ToastTone;
 }
