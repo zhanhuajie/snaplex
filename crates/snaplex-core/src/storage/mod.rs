@@ -7,8 +7,8 @@ pub mod dpapi;
 pub use cache::{compute_cache_key, normalize_cache_text, CacheStats, CachedIntensiveEntry, IntensiveCache};
 pub use config::{
     default_quick_prompts, AppConfig, ConfigStore, FeatureBindings, GeneralConfig, HotkeyConfig,
-    ModelBinding, OcrEngineMode, ProviderConfig, ProxyConfig, ProxyMode, QuickPrompt,
-    ReasoningEffort, ScreenshotConfig, ScreenshotTranslateEngine, SelectionConfig,
+    ImageSearchEngine, ModelBinding, OcrEngineMode, ProviderConfig, ProxyConfig, ProxyMode,
+    QuickPrompt, ReasoningEffort, ScreenshotConfig, ScreenshotTranslateEngine, SelectionConfig,
 };
 pub use dpapi::SecretVault;
 

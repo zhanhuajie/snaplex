@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Default Snaplex window capabilities",
-  "windows": ["settings", "overlay", "action-bar", "result-card", "ask-ai"],
+  "windows": ["settings", "overlay", "action-bar", "result-card", "ask-ai", "quick-ask-ai"],
   "permissions": [
     "core:default",
     "core:window:allow-close",

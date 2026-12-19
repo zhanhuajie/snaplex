@@ -1,6 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { AlertCircle, Copy, Languages, Loader2, ScanText, X } from "lucide-react";
+import {
+  AlertCircle,
+  Copy,
+  Languages,
+  Loader2,
+  MessageSquare,
+  ScanText,
+  Search,
+  X,
+} from "lucide-react";
 import { useTheme } from "@/hooks/useTheme";
 import {
   computeOverlayToolbarAndBadge,
@@ -269,6 +278,40 @@ export const OverlayWindow: React.FC<{ frameId: string }> = ({ frameId }) => {
         });
       } catch (e) {
         setActionError(`文字识别失败：${String(e)}`);
+        busyRef.current = false;
+        setBusy(null);
+      }
+    },
+    [frameId]
+  );
+
+  const runAskAiCrop = useCallback(
+    async (target: PhysicalRect | null) => {
+      if (!target || target.width < 2 || target.height < 2 || busyRef.current) return;
+      busyRef.current = true;
+      setActionError(null);
+      setBusy("正在打开问 AI...");
+      try {
+        await invoke("ask_ai_cropped_frame", { frameId, rect: target });
+      } catch (e) {
+        setActionError(`打开问 AI 失败：${String(e)}`);
+        busyRef.current = false;
+        setBusy(null);
+      }
+    },
+    [frameId]
+  );
+
+  const runImageSearchCrop = useCallback(
+    async (target: PhysicalRect | null) => {
+      if (!target || target.width < 2 || target.height < 2 || busyRef.current) return;
+      busyRef.current = true;
+      setActionError(null);
+      setBusy("正在上传截图并搜图...");
+      try {
+        await invoke("image_search_cropped_frame", { frameId, rect: target });
+      } catch (e) {
+        setActionError(`搜图失败：${String(e)}`);
         busyRef.current = false;
         setBusy(null);
       }
@@ -638,6 +681,26 @@ export const OverlayWindow: React.FC<{ frameId: string }> = ({ frameId }) => {
                 >
                   <Languages className="h-3.5 w-3.5" />
                   <span>翻译</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(busy)}
+                  onClick={() => void runAskAiCrop(physicalRect)}
+                  title="带入截图向 AI 提问"
+                  className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground disabled:opacity-50 cursor-pointer"
+                >
+                  <MessageSquare className="h-3.5 w-3.5" />
+                  <span>问AI</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(busy)}
+                  onClick={() => void runImageSearchCrop(physicalRect)}
+                  title="以图搜图"
+                  className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground disabled:opacity-50 cursor-pointer"
+                >
+                  <Search className="h-3.5 w-3.5" />
+                  <span>搜图</span>
                 </button>
                 <div className="mx-0.5 h-4 w-px bg-border" />
                 <button

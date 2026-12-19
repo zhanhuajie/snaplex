@@ -40,6 +40,8 @@ pub enum OverlayAction {
     Copy,
     OcrCopy,
     Translate,
+    AskAi,
+    ImageSearch,
 }
 
 #[derive(Debug, Clone)]
@@ -342,7 +344,7 @@ const WM_APP_QUIT_OVERLAY: u32 = 0x8000 + 303;
 const OVERLAY_ESC_TIMER_ID: usize = 0x534E_0003;
 
 #[cfg(windows)]
-const TOOLBAR_LABELS: [&str; 4] = ["复制", "识别文本", "翻译", "取消"];
+const TOOLBAR_LABELS: [&str; 6] = ["复制", "识别文本", "翻译", "问AI", "搜图", "取消"];
 
 #[cfg(windows)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -374,7 +376,7 @@ type PendingOverlayFrame = Arc<Mutex<Option<(Arc<CapturedFrame>, OverlayMode)>>>
 #[cfg(windows)]
 struct ToolbarLayout {
     bar: (i32, i32, i32, i32),
-    buttons: [(i32, i32, i32, i32); 4],
+    buttons: [(i32, i32, i32, i32); 6],
     scale: f32,
 }
 
@@ -447,17 +449,17 @@ impl OverlayWindowState {
         let pad_y = sc(4.0);
         let gap_btn = sc(2.0);
         let sep_gap = sc(9.0);
-        let widths = [sc(68.0), sc(92.0), sc(68.0), sc(64.0)];
-        let bar_w = pad_x * 2 + widths.iter().sum::<i32>() + gap_btn * 2 + sep_gap;
+        let widths = [sc(68.0), sc(92.0), sc(68.0), sc(68.0), sc(68.0), sc(64.0)];
+        let bar_w = pad_x * 2 + widths.iter().sum::<i32>() + gap_btn * 4 + sep_gap;
         let bar_h = sc(38.0);
         let bar = compute_toolbar_rect(sel, bar_w, bar_h, (mx, my, mw, mh), sc(8.0));
-        let mut buttons = [(0, 0, 0, 0); 4];
+        let mut buttons = [(0, 0, 0, 0); 6];
         let mut x = bar.0 + pad_x;
         let top = bar.1 + pad_y;
         let bot = bar.3 - pad_y;
         for (i, w) in widths.into_iter().enumerate() {
             buttons[i] = (x, top, x + w, bot);
-            x += w + if i == 2 { sep_gap } else { gap_btn };
+            x += w + if i == 4 { sep_gap } else { gap_btn };
         }
         Some(ToolbarLayout {
             bar,
@@ -886,8 +888,8 @@ unsafe fn paint_overlay(hwnd: windows::Win32::Foundation::HWND, st: &OverlayWind
             let _ = DeleteObject(bar_brush.into());
             let _ = DeleteObject(bar_pen.into());
 
-            // Subtle vertical divider between button 2 (翻译) and button 3 (取消)
-            let sep_x = (btns[2].2 + btns[3].0) / 2;
+            // Subtle vertical divider between button 4 (搜图) and button 5 (取消)
+            let sep_x = (btns[4].2 + btns[5].0) / 2;
             let sep_pen = CreatePen(PS_SOLID, 1, div_col);
             let old_sp = SelectObject(back, sep_pen.into());
             let _ = MoveToEx(back, sep_x, bar.1 + tsc(9.0), None);
@@ -903,6 +905,8 @@ unsafe fn paint_overlay(hwnd: windows::Win32::Foundation::HWND, st: &OverlayWind
                 crate::action_bar::icons::UiIcon::Copy,
                 crate::action_bar::icons::UiIcon::ScanText,
                 crate::action_bar::icons::UiIcon::Globe,
+                crate::action_bar::icons::UiIcon::MessageSquare,
+                crate::action_bar::icons::UiIcon::Search,
                 crate::action_bar::icons::UiIcon::Close,
             ];
 
@@ -929,7 +933,7 @@ unsafe fn paint_overlay(hwnd: windows::Win32::Foundation::HWND, st: &OverlayWind
                 }
 
                 let (icon_fg, label_fg) = match idx {
-                    3 => {
+                    5 => {
                         if is_hovered || is_pressed {
                             (text_fg, text_fg)
                         } else {
@@ -1521,6 +1525,8 @@ impl NativeOverlay {
                                                 0 => Some(OverlayAction::Copy),
                                                 1 => Some(OverlayAction::OcrCopy),
                                                 2 => Some(OverlayAction::Translate),
+                                                3 => Some(OverlayAction::AskAi),
+                                                4 => Some(OverlayAction::ImageSearch),
                                                 _ => None,
                                             };
                                             commit_event(hwnd, st, act);

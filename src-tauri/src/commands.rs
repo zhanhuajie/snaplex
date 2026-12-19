@@ -1,22 +1,25 @@
 use crate::state::{
     close_overlay_and_resume, dismiss_result_card_if_matching, emit_toast, open_ask_ai_window,
-    open_or_focus_settings_window, open_result_card_window, reveal_overlay_impl,
+    open_or_focus_settings_window, open_quick_ask_ai_window, open_quick_ask_ai_window_with_image,
+    open_result_card_window, promote_quick_ask_to_formal_window, reveal_overlay_impl,
     start_screenshot_overlay_impl, sync_all_themes, sync_tray_menu_labels,
     transition_result_card_task, AiStreamEvent, AppState, AskAiSessionState, FeatureSlot,
     HotkeyConflict, ResultCardInitPayload, ResultCardKind, SaveConfigResult, StreamScope,
 };
 use snaplex_core::ai::{
-    build_ask_ai_messages_with_search, build_intensive_messages, build_quick_translate_messages,
+    build_ask_ai_messages_with_media, build_intensive_messages, build_quick_translate_messages,
     build_vlm_ocr_messages, build_vlm_translate_messages, builtin_provider_presets,
-    deepseek_native_search_tools, dsml_prefix_guard_len, encode_bgra_for_vlm, execute_read_url,
-    execute_web_search, fetch_provider_models as core_fetch_provider_models, find_dsml_start,
+    deepseek_native_search_tools, dsml_prefix_guard_len, encode_bgra_for_vlm,
+    encode_bgra_to_png_bytes, execute_read_url, execute_web_search,
+    fetch_provider_models as core_fetch_provider_models, find_dsml_start,
     format_fetch_result_for_tool, format_search_results_for_tool, is_deepseek_official_url,
     is_search_tracker_url, merge_capabilities, normalize_source_dedup_key,
     open_url_in_default_browser, openai_web_search_tools, parse_dsml_tool_calls,
-    refresh_models_dev_catalog, resolve_intensive_mode, stream_chat_completion, strip_dsml_markup,
-    test_provider_connection as core_test_provider, AiError, AiErrorKind, AskAiTurn, ChatMessage,
-    ConnectionTestResult, FetchModelsResult, IntensiveMode, ModelCapabilities, ProviderPreset,
-    StreamChunk, StreamCompletionResult, WebSearchSource,
+    perform_reverse_image_search, refresh_models_dev_catalog, resolve_intensive_mode,
+    stream_chat_completion, strip_dsml_markup, test_provider_connection as core_test_provider,
+    AiError, AiErrorKind, AskAiTurn, ChatMessage, ConnectionTestResult, FetchModelsResult,
+    IntensiveMode, ModelCapabilities, ProviderPreset, StreamChunk, StreamCompletionResult,
+    WebSearchSource,
 };
 use std::collections::HashMap;
 use snaplex_core::capture::clipboard::{write_clipboard_unicode_text, write_image_dual_format};
@@ -491,6 +494,113 @@ pub async fn translate_cropped_frame(
     rect: PhysicalRect,
 ) -> Result<(), String> {
     execute_translate_cropped_frame(app, frame_id, rect).await
+}
+
+pub async fn execute_ask_ai_cropped_frame(
+    app: AppHandle,
+    frame_id: String,
+    rect: PhysicalRect,
+) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let frame = state
+        .frames
+        .get(&frame_id)
+        .ok_or_else(|| format!("frame not found: {frame_id}"))?;
+
+    let (cw, ch, cropped) = tokio::task::spawn_blocking(move || {
+        frame.crop_local(rect).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("crop join error: {e}"))??;
+
+    state.frames.remove(&frame_id);
+    close_overlay_and_resume(&app, &state);
+    let cursor = current_cursor_pos();
+
+    let data_url = tokio::task::spawn_blocking(move || {
+        encode_bgra_for_vlm(cw, ch, &cropped, 1600).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("image encode join error: {e}"))??;
+
+    open_quick_ask_ai_window_with_image(app, data_url, Some(cursor)).await
+}
+
+#[tauri::command]
+pub async fn ask_ai_cropped_frame(
+    app: AppHandle,
+    _state: State<'_, AppState>,
+    frame_id: String,
+    rect: PhysicalRect,
+) -> Result<(), String> {
+    execute_ask_ai_cropped_frame(app, frame_id, rect).await
+}
+
+pub async fn execute_image_search_cropped_frame(
+    app: AppHandle,
+    frame_id: String,
+    rect: PhysicalRect,
+) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let frame = state
+        .frames
+        .get(&frame_id)
+        .ok_or_else(|| format!("frame not found: {frame_id}"))?;
+    let dpi_scale = frame.scale_for_rect(rect);
+
+    let (cw, ch, cropped) = tokio::task::spawn_blocking(move || {
+        frame.crop_local(rect).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("crop join error: {e}"))??;
+
+    state.frames.remove(&frame_id);
+    close_overlay_and_resume(&app, &state);
+
+    let (engine, custom_url, proxy) = {
+        let cfg = state.config.lock();
+        (
+            cfg.screenshot.image_search_engine,
+            cfg.screenshot.image_search_custom_url.clone(),
+            cfg.proxy.clone(),
+        )
+    };
+
+    emit_toast(&app, "正在上传截图并打开搜图...");
+
+    let cropped_arc = std::sync::Arc::new(cropped);
+    let cropped_enc = cropped_arc.clone();
+    let png_bytes = tokio::task::spawn_blocking(move || {
+        encode_bgra_to_png_bytes(cw, ch, &cropped_enc, 1600).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("png encode join error: {e}"))??;
+
+    match perform_reverse_image_search(&png_bytes, engine, &custom_url, &proxy).await {
+        Ok(url) => {
+            open_url_in_default_browser(&url).map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        Err(err) => {
+            let cropped_cb = cropped_arc.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = write_image_dual_format(cw, ch, &cropped_cb, dpi_scale);
+            })
+            .await;
+            emit_toast(&app, format!("搜图失败，已将截图复制到剪贴板：{err}"));
+            Err(err)
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn image_search_cropped_frame(
+    app: AppHandle,
+    _state: State<'_, AppState>,
+    frame_id: String,
+    rect: PhysicalRect,
+) -> Result<(), String> {
+    execute_image_search_cropped_frame(app, frame_id, rect).await
 }
 
 #[tauri::command]
@@ -1081,12 +1191,19 @@ pub async fn start_ask_ai_stream(
     request_id: String,
     session_id: Option<String>,
     selected_text: Option<String>,
+    image_data_url: Option<String>,
     history: Vec<AskAiTurn>,
     question: String,
+    stream_scope: Option<String>,
     channel: Channel<AiStreamEvent>,
 ) -> Result<(), String> {
     let t0 = Instant::now();
-    let mut endpoint = match state.resolve_endpoint(FeatureSlot::AskAi) {
+    let has_image = image_data_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some();
+    let mut endpoint = match state.resolve_ask_ai_endpoint(has_image) {
         Ok(ep) => ep,
         Err(err) => {
             let _ = channel.send(AiStreamEvent::Error {
@@ -1105,9 +1222,19 @@ pub async fn start_ask_ai_stream(
             .unwrap_or_else(|| format!("snaplex-ask-{request_id}")),
     );
     let search_backend = state.resolve_web_search_backend();
-    let mut msgs =
-        build_ask_ai_messages_with_search(selected_text.as_deref(), &history, &question, true);
-    let cancel_token = state.register_stream(&request_id, StreamScope::AskAi);
+    let mut msgs = build_ask_ai_messages_with_media(
+        selected_text.as_deref(),
+        image_data_url.as_deref(),
+        &history,
+        &question,
+        true,
+    );
+    let scope = if stream_scope.as_deref() == Some("quick_ask_ai") {
+        StreamScope::QuickAskAi
+    } else {
+        StreamScope::AskAi
+    };
+    let cancel_token = state.register_stream(&request_id, scope);
 
     let _ = channel.send(AiStreamEvent::Started {
         request_id: request_id.clone(),
@@ -1481,8 +1608,9 @@ pub async fn start_ask_ai_stream(
             let synth_question = format!(
                 "{question}\n\n<web_search_context>\n{joined_notes}\n</web_search_context>\n\n请基于以上检索资料直接回答用户问题，不要调用任何工具或输出 DSML 标签。"
             );
-            let fallback_msgs = build_ask_ai_messages_with_search(
+            let fallback_msgs = build_ask_ai_messages_with_media(
                 selected_text.as_deref(),
+                image_data_url.as_deref(),
                 &history,
                 &synth_question,
                 false,
@@ -1579,26 +1707,44 @@ pub fn cancel_ai_stream(state: State<'_, AppState>, request_id: String) -> bool 
 }
 
 #[tauri::command]
-pub fn get_ask_ai_session(app: AppHandle, state: State<'_, AppState>) -> Option<AskAiSessionState> {
-    let actual_pinned = app
-        .get_webview_window("ask-ai")
-        .and_then(|w| w.is_always_on_top().ok())
-        .unwrap_or_else(|| state.is_window_pinned("ask-ai"));
-    state.set_window_pinned_state("ask-ai", actual_pinned);
+pub fn get_ask_ai_session(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    window_label: Option<String>,
+) -> Option<AskAiSessionState> {
+    if window_label.as_deref() == Some("quick-ask-ai") {
+        let actual_pinned = app
+            .get_webview_window("quick-ask-ai")
+            .and_then(|w| w.is_always_on_top().ok())
+            .unwrap_or_else(|| state.is_window_pinned("quick-ask-ai"));
+        state.set_window_pinned_state("quick-ask-ai", actual_pinned);
+        let qid = state.quick_ask_ai_session_id.lock().clone();
+        return state.get_session_by_id_or_active(qid.as_deref()).map(|mut s| {
+            s.pinned = actual_pinned;
+            s
+        });
+    }
     state.ask_ai_session.lock().clone().map(|mut s| {
-        s.pinned = actual_pinned;
+        s.pinned = false;
         s
     })
 }
 
 #[tauri::command]
-pub fn save_ask_ai_session(state: State<'_, AppState>, session: AskAiSessionState) {
+pub fn save_ask_ai_session(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session: AskAiSessionState,
+) {
     state.save_ask_ai_session_state(session);
+    if let Some(formal) = app.get_webview_window("ask-ai") {
+        let _ = formal.emit("ask-ai-history-updated", ());
+    }
 }
 
 #[tauri::command]
 pub fn get_ask_ai_history(state: State<'_, AppState>) -> Vec<AskAiSessionState> {
-    state.ask_ai_history.lock().clone()
+    state.get_all_ask_ai_sessions()
 }
 
 #[tauri::command]
@@ -1615,11 +1761,45 @@ pub fn switch_ask_ai_session(
 }
 
 #[tauri::command]
+pub fn create_new_ask_ai_session(app: AppHandle, state: State<'_, AppState>) -> AskAiSessionState {
+    let actual_pinned = app
+        .get_webview_window("ask-ai")
+        .and_then(|w| w.is_always_on_top().ok())
+        .unwrap_or_else(|| state.is_window_pinned("ask-ai"));
+    state.create_new_ask_ai_session_state(actual_pinned)
+}
+
+#[tauri::command]
+pub fn delete_ask_ai_session(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+) -> AskAiSessionState {
+    let actual_pinned = app
+        .get_webview_window("ask-ai")
+        .and_then(|w| w.is_always_on_top().ok())
+        .unwrap_or_else(|| state.is_window_pinned("ask-ai"));
+    state.delete_ask_ai_session_state(&session_id, actual_pinned)
+}
+
+#[tauri::command]
+pub async fn promote_quick_ask_to_formal(
+    app: AppHandle,
+    session_id: Option<String>,
+) -> Result<(), String> {
+    promote_quick_ask_to_formal_window(app, session_id).await
+}
+
+#[tauri::command]
 pub async fn open_ask_ai_with_payload(
     app: AppHandle,
     payload: Option<TextPayload>,
 ) -> Result<(), String> {
-    open_ask_ai_window(app, payload, None).await
+    if let Some(p) = payload {
+        open_quick_ask_ai_window(app, p, None).await
+    } else {
+        open_ask_ai_window(app, None, None).await
+    }
 }
 
 #[tauri::command]

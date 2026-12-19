@@ -51,6 +51,7 @@ pub enum FeatureSlot {
 pub enum StreamScope {
     ResultCard,
     AskAi,
+    QuickAskAi,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,14 +80,46 @@ pub struct ResultCardInitPayload {
     pub status_message: Option<String>,
 }
 
+const MAX_ASK_AI_HISTORY: usize = 50;
+
+pub fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AskAiSessionState {
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_data_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub turns: Vec<AskAiTurn>,
     pub pinned: bool,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+fn session_has_content(s: &AskAiSessionState) -> bool {
+    !s.turns.is_empty()
+        || !s.selected_text.as_deref().unwrap_or("").trim().is_empty()
+        || !s.image_data_url.as_deref().unwrap_or("").trim().is_empty()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct AskAiSessionsDisk {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active: Option<AskAiSessionState>,
+    #[serde(default)]
+    history: Vec<AskAiSessionState>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -186,8 +219,11 @@ pub struct AppState {
     pub ask_ai_history: Mutex<Vec<AskAiSessionState>>,
     pub result_card_pinned: AtomicBool,
     pub ask_ai_pinned: AtomicBool,
+    pub quick_ask_ai_pinned: AtomicBool,
     pub result_card_opened_at: Mutex<Option<Instant>>,
     pub ask_ai_opened_at: Mutex<Option<Instant>>,
+    pub quick_ask_ai_opened_at: Mutex<Option<Instant>>,
+    pub quick_ask_ai_session_id: Mutex<Option<String>>,
     pub recent_source_apps: Mutex<Vec<String>>,
     pub selection_traces: Mutex<Vec<SelectionTrace>>,
     pub last_ocr_crop_vlm_fallback: Mutex<Option<String>>,
@@ -239,6 +275,19 @@ impl AppState {
 
         let model_catalog = ModelCatalog::open(data_dir.join("models_catalog.json"));
 
+        let sessions_path = data_dir.join("ask_ai_sessions.json");
+        let (loaded_active, loaded_history) = std::fs::read_to_string(&sessions_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<AskAiSessionsDisk>(&raw).ok())
+            .map(|disk| {
+                let mut hist = disk.history;
+                if hist.len() > MAX_ASK_AI_HISTORY {
+                    hist.truncate(MAX_ASK_AI_HISTORY);
+                }
+                (disk.active, hist)
+            })
+            .unwrap_or((None, Vec::new()));
+
         Self {
             data_dir,
             frames,
@@ -261,12 +310,15 @@ impl AppState {
             model_catalog: Mutex::new(model_catalog),
             active_streams: Mutex::new(HashMap::new()),
             pending_card_task: Mutex::new(None),
-            ask_ai_session: Mutex::new(None),
-            ask_ai_history: Mutex::new(Vec::new()),
+            ask_ai_session: Mutex::new(loaded_active),
+            ask_ai_history: Mutex::new(loaded_history),
             result_card_pinned: AtomicBool::new(false),
             ask_ai_pinned: AtomicBool::new(false),
+            quick_ask_ai_pinned: AtomicBool::new(false),
             result_card_opened_at: Mutex::new(None),
             ask_ai_opened_at: Mutex::new(None),
+            quick_ask_ai_opened_at: Mutex::new(None),
+            quick_ask_ai_session_id: Mutex::new(None),
             recent_source_apps: Mutex::new(Vec::new()),
             selection_traces: Mutex::new(Vec::new()),
             last_ocr_crop_vlm_fallback: Mutex::new(None),
@@ -297,6 +349,7 @@ impl AppState {
         match label {
             "result-card" => self.result_card_pinned.load(Ordering::Acquire),
             "ask-ai" => self.ask_ai_pinned.load(Ordering::Acquire),
+            "quick-ask-ai" => self.quick_ask_ai_pinned.load(Ordering::Acquire),
             _ => false,
         }
     }
@@ -310,22 +363,51 @@ impl AppState {
                     sess.pinned = pinned;
                 }
             }
+            "quick-ask-ai" => {
+                self.quick_ask_ai_pinned.store(pinned, Ordering::SeqCst);
+            }
             _ => {}
         }
     }
 
-    pub fn archive_ask_ai_session(&self, session: AskAiSessionState) {
-        if session.turns.is_empty() && session.selected_text.as_deref().unwrap_or("").trim().is_empty() {
+    pub fn persist_ask_ai_sessions(&self) {
+        let active = self.ask_ai_session.lock().clone();
+        let history = self.ask_ai_history.lock().clone();
+        let disk = AskAiSessionsDisk { active, history };
+        let Ok(json) = serde_json::to_string_pretty(&disk) else {
+            return;
+        };
+        let path = self.data_dir.join("ask_ai_sessions.json");
+        let tmp = self.data_dir.join("ask_ai_sessions.json.tmp");
+        let _ = std::fs::create_dir_all(&self.data_dir);
+        if std::fs::write(&tmp, &json).is_ok() {
+            if std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::write(&path, &json);
+                let _ = std::fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = std::fs::write(&path, &json);
+        }
+    }
+
+    pub fn archive_ask_ai_session(&self, mut session: AskAiSessionState) {
+        if !session_has_content(&session) {
             return;
         }
-        let mut hist = self.ask_ai_history.lock();
-        if let Some(pos) = hist.iter().position(|s| s.session_id == session.session_id) {
-            hist.remove(pos);
+        if session.updated_at == 0 {
+            session.updated_at = now_unix_secs();
         }
-        hist.insert(0, session);
-        if hist.len() > 10 {
-            hist.truncate(10);
+        {
+            let mut hist = self.ask_ai_history.lock();
+            if let Some(pos) = hist.iter().position(|s| s.session_id == session.session_id) {
+                hist.remove(pos);
+            }
+            hist.insert(0, session);
+            if hist.len() > MAX_ASK_AI_HISTORY {
+                hist.truncate(MAX_ASK_AI_HISTORY);
+            }
         }
+        self.persist_ask_ai_sessions();
     }
 
     /// Persist updates to the active Ask AI session while preserving authoritative window pin state
@@ -333,20 +415,34 @@ impl AppState {
     pub fn save_ask_ai_session_state(&self, mut session: AskAiSessionState) {
         let pinned = self.is_window_pinned("ask-ai");
         session.pinned = pinned;
+        session.updated_at = now_unix_secs();
 
-        let mut active = self.ask_ai_session.lock();
-        if let Some(cur) = active.as_ref() {
-            if !cur.session_id.is_empty() && cur.session_id != session.session_id {
-                drop(active);
-                let mut hist = self.ask_ai_history.lock();
-                if let Some(archived) = hist.iter_mut().find(|s| s.session_id == session.session_id)
-                {
-                    *archived = session;
+        {
+            let mut active = self.ask_ai_session.lock();
+            if let Some(cur) = active.as_ref() {
+                if !cur.session_id.is_empty() && cur.session_id != session.session_id {
+                    drop(active);
+                    let mut hist = self.ask_ai_history.lock();
+                    if let Some(archived) =
+                        hist.iter_mut().find(|s| s.session_id == session.session_id)
+                    {
+                        *archived = session;
+                    } else {
+                        if session_has_content(&session) {
+                            hist.insert(0, session);
+                            if hist.len() > MAX_ASK_AI_HISTORY {
+                                hist.truncate(MAX_ASK_AI_HISTORY);
+                            }
+                        }
+                    }
+                    drop(hist);
+                    self.persist_ask_ai_sessions();
+                    return;
                 }
-                return;
             }
+            *active = Some(session);
         }
-        *active = Some(session);
+        self.persist_ask_ai_sessions();
     }
 
     /// Switch the active Ask AI session to an archived history entry, archiving the current
@@ -356,6 +452,20 @@ impl AppState {
         session_id: &str,
         actual_pinned: bool,
     ) -> Result<AskAiSessionState, String> {
+        {
+            let mut active = self.ask_ai_session.lock();
+            if let Some(cur) = active.as_mut() {
+                if cur.session_id == session_id {
+                    cur.pinned = actual_pinned;
+                    let ret = cur.clone();
+                    drop(active);
+                    self.set_window_pinned_state("ask-ai", actual_pinned);
+                    self.persist_ask_ai_sessions();
+                    return Ok(ret);
+                }
+            }
+        }
+
         let mut chosen = {
             let mut hist = self.ask_ai_history.lock();
             let Some(pos) = hist.iter().position(|s| s.session_id == session_id) else {
@@ -363,13 +473,15 @@ impl AppState {
             };
             let chosen = hist.remove(pos);
             let current = self.ask_ai_session.lock().clone();
-            if let Some(cur) = current {
-                let has_content = !cur.turns.is_empty()
-                    || !cur.selected_text.as_deref().unwrap_or("").trim().is_empty();
-                if has_content && !hist.iter().any(|s| s.session_id == cur.session_id) {
+            if let Some(mut cur) = current {
+                if session_has_content(&cur) && !hist.iter().any(|s| s.session_id == cur.session_id)
+                {
+                    if cur.updated_at == 0 {
+                        cur.updated_at = now_unix_secs();
+                    }
                     hist.insert(0, cur);
-                    if hist.len() > 10 {
-                        hist.truncate(10);
+                    if hist.len() > MAX_ASK_AI_HISTORY {
+                        hist.truncate(MAX_ASK_AI_HISTORY);
                     }
                 }
             }
@@ -378,7 +490,209 @@ impl AppState {
         self.set_window_pinned_state("ask-ai", actual_pinned);
         chosen.pinned = actual_pinned;
         *self.ask_ai_session.lock() = Some(chosen.clone());
+        self.persist_ask_ai_sessions();
         Ok(chosen)
+    }
+
+    /// Create a brand-new empty Ask AI session, archiving the current non-empty session first.
+    pub fn create_new_ask_ai_session_state(&self, actual_pinned: bool) -> AskAiSessionState {
+        self.cancel_streams_in_scope(StreamScope::AskAi);
+        let prev = self.ask_ai_session.lock().clone();
+        if let Some(prev) = prev {
+            if session_has_content(&prev) {
+                let mut archived = prev;
+                if archived.updated_at == 0 {
+                    archived.updated_at = now_unix_secs();
+                }
+                let mut hist = self.ask_ai_history.lock();
+                if let Some(pos) = hist
+                    .iter()
+                    .position(|s| s.session_id == archived.session_id)
+                {
+                    hist.remove(pos);
+                }
+                hist.insert(0, archived);
+                if hist.len() > MAX_ASK_AI_HISTORY {
+                    hist.truncate(MAX_ASK_AI_HISTORY);
+                }
+            }
+        }
+        let next = AskAiSessionState {
+            session_id: uuid::Uuid::new_v4().to_string(),
+            selected_text: None,
+            image_data_url: None,
+            source_app: None,
+            title: None,
+            turns: Vec::new(),
+            pinned: actual_pinned,
+            updated_at: now_unix_secs(),
+        };
+        self.set_window_pinned_state("ask-ai", actual_pinned);
+        *self.ask_ai_session.lock() = Some(next.clone());
+        self.persist_ask_ai_sessions();
+        next
+    }
+
+    /// Start a new Ask AI session from a selection / screenshot payload without holding any lock
+    /// across `archive_ask_ai_session` / `persist_ask_ai_sessions` (prevents same-thread deadlock).
+    pub fn start_selection_ask_ai_session(
+        &self,
+        payload: TextPayload,
+        pinned: bool,
+    ) -> AskAiSessionState {
+        self.cancel_streams_in_scope(StreamScope::QuickAskAi);
+        let prev = self.ask_ai_session.lock().clone();
+        if let Some(prev) = prev {
+            self.archive_ask_ai_session(prev);
+        }
+        let next = AskAiSessionState {
+            session_id: uuid::Uuid::new_v4().to_string(),
+            selected_text: Some(payload.text),
+            image_data_url: None,
+            source_app: Some(payload.source_app),
+            title: None,
+            turns: Vec::new(),
+            pinned,
+            updated_at: now_unix_secs(),
+        };
+        *self.ask_ai_session.lock() = Some(next.clone());
+        *self.quick_ask_ai_session_id.lock() = Some(next.session_id.clone());
+        self.persist_ask_ai_sessions();
+        next
+    }
+
+    /// Start a new Ask AI session with an attached screenshot image without holding any lock
+    /// across `archive_ask_ai_session` / `persist_ask_ai_sessions`.
+    pub fn start_image_ask_ai_session(
+        &self,
+        image_data_url: String,
+        source_app: String,
+        pinned: bool,
+    ) -> AskAiSessionState {
+        self.cancel_streams_in_scope(StreamScope::QuickAskAi);
+        let prev = self.ask_ai_session.lock().clone();
+        if let Some(prev) = prev {
+            self.archive_ask_ai_session(prev);
+        }
+        let next = AskAiSessionState {
+            session_id: uuid::Uuid::new_v4().to_string(),
+            selected_text: None,
+            image_data_url: Some(image_data_url),
+            source_app: Some(source_app),
+            title: None,
+            turns: Vec::new(),
+            pinned,
+            updated_at: now_unix_secs(),
+        };
+        *self.ask_ai_session.lock() = Some(next.clone());
+        *self.quick_ask_ai_session_id.lock() = Some(next.session_id.clone());
+        self.persist_ask_ai_sessions();
+        next
+    }
+
+    /// Lookup a session by ID across active session and history, falling back to active session.
+    pub fn get_session_by_id_or_active(&self, session_id: Option<&str>) -> Option<AskAiSessionState> {
+        let active = self.ask_ai_session.lock().clone();
+        if let Some(target_id) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(ref cur) = active {
+                if cur.session_id == target_id {
+                    return Some(cur.clone());
+                }
+            }
+            if let Some(found) = self
+                .ask_ai_history
+                .lock()
+                .iter()
+                .find(|s| s.session_id == target_id)
+                .cloned()
+            {
+                return Some(found);
+            }
+        }
+        active
+    }
+
+    /// Return all non-empty sessions (active + archived history), deduplicated by `session_id`.
+    pub fn get_all_ask_ai_sessions(&self) -> Vec<AskAiSessionState> {
+        let active = self.ask_ai_session.lock().clone();
+        let history = self.ask_ai_history.lock().clone();
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        if let Some(act) = active {
+            if session_has_content(&act) && seen.insert(act.session_id.clone()) {
+                out.push(act);
+            }
+        }
+        for item in history {
+            if seen.insert(item.session_id.clone()) {
+                out.push(item);
+            }
+        }
+        out
+    }
+
+    /// Delete an Ask AI session (active or archived) and return the resulting active session.
+    pub fn delete_ask_ai_session_state(
+        &self,
+        session_id: &str,
+        actual_pinned: bool,
+    ) -> AskAiSessionState {
+        let is_active = self
+            .ask_ai_session
+            .lock()
+            .as_ref()
+            .map(|s| s.session_id == session_id)
+            .unwrap_or(false);
+
+        let result = if is_active {
+            self.cancel_streams_in_scope(StreamScope::AskAi);
+            let mut next = {
+                let mut hist = self.ask_ai_history.lock();
+                hist.retain(|s| s.session_id != session_id);
+                if !hist.is_empty() {
+                    hist.remove(0)
+                } else {
+                    AskAiSessionState {
+                        session_id: uuid::Uuid::new_v4().to_string(),
+                        selected_text: None,
+                        image_data_url: None,
+                        source_app: None,
+                        title: None,
+                        turns: Vec::new(),
+                        pinned: actual_pinned,
+                        updated_at: now_unix_secs(),
+                    }
+                }
+            };
+            next.pinned = actual_pinned;
+            self.set_window_pinned_state("ask-ai", actual_pinned);
+            *self.ask_ai_session.lock() = Some(next.clone());
+            next
+        } else {
+            self.ask_ai_history
+                .lock()
+                .retain(|s| s.session_id != session_id);
+            let mut active = self.ask_ai_session.lock();
+            if let Some(cur) = active.as_mut() {
+                cur.pinned = actual_pinned;
+                cur.clone()
+            } else {
+                let fresh = AskAiSessionState {
+                    session_id: uuid::Uuid::new_v4().to_string(),
+                    selected_text: None,
+                    image_data_url: None,
+                    source_app: None,
+                    title: None,
+                    turns: Vec::new(),
+                    pinned: actual_pinned,
+                    updated_at: now_unix_secs(),
+                };
+                *active = Some(fresh.clone());
+                fresh
+            }
+        };
+        self.persist_ask_ai_sessions();
+        result
     }
 
     pub fn resume_selection_monitor(&self) {
@@ -409,6 +723,38 @@ impl AppState {
         if traces.len() > 12 {
             traces.truncate(12);
         }
+    }
+
+    pub fn resolve_ask_ai_endpoint(&self, has_image: bool) -> Result<AiEndpointConfig, AiError> {
+        if !has_image {
+            return self.resolve_endpoint(FeatureSlot::AskAi);
+        }
+        let ask_ai_is_vision = {
+            let cfg = self.config.lock().clone();
+            let binding = &cfg.bindings.ask_ai;
+            if let Some(provider) = cfg.provider(&binding.provider_id) {
+                let model = if binding.model.trim().is_empty() {
+                    provider.models.first().cloned().unwrap_or_default()
+                } else {
+                    binding.model.clone()
+                };
+                let caps = self
+                    .model_catalog
+                    .lock()
+                    .lookup(&provider.id, &provider.base_url, &model);
+                match caps.and_then(|c| c.supports_vision) {
+                    Some(v) => v,
+                    None => provider.supports_vision,
+                }
+            } else {
+                false
+            }
+        };
+        if ask_ai_is_vision {
+            return self.resolve_endpoint(FeatureSlot::AskAi);
+        }
+        self.resolve_endpoint(FeatureSlot::Vlm)
+            .or_else(|_| self.resolve_endpoint(FeatureSlot::AskAi))
     }
 
     pub fn resolve_endpoint(&self, slot: FeatureSlot) -> Result<AiEndpointConfig, AiError> {
@@ -646,7 +992,12 @@ pub fn sync_all_themes(app: &AppHandle) {
     if let Some(ov) = state.native_overlay.lock().as_ref() {
         ov.set_dark_mode(dark);
     }
-    for (label, round) in [("settings", false), ("result-card", true), ("ask-ai", true)] {
+    for (label, round) in [
+        ("settings", false),
+        ("ask-ai", false),
+        ("result-card", true),
+        ("quick-ask-ai", true),
+    ] {
         if let Some(w) = app.get_webview_window(label) {
             apply_window_chrome(&w, dark, round);
         }
@@ -681,7 +1032,7 @@ pub fn sync_tray_menu_labels(app: &AppHandle) {
         });
         let _ = items
             .restore_ai
-            .set_text(fmt_sc("恢复上次 AI 对话", &hk.restore_ask_ai));
+            .set_text(fmt_sc("打开 AI 会话", &hk.restore_ask_ai));
     }
 }
 
@@ -807,6 +1158,7 @@ fn schedule_floating_card_deactivate_check(
         let opened_at = match label {
             "result-card" => *state.result_card_opened_at.lock(),
             "ask-ai" => *state.ask_ai_opened_at.lock(),
+            "quick-ask-ai" => *state.quick_ask_ai_opened_at.lock(),
             _ => None,
         };
         if opened_at
@@ -1056,48 +1408,42 @@ pub async fn open_result_card_window(
     Ok(())
 }
 
+/// Open or focus the formal decorated Ask AI session window (`label: "ask-ai"`).
+/// Uses standard OS titlebar (min/max/close), no always-on-top, and no outside-click auto-close.
 pub async fn open_ask_ai_window(
     app: AppHandle,
     new_payload: Option<TextPayload>,
-    cursor: Option<(i32, i32)>,
+    _cursor: Option<(i32, i32)>,
 ) -> Result<(), String> {
     let is_new_session = new_payload.is_some();
-    let (session, dark, pinned) = {
+    let (session, dark) = {
         let state = app.state::<AppState>();
-        let is_pinned = state.is_window_pinned("ask-ai");
-        *state.ask_ai_opened_at.lock() = Some(Instant::now());
         let sess = if let Some(p) = new_payload {
-            // Cancel any in-flight Ask AI stream before archiving and switching sessions
-            state.cancel_streams_in_scope(StreamScope::AskAi);
-            // Archive previous non-empty session before starting a new selection conversation
-            if let Some(prev) = state.ask_ai_session.lock().clone() {
-                state.archive_ask_ai_session(prev);
-            }
-            let next = AskAiSessionState {
-                session_id: uuid::Uuid::new_v4().to_string(),
-                selected_text: Some(p.text),
-                source_app: Some(p.source_app),
-                turns: Vec::new(),
-                pinned: is_pinned,
-            };
-            *state.ask_ai_session.lock() = Some(next.clone());
-            next
+            state.start_selection_ask_ai_session(p, false)
         } else {
-            let mut guard = state.ask_ai_session.lock();
-            if let Some(existing) = guard.as_mut() {
-                existing.pinned = is_pinned;
-                existing.clone()
-            } else {
-                let empty = AskAiSessionState {
-                    session_id: uuid::Uuid::new_v4().to_string(),
-                    pinned: is_pinned,
-                    ..Default::default()
-                };
-                *guard = Some(empty.clone());
-                empty
+            let mut need_persist = false;
+            let sess_val = {
+                let mut guard = state.ask_ai_session.lock();
+                if let Some(existing) = guard.as_ref() {
+                    existing.clone()
+                } else {
+                    need_persist = true;
+                    let empty = AskAiSessionState {
+                        session_id: uuid::Uuid::new_v4().to_string(),
+                        pinned: false,
+                        updated_at: now_unix_secs(),
+                        ..Default::default()
+                    };
+                    *guard = Some(empty.clone());
+                    empty
+                }
+            };
+            if need_persist {
+                state.persist_ask_ai_sessions();
             }
+            sess_val
         };
-        (sess, state.resolved_dark_mode(), is_pinned)
+        (sess, state.resolved_dark_mode())
     };
 
     let build_guard = app
@@ -1107,23 +1453,10 @@ pub async fn open_ask_ai_window(
         .lock_owned()
         .await;
     if let Some(w) = app.get_webview_window("ask-ai") {
-        apply_window_chrome(&w, dark, true);
-        let _ = w.set_always_on_top(pinned);
-        if !pinned {
-            if let Some((cx, cy)) = cursor {
-                let scale = monitor_scale_at_point(cx, cy);
-                let pw = (580.0 * scale).round() as i32;
-                let ph = (560.0 * scale).round() as i32;
-                let (px, py) = clamp_window_near_cursor(cx, cy, pw, ph);
-                let _ = w.set_position(PhysicalPosition::new(px, py));
-            }
-        }
-        *app.state::<AppState>().ask_ai_opened_at.lock() = Some(Instant::now());
+        apply_window_chrome(&w, dark, false);
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
-        // Only push session reset when starting a new selection payload; focusing an already-open
-        // Ask AI window (Ctrl+Alt+I / tray restore) must NOT abort active streams or wipe drafts!
         if is_new_session {
             let _ = w.emit("ask-ai-session-update", &session);
         }
@@ -1135,12 +1468,80 @@ pub async fn open_ask_ai_window(
         "ask-ai",
         WebviewUrl::App("index.html?win=ask-ai".into()),
     )
-    .title("Snaplex — 问 AI")
+    .title("Snaplex — AI 会话")
+    .inner_size(960.0, 680.0)
+    .min_inner_size(640.0, 460.0)
+    .background_color(window_bg_color(dark))
+    .resizable(true)
+    .center()
+    .visible(false)
+    .build()
+    .map_err(|e| e.to_string())?;
+    drop(build_guard);
+    apply_window_chrome(&win, dark, false);
+
+    let app_ev = app.clone();
+    win.on_window_event(move |event| {
+        if let WindowEvent::Destroyed = event {
+            app_ev
+                .state::<AppState>()
+                .cancel_streams_in_scope(StreamScope::AskAi);
+        }
+    });
+
+    let _ = win.show();
+    let _ = win.set_focus();
+    Ok(())
+}
+
+async fn present_quick_ask_ai_window(
+    app: AppHandle,
+    session: AskAiSessionState,
+    dark: bool,
+    pinned: bool,
+    cursor: Option<(i32, i32)>,
+) -> Result<(), String> {
+    if let Some(formal) = app.get_webview_window("ask-ai") {
+        let _ = formal.emit("ask-ai-history-updated", ());
+    }
+
+    let build_guard = app
+        .state::<AppState>()
+        .window_build_lock
+        .clone()
+        .lock_owned()
+        .await;
+    if let Some(w) = app.get_webview_window("quick-ask-ai") {
+        apply_window_chrome(&w, dark, true);
+        let _ = w.set_always_on_top(pinned);
+        if !pinned {
+            if let Some((cx, cy)) = cursor {
+                let scale = monitor_scale_at_point(cx, cy);
+                let pw = (580.0 * scale).round() as i32;
+                let ph = (560.0 * scale).round() as i32;
+                let (px, py) = clamp_window_near_cursor(cx, cy, pw, ph);
+                let _ = w.set_position(PhysicalPosition::new(px, py));
+            }
+        }
+        *app.state::<AppState>().quick_ask_ai_opened_at.lock() = Some(Instant::now());
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+        let _ = w.emit("quick-ask-ai-session-update", &session);
+        return Ok(());
+    }
+
+    let win = WebviewWindowBuilder::new(
+        &app,
+        "quick-ask-ai",
+        WebviewUrl::App("index.html?win=quick-ask-ai".into()),
+    )
+    .title("Snaplex — 快速问 AI")
     .decorations(false)
     .shadow(true)
     .background_color(window_bg_color(dark))
     .inner_size(580.0, 560.0)
-    .min_inner_size(400.0, 380.0)
+    .min_inner_size(420.0, 380.0)
     .resizable(true)
     .always_on_top(pinned)
     .visible(false)
@@ -1151,19 +1552,29 @@ pub async fn open_ask_ai_window(
 
     #[cfg(windows)]
     {
-        install_card_deactivate_guard_on_main_thread(&app, &win, "ask-ai", StreamScope::AskAi).await;
+        install_card_deactivate_guard_on_main_thread(
+            &app,
+            &win,
+            "quick-ask-ai",
+            StreamScope::QuickAskAi,
+        )
+        .await;
     }
 
     let app_ev = app.clone();
     win.on_window_event(move |event| match event {
         #[cfg(not(windows))]
         WindowEvent::Focused(false) => {
-            schedule_floating_card_deactivate_check(app_ev.clone(), "ask-ai", StreamScope::AskAi);
+            schedule_floating_card_deactivate_check(
+                app_ev.clone(),
+                "quick-ask-ai",
+                StreamScope::QuickAskAi,
+            );
         }
         WindowEvent::Destroyed => {
             app_ev
                 .state::<AppState>()
-                .cancel_streams_in_scope(StreamScope::AskAi);
+                .cancel_streams_in_scope(StreamScope::QuickAskAi);
         }
         _ => {}
     });
@@ -1177,9 +1588,82 @@ pub async fn open_ask_ai_window(
     } else {
         let _ = win.center();
     }
-    *app.state::<AppState>().ask_ai_opened_at.lock() = Some(Instant::now());
+    *app.state::<AppState>().quick_ask_ai_opened_at.lock() = Some(Instant::now());
     let _ = win.show();
     let _ = win.set_focus();
+    Ok(())
+}
+
+/// Open or focus the compact frameless Quick AI floating window (`label: "quick-ask-ai"`)
+/// triggered from selection or screenshot flows. Shows only the active session and offers a
+/// titlebar button to promote the session into the formal AI session window.
+pub async fn open_quick_ask_ai_window(
+    app: AppHandle,
+    payload: TextPayload,
+    cursor: Option<(i32, i32)>,
+) -> Result<(), String> {
+    let (session, dark, pinned) = {
+        let state = app.state::<AppState>();
+        let is_pinned = state.is_window_pinned("quick-ask-ai");
+        let sess = state.start_selection_ask_ai_session(payload, is_pinned);
+        *state.quick_ask_ai_opened_at.lock() = Some(Instant::now());
+        (sess, state.resolved_dark_mode(), is_pinned)
+    };
+    present_quick_ask_ai_window(app, session, dark, pinned, cursor).await
+}
+
+/// Open or focus the compact frameless Quick AI floating window with an attached screenshot image.
+pub async fn open_quick_ask_ai_window_with_image(
+    app: AppHandle,
+    image_data_url: String,
+    cursor: Option<(i32, i32)>,
+) -> Result<(), String> {
+    let (session, dark, pinned) = {
+        let state = app.state::<AppState>();
+        let is_pinned = state.is_window_pinned("quick-ask-ai");
+        let sess = state.start_image_ask_ai_session(image_data_url, "屏幕截图".into(), is_pinned);
+        *state.quick_ask_ai_opened_at.lock() = Some(Instant::now());
+        (sess, state.resolved_dark_mode(), is_pinned)
+    };
+    present_quick_ask_ai_window(app, session, dark, pinned, cursor).await
+}
+
+/// Promote a Quick AI session into the formal AI session window and close the floating quick card.
+pub async fn promote_quick_ask_to_formal_window(
+    app: AppHandle,
+    session_id: Option<String>,
+) -> Result<(), String> {
+    let target_session = {
+        let state = app.state::<AppState>();
+        let tid = session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| state.quick_ask_ai_session_id.lock().clone());
+        if let Some(id) = tid {
+            match state.switch_ask_ai_session_state(&id, false) {
+                Ok(s) => Some(s),
+                Err(_) => state.get_session_by_id_or_active(Some(&id)),
+            }
+        } else {
+            state.ask_ai_session.lock().clone()
+        }
+    };
+
+    app.state::<AppState>()
+        .cancel_streams_in_scope(StreamScope::QuickAskAi);
+    if let Some(quick) = app.get_webview_window("quick-ask-ai") {
+        let _ = quick.close();
+    }
+
+    open_ask_ai_window(app.clone(), None, None).await?;
+    if let Some(formal) = app.get_webview_window("ask-ai") {
+        if let Some(ref sess) = target_session {
+            let _ = formal.emit("ask-ai-session-update", sess);
+        }
+        let _ = formal.emit("ask-ai-history-updated", ());
+    }
     Ok(())
 }
 

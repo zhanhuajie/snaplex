@@ -182,6 +182,19 @@ pub enum ScreenshotTranslateEngine {
     VlmDirect,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageSearchEngine {
+    #[default]
+    GoogleLens,
+    Bing,
+    Baidu,
+    Yandex,
+    Saucenao,
+    Tineye,
+    Custom,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ScreenshotConfig {
@@ -190,6 +203,10 @@ pub struct ScreenshotConfig {
     pub ocr_idle_unload_secs: u64,
     pub translate_engine: ScreenshotTranslateEngine,
     pub target_language: String,
+    #[serde(default)]
+    pub image_search_engine: ImageSearchEngine,
+    #[serde(default)]
+    pub image_search_custom_url: String,
 }
 
 impl Default for ScreenshotConfig {
@@ -200,6 +217,8 @@ impl Default for ScreenshotConfig {
             ocr_idle_unload_secs: 60,
             translate_engine: ScreenshotTranslateEngine::OcrLlm,
             target_language: "zh-CN".into(),
+            image_search_engine: ImageSearchEngine::GoogleLens,
+            image_search_custom_url: String::new(),
         }
     }
 }

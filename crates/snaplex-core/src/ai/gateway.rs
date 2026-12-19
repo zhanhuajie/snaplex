@@ -298,14 +298,14 @@ pub fn build_http_client(
     })
 }
 
-/// Convert cropped BGRA pixels to an opaque PNG `data:image/png;base64,...` URL,
-/// scaling down proportionally if either dimension exceeds `max_edge` (default 2048px).
-pub fn encode_bgra_for_vlm(
+/// Convert cropped BGRA pixels to an opaque PNG byte buffer,
+/// scaling down proportionally if either dimension exceeds `max_edge` (e.g. 2048px).
+pub fn encode_bgra_to_png_bytes(
     width: u32,
     height: u32,
     bgra: &[u8],
     max_edge: u32,
-) -> Result<String> {
+) -> Result<Vec<u8>> {
     let expected = (width as usize)
         .checked_mul(height as usize)
         .and_then(|n| n.checked_mul(4))
@@ -343,6 +343,18 @@ pub fn encode_bgra_for_vlm(
         .write_image(img.as_raw(), img.width(), img.height(), ColorType::Rgba8.into())
         .map_err(|e| SnaplexError::Ai(format!("encode VLM png: {e}")))?;
 
+    Ok(png_bytes)
+}
+
+/// Convert cropped BGRA pixels to an opaque PNG `data:image/png;base64,...` URL,
+/// scaling down proportionally if either dimension exceeds `max_edge` (default 2048px).
+pub fn encode_bgra_for_vlm(
+    width: u32,
+    height: u32,
+    bgra: &[u8],
+    max_edge: u32,
+) -> Result<String> {
+    let png_bytes = encode_bgra_to_png_bytes(width, height, bgra, max_edge)?;
     Ok(format!("data:image/png;base64,{}", BASE64.encode(png_bytes)))
 }
 

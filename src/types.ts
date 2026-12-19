@@ -154,6 +154,14 @@ export interface SelectionConfig {
 
 export type OcrEngineMode = "rapid_ocr" | "vlm";
 export type ScreenshotTranslateEngine = "ocr_llm" | "vlm_direct";
+export type ImageSearchEngine =
+  | "google_lens"
+  | "bing"
+  | "baidu"
+  | "yandex"
+  | "saucenao"
+  | "tineye"
+  | "custom";
 
 export interface ScreenshotConfig {
   ocrEngine: OcrEngineMode;
@@ -161,6 +169,8 @@ export interface ScreenshotConfig {
   ocrIdleUnloadSecs: number;
   translateEngine: ScreenshotTranslateEngine;
   targetLanguage: string;
+  imageSearchEngine: ImageSearchEngine;
+  imageSearchCustomUrl: string;
 }
 
 export interface GeneralConfig {
@@ -318,9 +328,12 @@ export interface AskAiTurn {
 export interface AskAiSessionState {
   sessionId: string;
   selectedText?: string;
+  imageDataUrl?: string;
   sourceApp?: string;
+  title?: string;
   turns: AskAiTurn[];
   pinned: boolean;
+  updatedAt?: number;
 }
 
 export interface LogInfo {

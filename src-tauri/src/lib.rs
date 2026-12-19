@@ -15,16 +15,16 @@ use snaplex_core::selection::{
     current_cursor_pos, merge_pdf_hard_linebreaks, SelectionMonitor,
 };
 use state::{
-    emit_toast, open_ask_ai_window, open_or_focus_settings_window, open_result_card_window,
-    shutdown_runtime_resources, spawn_idle_watchdog, start_screenshot_overlay_impl,
-    sync_all_themes, sync_tray_menu_labels, ActionBarEventPayload, AppState, HotkeyConflict,
-    ResultCardInitPayload, ResultCardKind, TrayMenuItems,
+    emit_toast, open_ask_ai_window, open_or_focus_settings_window, open_quick_ask_ai_window,
+    open_result_card_window, shutdown_runtime_resources, spawn_idle_watchdog,
+    start_screenshot_overlay_impl, sync_all_themes, sync_tray_menu_labels, ActionBarEventPayload,
+    AppState, HotkeyConflict, ResultCardInitPayload, ResultCardKind, TrayMenuItems,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::tray::{MouseButton, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager};
 
 fn resolve_ocr_model_dir() -> PathBuf {
@@ -119,7 +119,8 @@ pub(crate) fn handle_action_bar_click(app: &AppHandle, action: ActionBarAction) 
         ActionBarAction::AskAi => {
             let app_handle = app.clone();
             tauri::async_runtime::spawn(async move {
-                if let Err(e) = open_ask_ai_window(app_handle.clone(), Some(payload), cursor).await
+                if let Err(e) =
+                    open_quick_ask_ai_window(app_handle.clone(), payload, cursor).await
                 {
                     emit_toast(&app_handle, format!("打开问 AI 窗口失败：{e}"));
                 }
@@ -470,6 +471,22 @@ pub fn run() {
                                     )
                                     .await
                                 }
+                                snaplex_core::capture::OverlayAction::AskAi => {
+                                    commands::execute_ask_ai_cropped_frame(
+                                        app_handle.clone(),
+                                        frame_id,
+                                        rect,
+                                    )
+                                    .await
+                                }
+                                snaplex_core::capture::OverlayAction::ImageSearch => {
+                                    commands::execute_image_search_cropped_frame(
+                                        app_handle.clone(),
+                                        frame_id,
+                                        rect,
+                                    )
+                                    .await
+                                }
                             };
                             if let Err(e) = res {
                                 tracing::error!(error = %e, ?action, "native overlay action failed");
@@ -544,7 +561,7 @@ pub fn run() {
             let item_toggle_sel =
                 MenuItem::with_id(app, "toggle_sel", "暂停 / 恢复全局划词", true, None::<&str>)?;
             let item_restore_ai =
-                MenuItem::with_id(app, "restore_ai", "恢复上次 AI 对话", true, None::<&str>)?;
+                MenuItem::with_id(app, "restore_ai", "打开 AI 会话", true, None::<&str>)?;
             let item_settings =
                 MenuItem::with_id(app, "settings", "打开设置中心", true, None::<&str>)?;
             let sep2 = PredefinedMenuItem::separator(app)?;
@@ -576,6 +593,7 @@ pub fn run() {
 
             let mut tray_builder = TrayIconBuilder::with_id("snaplex-tray")
                 .menu(&menu)
+                .show_menu_on_left_click(false)
                 .tooltip("Snaplex — 桌面截图与划词助手")
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "capture" | "silent_ocr" | "shot_translate" => {
@@ -631,15 +649,17 @@ pub fn run() {
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
+                    if let TrayIconEvent::DoubleClick {
                         button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
                         ..
                     } = event
                     {
                         let app_handle = tray.app_handle().clone();
                         tauri::async_runtime::spawn(async move {
-                            open_or_focus_settings_window(app_handle, None).await;
+                            if let Err(e) = open_ask_ai_window(app_handle.clone(), None, None).await
+                            {
+                                emit_toast(&app_handle, format!("打开 AI 会话窗口失败: {e}"));
+                            }
                         });
                     }
                 });
@@ -690,6 +710,8 @@ pub fn run() {
             commands::copy_cropped_frame,
             commands::ocr_cropped_frame,
             commands::translate_cropped_frame,
+            commands::ask_ai_cropped_frame,
+            commands::image_search_cropped_frame,
             commands::retry_empty_ocr_with_vlm,
             commands::cancel_overlay,
             commands::reveal_overlay,
@@ -709,6 +731,9 @@ pub fn run() {
             commands::save_ask_ai_session,
             commands::get_ask_ai_history,
             commands::switch_ask_ai_session,
+            commands::create_new_ask_ai_session,
+            commands::delete_ask_ai_session,
+            commands::promote_quick_ask_to_formal,
             commands::open_ask_ai_with_payload,
             commands::restore_last_ask_ai,
             commands::get_window_pinned,
@@ -917,13 +942,16 @@ mod tests {
         state.archive_ask_ai_session(state::AskAiSessionState {
             session_id: "s1".into(),
             selected_text: Some("hello".into()),
+            image_data_url: None,
             source_app: Some("Code.exe".into()),
+            title: None,
             turns: vec![snaplex_core::ai::AskAiTurn {
                 role: "user".into(),
                 content: "explain".into(),
                 sources: Vec::new(),
             }],
             pinned: false,
+            updated_at: 0,
         });
         assert_eq!(state.ask_ai_history.lock().len(), 1);
 
@@ -952,24 +980,30 @@ mod tests {
         let session_a = state::AskAiSessionState {
             session_id: "sess-a".into(),
             selected_text: Some("alpha".into()),
+            image_data_url: None,
             source_app: Some("Code.exe".into()),
+            title: None,
             turns: vec![snaplex_core::ai::AskAiTurn {
                 role: "user".into(),
                 content: "question A".into(),
                 sources: Vec::new(),
             }],
             pinned: true,
+            updated_at: 0,
         };
         let session_b = state::AskAiSessionState {
             session_id: "sess-b".into(),
             selected_text: Some("beta".into()),
+            image_data_url: None,
             source_app: Some("Chrome.exe".into()),
+            title: None,
             turns: vec![snaplex_core::ai::AskAiTurn {
                 role: "user".into(),
                 content: "question B".into(),
                 sources: Vec::new(),
             }],
             pinned: false,
+            updated_at: 0,
         };
 
         state.set_window_pinned_state("ask-ai", true);
@@ -1018,6 +1052,139 @@ mod tests {
         assert!(!switched_back.pinned, "switched session must reflect unpinned window");
         assert!(!state.is_window_pinned("ask-ai"));
         assert_eq!(switched_back.turns.len(), 2);
+
+        state.shutdown();
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn ask_ai_sessions_create_delete_and_persist_to_disk() {
+        let _guard = MONITOR_TEST_LOCK.lock();
+
+        // Default AskAiSessionState must omit null optional fields when serialized
+        let empty = state::AskAiSessionState {
+            session_id: "empty-1".into(),
+            ..Default::default()
+        };
+        let json_val = serde_json::to_value(&empty).expect("serialize session");
+        assert!(
+            json_val.get("selectedText").is_none(),
+            "selectedText must be omitted instead of null, got: {json_val}"
+        );
+        assert!(json_val.get("sourceApp").is_none());
+        assert!(json_val.get("title").is_none());
+
+        let data_dir =
+            std::env::temp_dir().join(format!("snaplex_sess_test_{}", uuid::Uuid::new_v4()));
+        let make_state = || {
+            AppState::with_data_dir(
+                data_dir.clone(),
+                Arc::new(FrameStore::new(1)),
+                Arc::new(OcrWorkerClient::new(
+                    PathBuf::from("snaplex.exe"),
+                    vec!["--ocr-worker".into()],
+                    Duration::from_secs(60),
+                )),
+                PathBuf::from("models/ppocrv5"),
+                Arc::new((Mutex::new(false), Condvar::new())),
+            )
+        };
+
+        let st = make_state();
+        let first = st.create_new_ask_ai_session_state(false);
+        let mut with_turn = first.clone();
+        with_turn.turns.push(snaplex_core::ai::AskAiTurn {
+            role: "user".into(),
+            content: "first question".into(),
+            sources: Vec::new(),
+        });
+        st.save_ask_ai_session_state(with_turn.clone());
+
+        let second = st.create_new_ask_ai_session_state(true);
+        assert_ne!(second.session_id, first.session_id);
+        assert!(second.turns.is_empty());
+        assert!(second.pinned);
+        assert_eq!(st.ask_ai_history.lock().len(), 1);
+        assert_eq!(st.ask_ai_history.lock()[0].session_id, first.session_id);
+
+        // Save a turn in second, then reload AppState from disk
+        let mut second_turn = second.clone();
+        second_turn.turns.push(snaplex_core::ai::AskAiTurn {
+            role: "user".into(),
+            content: "second question".into(),
+            sources: Vec::new(),
+        });
+        st.save_ask_ai_session_state(second_turn.clone());
+        st.shutdown();
+        drop(st);
+
+        let reloaded = make_state();
+        assert_eq!(
+            reloaded.ask_ai_session.lock().as_ref().map(|s| s.session_id.as_str()),
+            Some(second.session_id.as_str())
+        );
+        assert_eq!(reloaded.ask_ai_history.lock().len(), 1);
+        assert_eq!(reloaded.ask_ai_history.lock()[0].session_id, first.session_id);
+
+        // Delete active session -> promotes archived session
+        let after_del_active = reloaded.delete_ask_ai_session_state(&second.session_id, false);
+        assert_eq!(after_del_active.session_id, first.session_id);
+        assert!(reloaded.ask_ai_history.lock().is_empty());
+
+        // Delete remaining session -> yields fresh empty session
+        let after_del_last = reloaded.delete_ask_ai_session_state(&first.session_id, false);
+        assert_ne!(after_del_last.session_id, first.session_id);
+        assert!(after_del_last.turns.is_empty());
+
+        reloaded.shutdown();
+        drop(reloaded);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn selection_ask_ai_session_archives_previous_without_deadlock() {
+        let _guard = MONITOR_TEST_LOCK.lock();
+        let data_dir =
+            std::env::temp_dir().join(format!("snaplex_sel_ai_test_{}", uuid::Uuid::new_v4()));
+        let state = AppState::with_data_dir(
+            data_dir.clone(),
+            Arc::new(FrameStore::new(1)),
+            Arc::new(OcrWorkerClient::new(
+                PathBuf::from("snaplex.exe"),
+                vec!["--ocr-worker".into()],
+                Duration::from_secs(60),
+            )),
+            PathBuf::from("models/ppocrv5"),
+            Arc::new((Mutex::new(false), Condvar::new())),
+        );
+
+        let p1 = snaplex_core::models::TextPayload {
+            text: "first selection".into(),
+            surrounding_sentence: None,
+            source_app: "Chrome.exe".into(),
+            source_type: snaplex_core::models::SourceType::Selection,
+        };
+        let s1 = state.start_selection_ask_ai_session(p1, false);
+        assert_eq!(s1.selected_text.as_deref(), Some("first selection"));
+
+        // Second call must NOT deadlock even when a previous non-empty session exists!
+        let p2 = snaplex_core::models::TextPayload {
+            text: "second selection".into(),
+            surrounding_sentence: None,
+            source_app: "Code.exe".into(),
+            source_type: snaplex_core::models::SourceType::ScreenshotOcr,
+        };
+        let s2 = state.start_selection_ask_ai_session(p2, true);
+        assert_ne!(s1.session_id, s2.session_id);
+        assert_eq!(s2.selected_text.as_deref(), Some("second selection"));
+        assert_eq!(
+            state.quick_ask_ai_session_id.lock().as_deref(),
+            Some(s2.session_id.as_str())
+        );
+        assert_eq!(state.ask_ai_history.lock().len(), 1);
+        assert_eq!(state.ask_ai_history.lock()[0].session_id, s1.session_id);
+        assert!(data_dir.join("ask_ai_sessions.json").exists());
 
         state.shutdown();
         drop(state);

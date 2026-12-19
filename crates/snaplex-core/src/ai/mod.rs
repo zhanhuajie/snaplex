@@ -10,18 +10,18 @@ pub use catalog::{
 };
 pub use gateway::{
     auto_model_params, build_http_client, chat_completions_url, encode_bgra_for_vlm,
-    fetch_provider_models, is_reasoning_model, models_url, parse_models_response,
-    resolve_reasoning_param, resolve_temperature, stream_chat_completion, test_provider_connection,
-    AiEndpointConfig, AiError, AiErrorKind, AutoParamScenario, ConnectionTestResult,
-    FetchModelsResult, ReasoningRequestParam, RemoteModelInfo, SseLineParser, SseParsedEvent,
-    StreamChunk, StreamCompletionResult,
+    encode_bgra_to_png_bytes, fetch_provider_models, is_reasoning_model, models_url,
+    parse_models_response, resolve_reasoning_param, resolve_temperature, stream_chat_completion,
+    test_provider_connection, AiEndpointConfig, AiError, AiErrorKind, AutoParamScenario,
+    ConnectionTestResult, FetchModelsResult, ReasoningRequestParam, RemoteModelInfo,
+    SseLineParser, SseParsedEvent, StreamChunk, StreamCompletionResult,
 };
 pub use prompts::{
-    build_ask_ai_messages, build_ask_ai_messages_with_search, build_intensive_messages,
-    build_quick_translate_messages, build_vlm_ocr_messages, build_vlm_translate_messages,
-    current_utc_date_ymd, detect_intensive_mode, resolve_intensive_mode, AskAiTurn, ChatContent,
-    ChatMessage, ContentPart, ImageUrlRef, IntensiveMode, ResolvedIntensiveMode, ToolCall,
-    ToolCallFunction,
+    build_ask_ai_messages, build_ask_ai_messages_with_media, build_ask_ai_messages_with_search,
+    build_intensive_messages, build_quick_translate_messages, build_vlm_ocr_messages,
+    build_vlm_translate_messages, current_utc_date_ymd, detect_intensive_mode,
+    resolve_intensive_mode, AskAiTurn, ChatContent, ChatMessage, ContentPart, ImageUrlRef,
+    IntensiveMode, ResolvedIntensiveMode, ToolCall, ToolCallFunction,
 };
 pub use web_search::{
     deepseek_native_search_tools, deepseek_tools_fetch_url, deepseek_tools_search_url,
@@ -32,7 +32,8 @@ pub use web_search::{
     WebSearchBackend, WebSearchResultItem, WebSearchSource,
 };
 pub use search::{
-    build_search_url, clean_search_query, open_url_in_default_browser, percent_encode_query,
+    build_image_search_url, build_search_url, clean_search_query, open_url_in_default_browser,
+    percent_encode_query, perform_reverse_image_search, upload_temp_image_for_search,
     SearchQueryResult, SearchUrlResult, DEFAULT_SEARCH_MAX_CHARS, DEFAULT_SEARCH_TEMPLATE,
 };
 

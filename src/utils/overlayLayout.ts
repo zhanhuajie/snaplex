@@ -16,7 +16,7 @@ export interface BadgeLayout {
   top: number;
 }
 
-export const OVERLAY_TOOLBAR_WIDTH = 344;
+export const OVERLAY_TOOLBAR_WIDTH = 472;
 export const OVERLAY_TOOLBAR_HEIGHT = 42;
 export const OVERLAY_BADGE_WIDTH = 190;
 export const OVERLAY_BADGE_HEIGHT = 26;

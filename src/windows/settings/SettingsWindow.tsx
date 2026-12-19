@@ -151,9 +151,21 @@ const SettingRow: React.FC<SettingRowProps> = ({
   </div>
 );
 
+const VALID_SECTION_IDS = new Set<SectionId>(SECTIONS.map((s) => s.id));
+
+function normalizeSectionId(raw: string | null | undefined): SectionId {
+  const s = (raw || "").trim().toLowerCase();
+  if (s === "ai") return "providers";
+  if (VALID_SECTION_IDS.has(s as SectionId)) {
+    return s as SectionId;
+  }
+  return "providers";
+}
+
 export const SettingsWindow: React.FC = () => {
-  const initialSection = (new URLSearchParams(window.location.search).get("section") ||
-    "providers") as SectionId;
+  const initialSection = normalizeSectionId(
+    new URLSearchParams(window.location.search).get("section")
+  );
 
   const [activeSection, setActiveSection] = useState<SectionId>(initialSection);
   const [config, setConfig] = useState<AppConfig | null>(null);
@@ -324,8 +336,8 @@ export const SettingsWindow: React.FC = () => {
     const unlistenToast = listen<string>("snaplex-toast", (ev) => {
       showToast(ev.payload);
     });
-    const unlistenNav = listen<SectionId>("settings-navigate", (ev) => {
-      setActiveSection(ev.payload);
+    const unlistenNav = listen<string>("settings-navigate", (ev) => {
+      setActiveSection(normalizeSectionId(ev.payload));
     });
     const unlistenPaused = listen<boolean>("selection-paused-changed", (ev) => {
       setSelPaused(ev.payload);
@@ -1490,6 +1502,84 @@ export const SettingsWindow: React.FC = () => {
                       <span className="text-xs text-muted-foreground">秒</span>
                     </div>
                   </SettingRow>
+
+                  <SettingRow
+                    htmlFor="image-search-engine"
+                    title="以图搜图引擎"
+                    description="截图工具栏点击「搜图」时自动上传截图并在浏览器打开搜索结果"
+                  >
+                    <Select
+                      value={config.screenshot.imageSearchEngine || "google_lens"}
+                      onValueChange={(val) =>
+                        void updateConfig({
+                          ...config,
+                          screenshot: {
+                            ...config.screenshot,
+                            imageSearchEngine: val as AppConfig["screenshot"]["imageSearchEngine"],
+                          },
+                        })
+                      }
+                    >
+                      <SelectTrigger
+                        id="image-search-engine"
+                        size="sm"
+                        className="w-full shrink-0 text-xs @md:w-64"
+                      >
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="google_lens" className="text-xs">
+                          Google Lens（默认）
+                        </SelectItem>
+                        <SelectItem value="bing" className="text-xs">
+                          Bing 视觉搜索
+                        </SelectItem>
+                        <SelectItem value="baidu" className="text-xs">
+                          百度识图
+                        </SelectItem>
+                        <SelectItem value="yandex" className="text-xs">
+                          Yandex 搜图
+                        </SelectItem>
+                        <SelectItem value="saucenao" className="text-xs">
+                          SauceNAO（二次元）
+                        </SelectItem>
+                        <SelectItem value="tineye" className="text-xs">
+                          TinEye
+                        </SelectItem>
+                        <SelectItem value="custom" className="text-xs">
+                          自定义 URL 模板
+                        </SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </SettingRow>
+
+                  {config.screenshot.imageSearchEngine === "custom" && (
+                    <SettingRow
+                      htmlFor="image-search-custom-url"
+                      title="自定义搜图 URL 模板"
+                      description="使用 {image_url} 作为上传后图片链接占位符"
+                    >
+                      <Input
+                        id="image-search-custom-url"
+                        type="text"
+                        placeholder="https://example.com/search?url={image_url}"
+                        value={config.screenshot.imageSearchCustomUrl || ""}
+                        onChange={(e) =>
+                          void updateConfig(
+                            {
+                              ...config,
+                              screenshot: {
+                                ...config.screenshot,
+                                imageSearchCustomUrl: e.target.value,
+                              },
+                            },
+                            { debounceMs: 350 }
+                          )
+                        }
+                        className="h-8 w-full font-mono text-xs @md:w-80"
+                      />
+                    </SettingRow>
+                  )}
                 </div>
               </Card>
             </div>
