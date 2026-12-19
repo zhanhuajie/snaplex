@@ -18,11 +18,12 @@ use snaplex_core::capture::{
 use snaplex_core::models::{ActionBarAction, FrameMetadata, SelectionEvent, TextPayload};
 #[cfg(not(windows))]
 use snaplex_core::models::VirtualDesktopBounds;
-use snaplex_core::ocr::trim_process_working_set;
 use snaplex_core::ocr::worker::OcrWorkerClient;
+use snaplex_core::ocr::{trim_process_working_set, RapidOcrModelConfig};
 use snaplex_core::selection::{SelectionMonitor, SelectionTrace};
 use snaplex_core::storage::{
-    default_data_dir, resolve_theme_is_dark, AppConfig, ConfigStore, IntensiveCache, SecretVault,
+    default_data_dir, resolve_theme_is_dark, AppConfig, ConfigStore, IntensiveCache,
+    OcrEngineMode, ScreenshotTranslateEngine, SecretVault,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -59,6 +60,9 @@ pub enum ResultCardKind {
     ScreenshotTranslate,
     ScreenshotVlmTranslate,
     ScreenshotOcrEmpty,
+    ScreenshotRecognizing,
+    ScreenshotOcrRecognizing,
+    ScreenshotOcrResult,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,6 +74,8 @@ pub struct ResultCardInitPayload {
     pub image_data_url: Option<String>,
     pub target_lang: String,
     pub requested_mode: IntensiveMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -617,7 +623,7 @@ pub fn sync_tray_menu_labels(app: &AppHandle) {
         let _ = items.capture.set_text(fmt_sc("截图取景 / 复制", &hk.screenshot));
         let _ = items
             .silent_ocr
-            .set_text(fmt_sc("静默识别文本 (复制)", &hk.silent_ocr));
+            .set_text(fmt_sc("截图识别文本", &hk.silent_ocr));
         let _ = items
             .shot_translate
             .set_text(fmt_sc("截图翻译", &hk.screenshot_translate));
@@ -846,6 +852,51 @@ pub async fn open_or_focus_settings_window(app: AppHandle, section: Option<Strin
         }
     }
     drop(build_guard);
+}
+
+pub fn transition_result_card_task(
+    app: &AppHandle,
+    expected_task_id: &str,
+    next_task: ResultCardInitPayload,
+) -> bool {
+    let Some(win) = app.get_webview_window("result-card") else {
+        return false;
+    };
+    let state = app.state::<AppState>();
+    let mut guard = state.pending_card_task.lock();
+    let matches = guard
+        .as_ref()
+        .map(|cur| cur.task_id == expected_task_id)
+        .unwrap_or(false);
+    if !matches {
+        return false;
+    }
+    *guard = Some(next_task.clone());
+    drop(guard);
+    let _ = win.emit("result-card-update", &next_task);
+    true
+}
+
+pub fn dismiss_result_card_if_matching(app: &AppHandle, expected_task_id: &str) {
+    let should_close = {
+        let state = app.state::<AppState>();
+        let mut guard = state.pending_card_task.lock();
+        let matches = guard
+            .as_ref()
+            .map(|cur| cur.task_id == expected_task_id)
+            .unwrap_or(false);
+        if matches {
+            *guard = None;
+            true
+        } else {
+            false
+        }
+    };
+    if should_close {
+        if let Some(win) = app.get_webview_window("result-card") {
+            let _ = win.close();
+        }
+    }
 }
 
 pub async fn open_result_card_window(
@@ -1213,6 +1264,29 @@ pub async fn start_screenshot_overlay_impl(
                 total_ms = t_ov.elapsed().as_millis() as u64,
                 "native screenshot overlay shown"
             );
+
+            // Pre-warm the RapidOCR worker subprocess while the user drags the selection
+            // (adds 0 ms to overlay appearance).
+            let should_warmup = {
+                let cfg = state.config.lock();
+                cfg.screenshot.ocr_engine == OcrEngineMode::RapidOcr
+                    && (ov_mode != OverlayMode::Translate
+                        || cfg.screenshot.translate_engine == ScreenshotTranslateEngine::OcrLlm)
+            };
+            if should_warmup && !state.ocr_worker.is_running() {
+                let worker = state.ocr_worker.clone();
+                let model_dir = state.ocr_model_dir.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let cfg = RapidOcrModelConfig::from_dir(&model_dir);
+                        if cfg.validate_files().is_ok() {
+                            let _ = worker.warmup(cfg);
+                        }
+                    })
+                    .await;
+                });
+            }
+
             return Ok(meta);
         }
         close_overlay_and_resume(&app, &state);

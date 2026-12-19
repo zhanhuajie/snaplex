@@ -421,7 +421,7 @@ export const OverlayWindow: React.FC<{ frameId: string }> = ({ frameId }) => {
   const hasSelection = Boolean(rect && rect.w >= MIN_SELECT_CSS && rect.h >= MIN_SELECT_CSS);
   const modeHint =
     overlayMode === "silent_ocr"
-      ? "静默识别文本 · 框选松手即复制 · Esc / 右键取消"
+      ? "识别文本 · 框选松手后弹窗查看 · Esc / 右键取消"
       : overlayMode === "translate"
       ? "截图翻译 · 框选松手即翻译 · Esc / 右键取消"
       : "截图取景 · 拖拽选区，双击或 Enter 复制 · Esc / 右键取消";
@@ -613,7 +613,7 @@ export const OverlayWindow: React.FC<{ frameId: string }> = ({ frameId }) => {
                   disabled={Boolean(busy)}
                   onClick={() => void runCopyImage(physicalRect)}
                   title="复制图像到剪贴板 (Enter / Ctrl+C)"
-                  className="inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-50 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground disabled:opacity-50 cursor-pointer"
                 >
                   <Copy className="h-3.5 w-3.5" />
                   <span>复制</span>
@@ -623,7 +623,7 @@ export const OverlayWindow: React.FC<{ frameId: string }> = ({ frameId }) => {
                   type="button"
                   disabled={Boolean(busy)}
                   onClick={() => void runOcrCopy(physicalRect)}
-                  title="识别文字并直接复制到剪贴板"
+                  title="识别文字并弹窗显示结果"
                   className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground disabled:opacity-50 cursor-pointer"
                 >
                   <ScanText className="h-3.5 w-3.5" />

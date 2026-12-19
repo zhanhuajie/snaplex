@@ -102,7 +102,12 @@ export const ResultCardWindow: React.FC = () => {
     ) => {
       await cancelActiveStream();
 
-      if (currentTask.kind === "screenshot_ocr_empty") {
+      if (
+        currentTask.kind === "screenshot_ocr_empty" ||
+        currentTask.kind === "screenshot_recognizing" ||
+        currentTask.kind === "screenshot_ocr_recognizing" ||
+        currentTask.kind === "screenshot_ocr_result"
+      ) {
         setMarkdown("");
         setReasoningText("");
         setReasoningOpen(false);
@@ -249,18 +254,33 @@ export const ResultCardWindow: React.FC = () => {
       .then(setPinned)
       .catch(() => {});
 
-    invoke<ResultCardInitPayload | null>("get_pending_card_task")
-      .then((t) => {
-        if (t) loadTask(t);
-      })
-      .catch(console.error);
+    let cancelled = false;
+    let unlistenFn: (() => void) | null = null;
 
-    const unlisten = listen<ResultCardInitPayload>("result-card-update", (ev) => {
-      loadTask(ev.payload);
-    });
+    // Register listener BEFORE fetching pending task so fast transitions are never missed.
+    void (async () => {
+      const fn = await listen<ResultCardInitPayload>("result-card-update", (ev) => {
+        if (!cancelled) loadTask(ev.payload);
+      });
+      if (cancelled) {
+        fn();
+        return;
+      }
+      unlistenFn = fn;
+      try {
+        const pending = await invoke<ResultCardInitPayload | null>("get_pending_card_task");
+        if (!cancelled && pending) {
+          loadTask(pending);
+        }
+      } catch (e) {
+        console.error(e);
+      }
+    })();
+
     return () => {
+      cancelled = true;
       if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
-      void unlisten.then((fn) => fn());
+      if (unlistenFn) unlistenFn();
       void cancelActiveStream();
     };
   }, [loadTask, cancelActiveStream]);
@@ -280,6 +300,12 @@ export const ResultCardWindow: React.FC = () => {
   }, [streaming, cancelActiveStream]);
 
   const parsedVlm = useMemo(() => {
+    if (task?.kind === "screenshot_ocr_result") {
+      return {
+        translation: task.payload?.text ?? "",
+        source: task.payload?.text ?? null,
+      };
+    }
     if (task?.kind === "screenshot_vlm_translate") {
       return parseVlmTags(markdown, streaming);
     }
@@ -301,9 +327,17 @@ export const ResultCardWindow: React.FC = () => {
 
   const handleCopyResult = () => {
     if (!displayBody.trim()) return;
+    const toastMsg =
+      task?.kind === "screenshot_ocr_result"
+        ? "已复制识别文本"
+        : task?.kind === "translate" ||
+          task?.kind === "screenshot_translate" ||
+          task?.kind === "screenshot_vlm_translate"
+        ? "已复制译文"
+        : "已复制结果";
     void copyTextReliable(displayBody).then(() => {
       setCopied(true);
-      showToast("已复制结果", "success");
+      showToast(toastMsg, "success");
       if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
       copiedTimerRef.current = window.setTimeout(() => {
         setCopied(false);
@@ -388,9 +422,13 @@ export const ResultCardWindow: React.FC = () => {
       ? "Snaplex"
       : task.kind === "intensive"
       ? "英语精翻"
+      : task.kind === "screenshot_ocr_recognizing" || task.kind === "screenshot_ocr_result"
+      ? "识别文本"
       : task.kind === "screenshot_vlm_translate"
       ? "截图翻译 (VLM)"
-      : task.kind === "screenshot_translate" || task.kind === "screenshot_ocr_empty"
+      : task.kind === "screenshot_translate" ||
+        task.kind === "screenshot_ocr_empty" ||
+        task.kind === "screenshot_recognizing"
       ? "截图翻译"
       : "快速翻译";
 
@@ -450,6 +488,9 @@ export const ResultCardWindow: React.FC = () => {
           ) : (
             task &&
             task.kind !== "screenshot_ocr_empty" &&
+            task.kind !== "screenshot_recognizing" &&
+            task.kind !== "screenshot_ocr_recognizing" &&
+            task.kind !== "screenshot_ocr_result" &&
             !isLongIntensiveBlocked && (
               <Button
                 type="button"
@@ -549,7 +590,9 @@ export const ResultCardWindow: React.FC = () => {
       )}
 
       {/* Collapsible Source Text */}
-      {sourceText && task?.kind !== "intensive" && (
+      {sourceText &&
+        task?.kind !== "intensive" &&
+        task?.kind !== "screenshot_ocr_result" && (
         <Collapsible
           open={sourceOpen}
           onOpenChange={setSourceOpen}
@@ -635,6 +678,29 @@ export const ResultCardWindow: React.FC = () => {
             </div>
           </div>
         )}
+
+        {(task?.kind === "screenshot_recognizing" ||
+          task?.kind === "screenshot_ocr_recognizing") && (
+          <div className="flex items-center gap-2 py-2 text-[13px] text-muted-foreground">
+            <Loader2 className="size-3.5 animate-spin" />
+            <span>{task.statusMessage || "正在识别截图文字..."}</span>
+          </div>
+        )}
+
+        {task?.kind === "screenshot_ocr_result" &&
+          (displayBody.trim() ? (
+            <div className="whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground select-text">
+              {displayBody}
+            </div>
+          ) : (
+            <Alert>
+              <AlertTriangle className="size-4 text-amber-600 dark:text-amber-400" />
+              <AlertTitle>未识别到文本</AlertTitle>
+              <AlertDescription>
+                未在截选区域内检测到可识别的文字，可调整选区后重试。
+              </AlertDescription>
+            </Alert>
+          ))}
 
         {task?.kind === "screenshot_ocr_empty" && (
           <Alert>
@@ -800,87 +866,155 @@ export const ResultCardWindow: React.FC = () => {
           </Collapsible>
         )}
 
-        {displayBody ? (
-          <>
-            <MarkdownView content={displayBody} />
-            {!streaming && finishReason === "length" && (
-              <Alert className="mt-3 border-amber-500/40 bg-amber-500/5">
-                <AlertTriangle className="size-4 text-amber-600 dark:text-amber-400" />
-                <AlertTitle>输出已达长度上限</AlertTitle>
-                <AlertDescription className="space-y-2.5">
-                  <p>
-                    当前内容可能未完整生成（未写入缓存）。建议重试，或在设置中降低该场景的「思考等级」。
-                  </p>
-                  <div className="flex flex-wrap gap-2">
-                    {task && (
+        {task?.kind !== "screenshot_ocr_result" &&
+          (displayBody ? (
+            <>
+              <MarkdownView content={displayBody} />
+              {!streaming && finishReason === "length" && (
+                <Alert className="mt-3 border-amber-500/40 bg-amber-500/5">
+                  <AlertTriangle className="size-4 text-amber-600 dark:text-amber-400" />
+                  <AlertTitle>输出已达长度上限</AlertTitle>
+                  <AlertDescription className="space-y-2.5">
+                    <p>
+                      当前内容可能未完整生成（未写入缓存）。建议重试，或在设置中降低该场景的「思考等级」。
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      {task && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() =>
+                            void runTaskStream(
+                              task,
+                              resolvedMode,
+                              true,
+                              activeTextOverride ?? undefined,
+                              longTextAccepted
+                            )
+                          }
+                        >
+                          <RefreshCw className="size-3.5" />
+                          <span>重试</span>
+                        </Button>
+                      )}
                       <Button
                         type="button"
                         variant="outline"
                         size="sm"
                         onClick={() =>
-                          void runTaskStream(
-                            task,
-                            resolvedMode,
-                            true,
-                            activeTextOverride ?? undefined,
-                            longTextAccepted
-                          )
+                          void invoke("open_settings_window", { section: "providers" })
                         }
                       >
-                        <RefreshCw className="size-3.5" />
-                        <span>重试</span>
+                        <Settings className="size-3.5" />
+                        <span>调整思考等级</span>
                       </Button>
-                    )}
+                    </div>
+                  </AlertDescription>
+                </Alert>
+              )}
+            </>
+          ) : streaming ? (
+            <div className="flex items-center gap-2 py-2 text-[13px] text-muted-foreground">
+              <Loader2 className="size-3.5 animate-spin" />
+              <span>{reasoningText ? "模型正在思考..." : "正在流式生成..."}</span>
+            </div>
+          ) : null)}
+      </main>
+
+      {/* Footer Handoff */}
+      {task &&
+        task.kind !== "screenshot_ocr_empty" &&
+        task.kind !== "screenshot_recognizing" &&
+        task.kind !== "screenshot_ocr_recognizing" && (
+        <footer className="flex shrink-0 items-center justify-between border-t border-border bg-background px-3.5 py-2 text-xs">
+          <div className="flex items-center gap-2">
+            {task.kind === "screenshot_ocr_result" ? (
+              <>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={!displayBody.trim()}
+                  className="h-7 gap-1.5 px-2.5 text-xs"
+                  onClick={handleCopyResult}
+                >
+                  {copied ? (
+                    <Check className="size-3.5 text-emerald-600 dark:text-emerald-400" />
+                  ) : (
+                    <Copy className="size-3.5" />
+                  )}
+                  <span>{copied ? "已复制" : "复制"}</span>
+                </Button>
+                {displayBody.trim() && (
+                  <>
                     <Button
                       type="button"
                       variant="outline"
                       size="sm"
-                      onClick={() =>
-                        void invoke("open_settings_window", { section: "providers" })
-                      }
+                      className="h-7 gap-1.5 px-2.5 text-xs"
+                      onClick={handleSwitchToTranslate}
                     >
-                      <Settings className="size-3.5" />
-                      <span>调整思考等级</span>
+                      <span>翻译</span>
                     </Button>
-                  </div>
-                </AlertDescription>
-              </Alert>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-7 gap-1.5 px-2.5 text-xs"
+                      onClick={handleOpenAskAi}
+                    >
+                      <MessageSquare className="size-3.5" />
+                      <span>带入问 AI</span>
+                    </Button>
+                  </>
+                )}
+              </>
+            ) : (
+              <>
+                {(task.kind === "translate" ||
+                  task.kind === "screenshot_translate" ||
+                  task.kind === "screenshot_vlm_translate") && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={!displayBody.trim()}
+                    className="h-7 gap-1.5 px-2.5 text-xs"
+                    onClick={handleCopyResult}
+                  >
+                    {copied ? (
+                      <Check className="size-3.5 text-emerald-600 dark:text-emerald-400" />
+                    ) : (
+                      <Copy className="size-3.5" />
+                    )}
+                    <span>{copied ? "已复制" : "复制译文"}</span>
+                  </Button>
+                )}
+                {task.kind !== "intensive" && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-7 gap-1.5 px-2.5 text-xs"
+                    onClick={handleSwitchToIntensive}
+                  >
+                    <Sparkles className="size-3.5" />
+                    <span>转入精翻</span>
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 gap-1.5 px-2.5 text-xs"
+                  onClick={handleOpenAskAi}
+                >
+                  <MessageSquare className="size-3.5" />
+                  <span>带入问 AI</span>
+                </Button>
+              </>
             )}
-          </>
-        ) : streaming ? (
-          <div className="flex items-center gap-2 py-2 text-[13px] text-muted-foreground">
-            <Loader2 className="size-3.5 animate-spin" />
-            <span>{reasoningText ? "模型正在思考..." : "正在流式生成..."}</span>
-          </div>
-        ) : null}
-      </main>
-
-      {/* Footer Handoff */}
-      {task && task.kind !== "screenshot_ocr_empty" && (
-        <footer className="flex shrink-0 items-center justify-between border-t border-border bg-background px-3.5 py-2 text-xs">
-          <div className="flex items-center gap-2">
-            {task.kind !== "intensive" && (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="h-7 gap-1.5 px-2.5 text-xs"
-                onClick={handleSwitchToIntensive}
-              >
-                <Sparkles className="size-3.5" />
-                <span>转入精翻</span>
-              </Button>
-            )}
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="h-7 gap-1.5 px-2.5 text-xs"
-              onClick={handleOpenAskAi}
-            >
-              <MessageSquare className="size-3.5" />
-              <span>带入问 AI</span>
-            </Button>
           </div>
           <span className="text-xs text-muted-foreground">
             {streaming ? "Esc 停止生成" : "Esc 关闭"}

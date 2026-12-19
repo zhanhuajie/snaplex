@@ -1,27 +1,46 @@
-import React from "react";
-import { OverlayWindow } from "./windows/overlay/OverlayWindow";
-import { ActionBarWindow } from "./windows/action-bar/ActionBarWindow";
-import { ResultCardWindow } from "./windows/result-card/ResultCardWindow";
-import { AskAiWindow } from "./windows/ask-ai/AskAiWindow";
-import { SettingsWindow } from "./windows/settings/SettingsWindow";
+import React, { Suspense, lazy } from "react";
+
+const OverlayWindow = lazy(() =>
+  import("./windows/overlay/OverlayWindow").then((m) => ({ default: m.OverlayWindow }))
+);
+const ActionBarWindow = lazy(() =>
+  import("./windows/action-bar/ActionBarWindow").then((m) => ({ default: m.ActionBarWindow }))
+);
+const ResultCardWindow = lazy(() =>
+  import("./windows/result-card/ResultCardWindow").then((m) => ({ default: m.ResultCardWindow }))
+);
+const AskAiWindow = lazy(() =>
+  import("./windows/ask-ai/AskAiWindow").then((m) => ({ default: m.AskAiWindow }))
+);
+const SettingsWindow = lazy(() =>
+  import("./windows/settings/SettingsWindow").then((m) => ({ default: m.SettingsWindow }))
+);
 
 export const App: React.FC = () => {
   const params = new URLSearchParams(window.location.search);
   const win = params.get("win") || "settings";
   const frameId = params.get("frameId") || "";
 
+  let view: React.ReactNode;
   switch (win) {
     case "overlay":
-      return <OverlayWindow frameId={frameId} />;
+      view = <OverlayWindow frameId={frameId} />;
+      break;
     case "action-bar":
-      return <ActionBarWindow />;
+      view = <ActionBarWindow />;
+      break;
     case "result-card":
-      return <ResultCardWindow />;
+      view = <ResultCardWindow />;
+      break;
     case "ask-ai":
-      return <AskAiWindow />;
+      view = <AskAiWindow />;
+      break;
     default:
-      return <SettingsWindow />;
+      view = <SettingsWindow />;
+      break;
   }
+
+  return <Suspense fallback={null}>{view}</Suspense>;
 };
 
 export default App;

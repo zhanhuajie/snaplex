@@ -233,7 +233,10 @@ export type ResultCardKind =
   | "intensive"
   | "screenshot_translate"
   | "screenshot_vlm_translate"
-  | "screenshot_ocr_empty";
+  | "screenshot_ocr_empty"
+  | "screenshot_recognizing"
+  | "screenshot_ocr_recognizing"
+  | "screenshot_ocr_result";
 
 export interface ResultCardInitPayload {
   taskId: string;
@@ -242,6 +245,7 @@ export interface ResultCardInitPayload {
   imageDataUrl?: string;
   targetLang: string;
   requestedMode: IntensiveMode;
+  statusMessage?: string;
 }
 
 export type AiErrorKind =

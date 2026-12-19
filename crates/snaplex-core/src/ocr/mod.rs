@@ -162,29 +162,42 @@ impl RapidOcrManager {
         }
     }
 
+    fn init_engine_locked(config: &RapidOcrModelConfig, slot: &mut OcrSlot) -> Result<()> {
+        if slot.engine.is_some() {
+            return Ok(());
+        }
+        let mut lite = paddle_ocr_rs::ocr_lite::OcrLite::new();
+        let det = config.det_model_path.to_string_lossy();
+        let cls = config.cls_model_path.to_string_lossy();
+        let rec = config.rec_model_path.to_string_lossy();
+        let init_res = if let Some(dict) = &config.dict_path {
+            lite.init_models_with_dict(
+                &det,
+                &cls,
+                &rec,
+                &dict.to_string_lossy(),
+                config.num_threads,
+            )
+        } else {
+            lite.init_models(&det, &cls, &rec, config.num_threads)
+        };
+        init_res.map_err(|e| SnaplexError::Ocr(format!("RapidOCR init failed: {e}")))?;
+        slot.engine = Some(lite);
+        slot.last_used = Some(Instant::now());
+        Ok(())
+    }
+
+    pub fn ensure_loaded(&self) -> Result<()> {
+        self.config.validate_files()?;
+        let mut slot = self.inner.lock();
+        Self::init_engine_locked(&self.config, &mut slot)
+    }
+
     pub fn recognize_rgb(&self, img: &image::RgbImage) -> Result<OcrOutput> {
         self.config.validate_files()?;
         let start = Instant::now();
         let mut slot = self.inner.lock();
-        if slot.engine.is_none() {
-            let mut lite = paddle_ocr_rs::ocr_lite::OcrLite::new();
-            let det = self.config.det_model_path.to_string_lossy();
-            let cls = self.config.cls_model_path.to_string_lossy();
-            let rec = self.config.rec_model_path.to_string_lossy();
-            let init_res = if let Some(dict) = &self.config.dict_path {
-                lite.init_models_with_dict(
-                    &det,
-                    &cls,
-                    &rec,
-                    &dict.to_string_lossy(),
-                    self.config.num_threads,
-                )
-            } else {
-                lite.init_models(&det, &cls, &rec, self.config.num_threads)
-            };
-            init_res.map_err(|e| SnaplexError::Ocr(format!("RapidOCR init failed: {e}")))?;
-            slot.engine = Some(lite);
-        }
+        Self::init_engine_locked(&self.config, &mut slot)?;
 
         let engine = slot.engine.as_mut().unwrap();
         let max_side_len = img.width().max(img.height()).clamp(1024, 2560);

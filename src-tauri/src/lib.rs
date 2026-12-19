@@ -91,6 +91,7 @@ pub(crate) fn handle_action_bar_click(app: &AppHandle, action: ActionBarAction) 
                 image_data_url: None,
                 target_lang: cfg.screenshot.target_language,
                 requested_mode: IntensiveMode::Auto,
+                status_message: None,
             };
             tauri::async_runtime::spawn(async move {
                 if let Err(e) = open_result_card_window(app_handle.clone(), task, cursor).await {
@@ -107,6 +108,7 @@ pub(crate) fn handle_action_bar_click(app: &AppHandle, action: ActionBarAction) 
                 image_data_url: None,
                 target_lang: cfg.screenshot.target_language,
                 requested_mode: IntensiveMode::Auto,
+                status_message: None,
             };
             tauri::async_runtime::spawn(async move {
                 if let Err(e) = open_result_card_window(app_handle.clone(), task, cursor).await {
@@ -248,7 +250,7 @@ pub(crate) fn register_configured_hotkeys(app: &AppHandle) -> Vec<HotkeyConflict
     };
 
     try_reg("截图", &hotkeys.screenshot, "screenshot");
-    try_reg("静默识别文本", &hotkeys.silent_ocr, "silent_ocr");
+    try_reg("截图识别文本", &hotkeys.silent_ocr, "silent_ocr");
     try_reg("截图翻译", &hotkeys.screenshot_translate, "translate");
     try_reg("手动划词呼出", &hotkeys.manual_selection, "manual_selection");
     try_reg("恢复问 AI 对话", &hotkeys.restore_ask_ai, "restore_ask_ai");
@@ -535,7 +537,7 @@ pub fn run() {
             let item_capture =
                 MenuItem::with_id(app, "capture", "截图复制 / 取景", true, None::<&str>)?;
             let item_silent_ocr =
-                MenuItem::with_id(app, "silent_ocr", "静默识别文本 (复制)", true, None::<&str>)?;
+                MenuItem::with_id(app, "silent_ocr", "截图识别文本", true, None::<&str>)?;
             let item_shot_translate =
                 MenuItem::with_id(app, "shot_translate", "截图翻译", true, None::<&str>)?;
             let sep1 = PredefinedMenuItem::separator(app)?;

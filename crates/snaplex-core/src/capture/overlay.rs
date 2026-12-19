@@ -748,10 +748,6 @@ unsafe fn paint_overlay(hwnd: windows::Win32::Foundation::HWND, st: &OverlayWind
         div_col,
         hover_bg,
         press_bg,
-        primary_bg,
-        primary_hover,
-        primary_press,
-        primary_fg,
         text_fg,
         muted_fg,
     ) = if dark {
@@ -761,10 +757,6 @@ unsafe fn paint_overlay(hwnd: windows::Win32::Foundation::HWND, st: &OverlayWind
             COLORREF(0x0026_2626), // #262626 divider
             COLORREF(0x0026_2626), // #262626 hover
             COLORREF(0x0033_3333), // #333333 press
-            COLORREF(0x00FA_FAFA), // #FAFAFA primary
-            COLORREF(0x00E5_E5E5), // #E5E5E5 primary hover
-            COLORREF(0x00D4_D4D4), // #D4D4D4 primary press
-            COLORREF(0x0017_1717), // #171717 primary foreground
             COLORREF(0x00FA_FAFA), // #FAFAFA foreground
             COLORREF(0x00A3_A3A3), // #A3A3A3 muted foreground
         )
@@ -775,10 +767,6 @@ unsafe fn paint_overlay(hwnd: windows::Win32::Foundation::HWND, st: &OverlayWind
             COLORREF(0x00E5_E5E5), // #E5E5E5 divider
             COLORREF(0x00F5_F5F5), // #F5F5F5 hover
             COLORREF(0x00E5_E5E5), // #E5E5E5 press
-            COLORREF(0x0017_1717), // #171717 primary
-            COLORREF(0x0026_2626), // #262626 primary hover
-            COLORREF(0x000A_0A0A), // #0A0A0A primary press
-            COLORREF(0x00FA_FAFA), // #FAFAFA primary foreground
             COLORREF(0x000A_0A0A), // #0A0A0A foreground
             COLORREF(0x0066_6666), // #666666 muted foreground
         )
@@ -921,25 +909,12 @@ unsafe fn paint_overlay(hwnd: windows::Win32::Foundation::HWND, st: &OverlayWind
             for (idx, (l, t, r, b)) in btns.into_iter().enumerate() {
                 let is_pressed = st.pressed_btn == Some(idx);
                 let is_hovered = st.hovered_btn == Some(idx);
-                let fill = match idx {
-                    0 => {
-                        if is_pressed {
-                            primary_press
-                        } else if is_hovered {
-                            primary_hover
-                        } else {
-                            primary_bg
-                        }
-                    }
-                    _ => {
-                        if is_pressed {
-                            press_bg
-                        } else if is_hovered {
-                            hover_bg
-                        } else {
-                            surface_bg
-                        }
-                    }
+                let fill = if is_pressed {
+                    press_bg
+                } else if is_hovered {
+                    hover_bg
+                } else {
+                    surface_bg
                 };
                 if fill != surface_bg {
                     let fb = CreateSolidBrush(fill);
@@ -954,7 +929,6 @@ unsafe fn paint_overlay(hwnd: windows::Win32::Foundation::HWND, st: &OverlayWind
                 }
 
                 let (icon_fg, label_fg) = match idx {
-                    0 => (primary_fg, primary_fg),
                     3 => {
                         if is_hovered || is_pressed {
                             (text_fg, text_fg)
@@ -1008,7 +982,7 @@ unsafe fn paint_overlay(hwnd: windows::Win32::Foundation::HWND, st: &OverlayWind
         let sc = |v: f32| (v * scale).round() as i32;
         let hint = match st.mode {
             OverlayMode::Normal => "拖动框选区域 · 双击/Enter 复制 · 右键/Esc 取消",
-            OverlayMode::SilentOcr => "静默识别文本 · 框选后自动提取并复制 · Esc 取消",
+            OverlayMode::SilentOcr => "识别文本 · 框选后弹窗显示识别结果 · Esc 取消",
             OverlayMode::Translate => "截图翻译 · 框选后自动打开翻译 · Esc 取消",
         };
         let hint_font = create_ui_font(sc(13.0), false);

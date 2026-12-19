@@ -15,6 +15,9 @@ pub enum WorkerRequest {
         image_path: PathBuf,
         config: RapidOcrModelConfig,
     },
+    Warmup {
+        config: RapidOcrModelConfig,
+    },
     MemoryStats,
     Shutdown,
 }
@@ -23,6 +26,7 @@ pub enum WorkerRequest {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum WorkerResponse {
     Ok { output: OcrOutput },
+    WarmedUp,
     Memory { stats: ProcessMemoryStats },
     ShutdownAck,
     Err { message: String },
@@ -72,6 +76,22 @@ pub fn run_ocr_worker_stdio() -> Result<()> {
                 let (_, mgr) = manager.as_ref().unwrap();
                 match mgr.recognize_file(&image_path) {
                     Ok(output) => WorkerResponse::Ok { output },
+                    Err(e) => WorkerResponse::Err {
+                        message: e.to_string(),
+                    },
+                }
+            }
+            WorkerRequest::Warmup { config } => {
+                let needs_reload = manager
+                    .as_ref()
+                    .map(|(cur_cfg, _)| cur_cfg != &config)
+                    .unwrap_or(true);
+                if needs_reload {
+                    manager = Some((config.clone(), RapidOcrManager::new(config)));
+                }
+                let (_, mgr) = manager.as_ref().unwrap();
+                match mgr.ensure_loaded() {
+                    Ok(()) => WorkerResponse::WarmedUp,
                     Err(e) => WorkerResponse::Err {
                         message: e.to_string(),
                     },
@@ -311,6 +331,49 @@ impl OcrWorkerClient {
         }
     }
 
+    /// Pre-spawn the worker subprocess and eagerly load RapidOCR ONNX models if not already running.
+    /// Non-blocking when another OCR request is in flight (`try_lock`) or the worker is already warm.
+    pub fn warmup(&self, config: RapidOcrModelConfig) -> Result<()> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(SnaplexError::Ocr("ocr worker client is closed".into()));
+        }
+        let Some(mut guard) = self.inner.try_lock() else {
+            return Ok(());
+        };
+        if guard.is_some() {
+            return Ok(());
+        }
+        let w = self.ensure_started(&mut guard)?;
+        let req = WorkerRequest::Warmup { config };
+        let payload = serde_json::to_string(&req).unwrap();
+        if let Err(e) = writeln!(w.stdin, "{payload}").and_then(|_| w.stdin.flush()) {
+            self.terminate_worker(&mut guard);
+            return Err(SnaplexError::Ocr(format!("write warmup to ocr worker failed: {e}")));
+        }
+
+        let mut line = String::new();
+        let n = match w.stdout.read_line(&mut line) {
+            Ok(n) => n,
+            Err(e) => {
+                self.terminate_worker(&mut guard);
+                return Err(SnaplexError::Ocr(format!("read warmup from ocr worker failed: {e}")));
+            }
+        };
+        if n == 0 {
+            self.terminate_worker(&mut guard);
+            return Err(SnaplexError::Ocr("ocr worker exited during warmup".into()));
+        }
+        w.last_used = Instant::now();
+
+        match serde_json::from_str::<WorkerResponse>(&line)
+            .map_err(|e| SnaplexError::Ocr(format!("parse worker warmup response: {e}")))?
+        {
+            WorkerResponse::WarmedUp => Ok(()),
+            WorkerResponse::Err { message } => Err(SnaplexError::Ocr(message)),
+            _ => Err(SnaplexError::Ocr("unexpected worker warmup response".into())),
+        }
+    }
+
     pub fn recognize_file(
         &self,
         image_path: PathBuf,
@@ -507,8 +570,28 @@ mod tests {
         assert!(!is_process_alive(pid), "terminated worker PID {pid} must not remain alive");
 
         // Any subsequent request after close() must fail immediately and never respawn
-        let after = client.recognize_file(PathBuf::from("dummy.png"), cfg);
+        let after = client.recognize_file(PathBuf::from("dummy.png"), cfg.clone());
         assert!(after.is_err());
         assert!(!client.is_running());
+
+        // Warmup after close() must also fail immediately without spawning
+        let after_warmup = client.warmup(cfg);
+        assert!(after_warmup.is_err());
+        assert!(!client.is_running());
+    }
+
+    #[test]
+    fn warmup_request_and_response_serde_roundtrip() {
+        let cfg = RapidOcrModelConfig::from_dir("models/ppocrv5");
+        let req_json = serde_json::to_string(&WorkerRequest::Warmup { config: cfg.clone() }).unwrap();
+        let req: WorkerRequest = serde_json::from_str(&req_json).unwrap();
+        match req {
+            WorkerRequest::Warmup { config } => assert_eq!(config, cfg),
+            _ => panic!("expected Warmup variant"),
+        }
+
+        let resp_json = serde_json::to_string(&WorkerResponse::WarmedUp).unwrap();
+        let resp: WorkerResponse = serde_json::from_str(&resp_json).unwrap();
+        assert!(matches!(resp, WorkerResponse::WarmedUp));
     }
 }

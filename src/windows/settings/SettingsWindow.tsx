@@ -1105,7 +1105,7 @@ export const SettingsWindow: React.FC = () => {
                   {(
                     [
                       ["screenshot", "截图取景 / 复制"],
-                      ["silentOcr", "静默截图识别文本（直接复制）"],
+                      ["silentOcr", "截图识别文本"],
                       ["screenshotTranslate", "截图翻译"],
                       ["manualSelection", "手动呼出划词浮条（键盘选词）"],
                       ["restoreAskAi", "恢复上次 AI 对话"],
@@ -1132,7 +1132,7 @@ export const SettingsWindow: React.FC = () => {
               {(() => {
                 const entries: [string, string][] = [
                   ["截图取景 / 复制", config.hotkeys.screenshot.trim().toLowerCase()],
-                  ["静默截图识别文本", config.hotkeys.silentOcr.trim().toLowerCase()],
+                  ["截图识别文本", config.hotkeys.silentOcr.trim().toLowerCase()],
                   ["截图翻译", config.hotkeys.screenshotTranslate.trim().toLowerCase()],
                   ["手动呼出划词浮条", config.hotkeys.manualSelection.trim().toLowerCase()],
                   ["恢复上次 AI 对话", config.hotkeys.restoreAskAi.trim().toLowerCase()],

@@ -1,8 +1,9 @@
 use crate::state::{
-    close_overlay_and_resume, emit_toast, open_ask_ai_window, open_or_focus_settings_window,
-    open_result_card_window, reveal_overlay_impl, start_screenshot_overlay_impl, sync_all_themes,
-    sync_tray_menu_labels, AiStreamEvent, AppState, AskAiSessionState, FeatureSlot, HotkeyConflict,
-    ResultCardInitPayload, ResultCardKind, SaveConfigResult, StreamScope,
+    close_overlay_and_resume, dismiss_result_card_if_matching, emit_toast, open_ask_ai_window,
+    open_or_focus_settings_window, open_result_card_window, reveal_overlay_impl,
+    start_screenshot_overlay_impl, sync_all_themes, sync_tray_menu_labels,
+    transition_result_card_task, AiStreamEvent, AppState, AskAiSessionState, FeatureSlot,
+    HotkeyConflict, ResultCardInitPayload, ResultCardKind, SaveConfigResult, StreamScope,
 };
 use snaplex_core::ai::{
     build_ask_ai_messages, build_intensive_messages, build_quick_translate_messages,
@@ -146,7 +147,7 @@ async fn run_ocr_on_crop(
     frame_id: &str,
     cw: u32,
     ch: u32,
-    cropped: Vec<u8>,
+    cropped: std::sync::Arc<Vec<u8>>,
     merge_paragraphs: bool,
 ) -> Result<OcrOutput, String> {
     let ocr_engine = state.config.lock().screenshot.ocr_engine;
@@ -156,8 +157,11 @@ async fn run_ocr_on_crop(
             .resolve_endpoint(FeatureSlot::Vlm)
             .map_err(|e| e.message)?;
         endpoint.session_id = Some(format!("snaplex-ocr-{frame_id}"));
-        let data_url =
-            encode_bgra_for_vlm(cw, ch, &cropped, 2048).map_err(|e| e.to_string())?;
+        let data_url = tokio::task::spawn_blocking(move || {
+            encode_bgra_for_vlm(cw, ch, &cropped, 2048).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("vlm encode join error: {e}"))??;
         let msgs = build_vlm_ocr_messages(&data_url, merge_paragraphs);
         let tok = tokio_util::sync::CancellationToken::new();
         let out = stream_chat_completion(&endpoint, &msgs, tok, |_| {})
@@ -182,8 +186,9 @@ async fn run_ocr_on_crop(
         if cfg.validate_files().is_ok() {
             let rgb = snaplex_core::ocr::bgra_to_rgb_image(cw, ch, &cropped)
                 .map_err(|e| e.to_string())?;
-            let tmp_path = std::env::temp_dir().join(format!("snaplex_ocr_{frame_id_clone}.png"));
-            rgb.save(&tmp_path).map_err(|e| e.to_string())?;
+            let tmp_path = std::env::temp_dir().join(format!("snaplex_ocr_{frame_id_clone}.bmp"));
+            rgb.save_with_format(&tmp_path, image::ImageFormat::Bmp)
+                .map_err(|e| e.to_string())?;
             let res = ocr_worker.recognize_file(tmp_path.clone(), cfg);
             let _ = std::fs::remove_file(&tmp_path);
             res.map_err(|e| e.to_string())
@@ -210,7 +215,13 @@ pub(crate) async fn execute_ocr_cropped_frame(
         .frames
         .get(&frame_id)
         .ok_or_else(|| format!("frame not found: {frame_id}"))?;
-    let merge = merge_paragraphs.unwrap_or_else(|| state.config.lock().screenshot.merge_ocr_paragraphs);
+    let (merge, target_lang) = {
+        let cfg = state.config.lock();
+        (
+            merge_paragraphs.unwrap_or(cfg.screenshot.merge_ocr_paragraphs),
+            cfg.screenshot.target_language.clone(),
+        )
+    };
 
     let (cw, ch, cropped) = tokio::task::spawn_blocking(move || {
         frame.crop_local(rect).map_err(|e| e.to_string())
@@ -218,34 +229,64 @@ pub(crate) async fn execute_ocr_cropped_frame(
     .await
     .map_err(|e| format!("crop join error: {e}"))??;
 
-    let ocr_res = run_ocr_on_crop(&state, &frame_id, cw, ch, cropped, merge).await;
+    // Hide overlay right after cropping so the desktop unfreezes before OCR completes.
     state.frames.remove(&frame_id);
     close_overlay_and_resume(&app, &state);
+
+    let cursor = current_cursor_pos();
+    let placeholder_id = uuid::Uuid::new_v4().to_string();
+    let placeholder_task = ResultCardInitPayload {
+        task_id: placeholder_id.clone(),
+        kind: ResultCardKind::ScreenshotOcrRecognizing,
+        payload: None,
+        image_data_url: None,
+        target_lang: target_lang.clone(),
+        requested_mode: IntensiveMode::Auto,
+        status_message: Some("正在识别截图文字...".into()),
+    };
+    let open_handle = tauri::async_runtime::spawn(open_result_card_window(
+        app.clone(),
+        placeholder_task,
+        Some(cursor),
+    ));
+
+    let ocr_res =
+        run_ocr_on_crop(&state, &frame_id, cw, ch, std::sync::Arc::new(cropped), merge).await;
+
+    open_handle
+        .await
+        .map_err(|e| format!("open card join error: {e}"))??;
 
     let output = match ocr_res {
         Ok(o) => o,
         Err(err) => {
+            dismiss_result_card_if_matching(&app, &placeholder_id);
             emit_toast(&app, format!("识别失败：{err}"));
             return Err(err);
         }
     };
 
-    let text_to_copy = if merge {
-        &output.merged_text
+    let recognized_text = if merge {
+        output.merged_text.trim()
     } else {
-        &output.raw_text
+        output.raw_text.trim()
     };
 
-    if !text_to_copy.trim().is_empty() {
-        write_clipboard_unicode_text(text_to_copy).map_err(|e| e.to_string())?;
-        let preview: String = text_to_copy.trim().chars().take(20).collect();
-        emit_toast(
-            &app,
-            format!("已识别并复制 {} 字：{}", text_to_copy.chars().count(), preview),
-        );
-    } else {
-        emit_toast(&app, "未识别到文本（已保留原有剪贴板）");
-    }
+    let final_task = ResultCardInitPayload {
+        task_id: uuid::Uuid::new_v4().to_string(),
+        kind: ResultCardKind::ScreenshotOcrResult,
+        payload: Some(TextPayload {
+            text: recognized_text.to_string(),
+            surrounding_sentence: None,
+            source_app: "屏幕截图".into(),
+            source_type: SourceType::ScreenshotOcr,
+        }),
+        image_data_url: None,
+        target_lang,
+        requested_mode: IntensiveMode::Auto,
+        status_message: None,
+    };
+    transition_result_card_task(&app, &placeholder_id, final_task);
 
     Ok(output)
 }
@@ -266,18 +307,26 @@ pub(crate) async fn execute_translate_cropped_frame(
     frame_id: String,
     rect: PhysicalRect,
 ) -> Result<(), String> {
+    let t_total = Instant::now();
     let state = app.state::<AppState>();
     let frame = state
         .frames
         .get(&frame_id)
         .ok_or_else(|| format!("frame not found: {frame_id}"))?;
 
+    let t_crop = Instant::now();
     let (cw, ch, cropped) = tokio::task::spawn_blocking(move || {
         frame.crop_local(rect).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("crop join error: {e}"))??;
+    let crop_ms = t_crop.elapsed().as_millis() as u64;
 
+    // Release frame and hide overlay immediately so the desktop unfreezes and popup can appear fast.
+    state.frames.remove(&frame_id);
+    close_overlay_and_resume(&app, &state);
+
+    let cropped = std::sync::Arc::new(cropped);
     let (translate_engine, merge_paragraphs, target_lang) = {
         let cfg = state.config.lock();
         (
@@ -288,32 +337,88 @@ pub(crate) async fn execute_translate_cropped_frame(
     };
     let cursor = current_cursor_pos();
 
+    // Open the result card immediately in parallel with OCR / VLM image encoding.
+    let placeholder_id = uuid::Uuid::new_v4().to_string();
+    let placeholder_task = ResultCardInitPayload {
+        task_id: placeholder_id.clone(),
+        kind: ResultCardKind::ScreenshotRecognizing,
+        payload: None,
+        image_data_url: None,
+        target_lang: target_lang.clone(),
+        requested_mode: IntensiveMode::Auto,
+        status_message: Some(
+            if translate_engine == ScreenshotTranslateEngine::VlmDirect {
+                "正在编码截图..."
+            } else {
+                "正在识别截图文字..."
+            }
+            .into(),
+        ),
+    };
+    let open_handle = tauri::async_runtime::spawn(open_result_card_window(
+        app.clone(),
+        placeholder_task,
+        Some(cursor),
+    ));
+
     match translate_engine {
         ScreenshotTranslateEngine::VlmDirect => {
-            let data_url =
-                encode_bgra_for_vlm(cw, ch, &cropped, 2048).map_err(|e| e.to_string())?;
-            state.frames.remove(&frame_id);
-            close_overlay_and_resume(&app, &state);
+            let t_encode = Instant::now();
+            let cropped_bg = cropped.clone();
+            let encode_res = tokio::task::spawn_blocking(move || {
+                encode_bgra_for_vlm(cw, ch, &cropped_bg, 2048).map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| format!("vlm encode join error: {e}"))
+            .and_then(|r| r);
+            let encode_ms = t_encode.elapsed().as_millis() as u64;
 
-            let task = ResultCardInitPayload {
+            open_handle
+                .await
+                .map_err(|e| format!("open card join error: {e}"))??;
+
+            let data_url = match encode_res {
+                Ok(url) => url,
+                Err(err) => {
+                    dismiss_result_card_if_matching(&app, &placeholder_id);
+                    emit_toast(&app, format!("截图编码失败：{err}"));
+                    return Err(err);
+                }
+            };
+
+            let final_task = ResultCardInitPayload {
                 task_id: uuid::Uuid::new_v4().to_string(),
                 kind: ResultCardKind::ScreenshotVlmTranslate,
                 payload: None,
                 image_data_url: Some(data_url),
                 target_lang,
                 requested_mode: IntensiveMode::Auto,
+                status_message: None,
             };
-            open_result_card_window(app, task, Some(cursor)).await
+            transition_result_card_task(&app, &placeholder_id, final_task);
+            tracing::info!(
+                mode = "vlm_direct",
+                crop_ms,
+                encode_ms,
+                total_ms = t_total.elapsed().as_millis() as u64,
+                "screenshot translate ready"
+            );
+            Ok(())
         }
         ScreenshotTranslateEngine::OcrLlm => {
-            let data_url = encode_bgra_for_vlm(cw, ch, &cropped, 2048).ok();
-            let ocr_res = run_ocr_on_crop(&state, &frame_id, cw, ch, cropped, merge_paragraphs).await;
-            state.frames.remove(&frame_id);
-            close_overlay_and_resume(&app, &state);
+            let t_ocr = Instant::now();
+            let ocr_res =
+                run_ocr_on_crop(&state, &frame_id, cw, ch, cropped.clone(), merge_paragraphs).await;
+            let ocr_ms = t_ocr.elapsed().as_millis() as u64;
+
+            open_handle
+                .await
+                .map_err(|e| format!("open card join error: {e}"))??;
 
             let output = match ocr_res {
                 Ok(o) => o,
                 Err(err) => {
+                    dismiss_result_card_if_matching(&app, &placeholder_id);
                     emit_toast(&app, format!("截图识别失败：{err}"));
                     return Err(err);
                 }
@@ -325,33 +430,51 @@ pub(crate) async fn execute_translate_cropped_frame(
             };
 
             if text.trim().is_empty() {
+                // Lazily encode VLM fallback PNG only when OCR returns empty text.
+                let data_url = tokio::task::spawn_blocking(move || {
+                    encode_bgra_for_vlm(cw, ch, &cropped, 2048).ok()
+                })
+                .await
+                .ok()
+                .flatten();
                 *state.last_ocr_crop_vlm_fallback.lock() = data_url.clone();
                 emit_toast(&app, "未识别到可翻译文本，可改用视觉大模型识图翻译");
-                let task = ResultCardInitPayload {
+                let empty_task = ResultCardInitPayload {
                     task_id: uuid::Uuid::new_v4().to_string(),
                     kind: ResultCardKind::ScreenshotOcrEmpty,
                     payload: None,
                     image_data_url: data_url,
                     target_lang,
                     requested_mode: IntensiveMode::Auto,
+                    status_message: None,
                 };
-                return open_result_card_window(app, task, Some(cursor)).await;
+                transition_result_card_task(&app, &placeholder_id, empty_task);
+            } else {
+                let final_task = ResultCardInitPayload {
+                    task_id: uuid::Uuid::new_v4().to_string(),
+                    kind: ResultCardKind::ScreenshotTranslate,
+                    payload: Some(TextPayload {
+                        text: text.trim().to_string(),
+                        surrounding_sentence: None,
+                        source_app: "屏幕截图".into(),
+                        source_type: SourceType::ScreenshotOcr,
+                    }),
+                    image_data_url: None,
+                    target_lang,
+                    requested_mode: IntensiveMode::Auto,
+                    status_message: None,
+                };
+                transition_result_card_task(&app, &placeholder_id, final_task);
             }
 
-            let task = ResultCardInitPayload {
-                task_id: uuid::Uuid::new_v4().to_string(),
-                kind: ResultCardKind::ScreenshotTranslate,
-                payload: Some(TextPayload {
-                    text: text.trim().to_string(),
-                    surrounding_sentence: None,
-                    source_app: "屏幕截图".into(),
-                    source_type: SourceType::ScreenshotOcr,
-                }),
-                image_data_url: None,
-                target_lang,
-                requested_mode: IntensiveMode::Auto,
-            };
-            open_result_card_window(app, task, Some(cursor)).await
+            tracing::info!(
+                mode = "ocr_llm",
+                crop_ms,
+                ocr_ms,
+                total_ms = t_total.elapsed().as_millis() as u64,
+                "screenshot translate ready"
+            );
+            Ok(())
         }
     }
 }
@@ -384,6 +507,7 @@ pub async fn retry_empty_ocr_with_vlm(
         image_data_url: Some(data_url),
         target_lang,
         requested_mode: IntensiveMode::Auto,
+        status_message: None,
     };
     open_result_card_window(app, task, None).await
 }

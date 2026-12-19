@@ -8,7 +8,7 @@ use crate::storage::config::{ProviderConfig, ProxyConfig, ProxyMode, ReasoningEf
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use futures_util::StreamExt;
-use image::codecs::png::PngEncoder;
+use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::imageops::FilterType;
 use image::{ColorType, ImageEncoder, RgbaImage};
 use serde::{Deserialize, Serialize};
@@ -331,7 +331,11 @@ pub fn encode_bgra_for_vlm(
     }
 
     let mut png_bytes = Vec::new();
-    let encoder = PngEncoder::new(&mut png_bytes);
+    let encoder = PngEncoder::new_with_quality(
+        &mut png_bytes,
+        CompressionType::Fast,
+        PngFilterType::Sub,
+    );
     encoder
         .write_image(img.as_raw(), img.width(), img.height(), ColorType::Rgba8.into())
         .map_err(|e| SnaplexError::Ai(format!("encode VLM png: {e}")))?;
