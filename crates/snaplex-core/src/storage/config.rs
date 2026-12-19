@@ -128,7 +128,9 @@ impl Default for ProxyConfig {
 #[serde(rename_all = "camelCase")]
 pub struct HotkeyConfig {
     pub screenshot: String,
+    #[serde(default)]
     pub silent_ocr: String,
+    #[serde(default)]
     pub screenshot_translate: String,
     pub manual_selection: String,
     pub restore_ask_ai: String,
@@ -138,8 +140,8 @@ impl Default for HotkeyConfig {
     fn default() -> Self {
         Self {
             screenshot: "Ctrl+Alt+A".into(),
-            silent_ocr: "Ctrl+Alt+O".into(),
-            screenshot_translate: "Ctrl+Alt+T".into(),
+            silent_ocr: String::new(),
+            screenshot_translate: String::new(),
             manual_selection: "Ctrl+Alt+S".into(),
             restore_ask_ai: "Ctrl+Alt+I".into(),
         }

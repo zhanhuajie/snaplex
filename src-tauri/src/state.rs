@@ -26,7 +26,7 @@ use snaplex_core::storage::{
     default_data_dir, resolve_theme_is_dark, AppConfig, ConfigStore, IntensiveCache,
     OcrEngineMode, ScreenshotTranslateEngine, SecretVault,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -121,6 +121,13 @@ struct AskAiSessionsDisk {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskAiTitleUpdatedPayload {
+    pub session_id: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum AiStreamEvent {
     #[serde(rename_all = "camelCase")]
@@ -185,8 +192,6 @@ pub struct ActiveOverlayState {
 
 pub struct TrayMenuItems {
     pub capture: MenuItem<tauri::Wry>,
-    pub silent_ocr: MenuItem<tauri::Wry>,
-    pub shot_translate: MenuItem<tauri::Wry>,
     pub toggle_sel: MenuItem<tauri::Wry>,
     pub restore_ai: MenuItem<tauri::Wry>,
 }
@@ -215,6 +220,7 @@ pub struct AppState {
     pub pending_card_task: Mutex<Option<ResultCardInitPayload>>,
     pub ask_ai_session: Mutex<Option<AskAiSessionState>>,
     pub ask_ai_history: Mutex<Vec<AskAiSessionState>>,
+    pub ask_ai_title_inflight: Mutex<HashSet<String>>,
     pub result_card_pinned: AtomicBool,
     pub ask_ai_pinned: AtomicBool,
     pub quick_ask_ai_pinned: AtomicBool,
@@ -311,6 +317,7 @@ impl AppState {
             pending_card_task: Mutex::new(None),
             ask_ai_session: Mutex::new(loaded_active),
             ask_ai_history: Mutex::new(loaded_history),
+            ask_ai_title_inflight: Mutex::new(HashSet::new()),
             result_card_pinned: AtomicBool::new(false),
             ask_ai_pinned: AtomicBool::new(false),
             quick_ask_ai_pinned: AtomicBool::new(false),
@@ -416,6 +423,12 @@ impl AppState {
         let pinned = self.is_window_pinned("ask-ai");
         session.pinned = pinned;
         session.updated_at = now_unix_secs();
+        let incoming_has_title = session
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some();
 
         {
             let mut active = self.ask_ai_session.lock();
@@ -426,6 +439,16 @@ impl AppState {
                     if let Some(archived) =
                         hist.iter_mut().find(|s| s.session_id == session.session_id)
                     {
+                        if !incoming_has_title {
+                            if let Some(existing_title) = archived
+                                .title
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                session.title = Some(existing_title.to_string());
+                            }
+                        }
                         *archived = session;
                     } else {
                         if session_has_content(&session) {
@@ -439,10 +462,100 @@ impl AppState {
                     self.persist_ask_ai_sessions();
                     return;
                 }
+                if !incoming_has_title {
+                    if let Some(existing_title) = cur
+                        .title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        session.title = Some(existing_title.to_string());
+                    }
+                }
             }
             *active = Some(session);
         }
         self.persist_ask_ai_sessions();
+    }
+
+    /// Mark a titleless session as having title generation in-flight. Never holds two locks at once.
+    pub fn try_begin_session_title_generation(&self, session_id: &str) -> bool {
+        let sid = session_id.trim();
+        if sid.is_empty() || self.is_shutting_down() {
+            return false;
+        }
+        let has_title = |s: &AskAiSessionState| {
+            s.title
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .is_some()
+        };
+
+        let found_in_active = {
+            let active = self.ask_ai_session.lock();
+            active
+                .as_ref()
+                .filter(|s| s.session_id == sid)
+                .map(has_title)
+        };
+        let already_titled = match found_in_active {
+            Some(titled) => titled,
+            None => {
+                let hist = self.ask_ai_history.lock();
+                match hist.iter().find(|s| s.session_id == sid) {
+                    Some(s) => has_title(s),
+                    None => return false,
+                }
+            }
+        };
+        if already_titled {
+            return false;
+        }
+        self.ask_ai_title_inflight.lock().insert(sid.to_string())
+    }
+
+    pub fn finish_session_title_generation(&self, session_id: &str) {
+        self.ask_ai_title_inflight.lock().remove(session_id.trim());
+    }
+
+    /// Persist a generated title onto either the active session or an archived history session.
+    pub fn set_ask_ai_session_title(&self, session_id: &str, title: String) -> bool {
+        let sid = session_id.trim();
+        let trimmed = title.trim();
+        if sid.is_empty() || trimmed.is_empty() {
+            return false;
+        }
+        let updated = {
+            let mut active = self.ask_ai_session.lock();
+            if let Some(cur) = active.as_mut() {
+                if cur.session_id == sid {
+                    cur.title = Some(trimmed.to_string());
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if updated {
+            self.persist_ask_ai_sessions();
+            return true;
+        }
+        let updated_hist = {
+            let mut hist = self.ask_ai_history.lock();
+            if let Some(archived) = hist.iter_mut().find(|s| s.session_id == sid) {
+                archived.title = Some(trimmed.to_string());
+                true
+            } else {
+                false
+            }
+        };
+        if updated_hist {
+            self.persist_ask_ai_sessions();
+        }
+        updated_hist
     }
 
     /// Switch the active Ask AI session to an archived history entry, archiving the current
@@ -1018,13 +1131,7 @@ pub fn sync_tray_menu_labels(app: &AppHandle) {
                 format!("{label} ({trimmed})")
             }
         };
-        let _ = items.capture.set_text(fmt_sc("截图取景 / 复制", &hk.screenshot));
-        let _ = items
-            .silent_ocr
-            .set_text(fmt_sc("截图识别文本", &hk.silent_ocr));
-        let _ = items
-            .shot_translate
-            .set_text(fmt_sc("截图翻译", &hk.screenshot_translate));
+        let _ = items.capture.set_text(fmt_sc("截图", &hk.screenshot));
         let _ = items.toggle_sel.set_text(if paused {
             "全局划词：已暂停（点击恢复）"
         } else {

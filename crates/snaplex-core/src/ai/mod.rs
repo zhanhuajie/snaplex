@@ -18,10 +18,11 @@ pub use gateway::{
 };
 pub use prompts::{
     build_ask_ai_messages, build_ask_ai_messages_with_media, build_ask_ai_messages_with_search,
-    build_intensive_messages, build_quick_translate_messages, build_vlm_ocr_messages,
-    build_vlm_translate_messages, current_utc_date_ymd, detect_intensive_mode,
-    resolve_intensive_mode, AskAiTurn, ChatContent, ChatMessage, ContentPart, ImageUrlRef,
-    IntensiveMode, ResolvedIntensiveMode, ToolCall, ToolCallFunction,
+    build_intensive_messages, build_quick_translate_messages, build_session_title_messages,
+    build_vlm_ocr_messages, build_vlm_translate_messages, current_utc_date_ymd,
+    detect_intensive_mode, resolve_intensive_mode, sanitize_generated_title, AskAiTurn,
+    ChatContent, ChatMessage, ContentPart, ImageUrlRef, IntensiveMode, ResolvedIntensiveMode,
+    ToolCall, ToolCallFunction,
 };
 pub use web_search::{
     deepseek_native_search_tools, deepseek_tools_fetch_url, deepseek_tools_search_url,

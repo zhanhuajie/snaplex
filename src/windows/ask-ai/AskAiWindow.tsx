@@ -366,6 +366,7 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
       if (incoming.sessionId && incoming.sessionId === sessionRef.current.sessionId) {
         setSession((prev) => ({
           ...prev,
+          title: incoming.title ?? prev.title,
           pinned: isQuick ? incoming.pinned : false,
         }));
         window.setTimeout(() => inputRef.current?.focus(), 60);
@@ -392,6 +393,27 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
         })
       : null;
 
+    const unlistenTitle = listen<{ sessionId: string; title: string }>(
+      "ask-ai-title-updated",
+      (ev) => {
+        const targetId = ev.payload?.sessionId;
+        const nextTitle = ev.payload?.title?.trim();
+        if (!targetId || !nextTitle) return;
+        if (sessionRef.current.sessionId === targetId) {
+          const updated = { ...sessionRef.current, title: nextTitle };
+          sessionRef.current = updated;
+          setSession(updated);
+        }
+        if (isFormal) {
+          setHistoryList((prev) =>
+            prev.map((item) =>
+              item.sessionId === targetId ? { ...item, title: nextTitle } : item
+            )
+          );
+        }
+      }
+    );
+
     const unlistenConfig = listen<AppConfig>("config-updated", (ev) => {
       setQuickPrompts(ev.payload.quickPrompts);
       if (!activeRequestIdRef.current) {
@@ -406,6 +428,7 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
       if (unlistenHistory) {
         void unlistenHistory.then((fn) => fn());
       }
+      void unlistenTitle.then((fn) => fn());
       void unlistenConfig.then((fn) => fn());
       void cancelActiveStream(false);
     };

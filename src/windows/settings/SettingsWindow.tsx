@@ -110,8 +110,8 @@ const SECTIONS: { id: SectionId; label: string; icon: React.ReactNode }[] = [
 
 const DEFAULT_HOTKEYS: HotkeyConfig = {
   screenshot: "Ctrl+Alt+A",
-  silentOcr: "Ctrl+Alt+O",
-  screenshotTranslate: "Ctrl+Alt+T",
+  silentOcr: "",
+  screenshotTranslate: "",
   manualSelection: "Ctrl+Alt+S",
   restoreAskAi: "Ctrl+Alt+I",
 };
@@ -643,11 +643,8 @@ export const SettingsWindow: React.FC = () => {
       <aside className="flex w-56 shrink-0 flex-col border-r border-border bg-background p-3">
         <div className="mb-4 flex items-center gap-2.5 px-2 pt-1">
           <BrandLogo className="size-7 shrink-0" />
-          <div className="min-w-0">
-            <div className="truncate text-sm font-semibold tracking-tight text-foreground">
-              Snaplex
-            </div>
-            <div className="truncate text-xs text-muted-foreground">截图 · 划词 · 英语精翻</div>
+          <div className="min-w-0 truncate text-sm font-semibold tracking-tight text-foreground">
+            Snaplex
           </div>
         </div>
 
@@ -858,7 +855,7 @@ export const SettingsWindow: React.FC = () => {
                       {
                         key: "fast",
                         title: "轻量快速",
-                        desc: "快速翻译、截图文字翻译",
+                        desc: "快速翻译、截图文字翻译、会话标题生成",
                         visionOnly: false,
                         binding: config.bindings.translate,
                       },
@@ -1116,9 +1113,7 @@ export const SettingsWindow: React.FC = () => {
                 <div className="space-y-3">
                   {(
                     [
-                      ["screenshot", "截图取景 / 复制"],
-                      ["silentOcr", "截图识别文本"],
-                      ["screenshotTranslate", "截图翻译"],
+                      ["screenshot", "截图"],
                       ["manualSelection", "手动呼出划词浮条（键盘选词）"],
                       ["restoreAskAi", "恢复上次 AI 对话"],
                     ] as const
@@ -1143,9 +1138,7 @@ export const SettingsWindow: React.FC = () => {
 
               {(() => {
                 const entries: [string, string][] = [
-                  ["截图取景 / 复制", config.hotkeys.screenshot.trim().toLowerCase()],
-                  ["截图识别文本", config.hotkeys.silentOcr.trim().toLowerCase()],
-                  ["截图翻译", config.hotkeys.screenshotTranslate.trim().toLowerCase()],
+                  ["截图", config.hotkeys.screenshot.trim().toLowerCase()],
                   ["手动呼出划词浮条", config.hotkeys.manualSelection.trim().toLowerCase()],
                   ["恢复上次 AI 对话", config.hotkeys.restoreAskAi.trim().toLowerCase()],
                 ];

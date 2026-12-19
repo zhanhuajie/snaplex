@@ -3,23 +3,24 @@ use crate::state::{
     open_or_focus_settings_window, open_quick_ask_ai_window, open_quick_ask_ai_window_with_image,
     open_result_card_window, promote_quick_ask_to_formal_window, reveal_overlay_impl,
     start_screenshot_overlay_impl, sync_all_themes, sync_tray_menu_labels,
-    transition_result_card_task, AiStreamEvent, AppState, AskAiSessionState, FeatureSlot,
-    HotkeyConflict, ResultCardInitPayload, ResultCardKind, SaveConfigResult, StreamScope,
+    transition_result_card_task, AiStreamEvent, AppState, AskAiSessionState,
+    AskAiTitleUpdatedPayload, FeatureSlot, HotkeyConflict, ResultCardInitPayload, ResultCardKind,
+    SaveConfigResult, StreamScope,
 };
 use snaplex_core::ai::{
     build_ask_ai_messages_with_media, build_intensive_messages, build_quick_translate_messages,
-    build_vlm_ocr_messages, build_vlm_translate_messages, builtin_provider_presets,
-    deepseek_native_search_tools, dsml_prefix_guard_len, encode_bgra_for_vlm,
-    encode_bgra_to_png_bytes, execute_read_url, execute_web_search,
+    build_session_title_messages, build_vlm_ocr_messages, build_vlm_translate_messages,
+    builtin_provider_presets, deepseek_native_search_tools, dsml_prefix_guard_len,
+    encode_bgra_for_vlm, encode_bgra_to_png_bytes, execute_read_url, execute_web_search,
     fetch_provider_models as core_fetch_provider_models, find_dsml_start,
     format_fetch_result_for_tool, format_search_results_for_tool, is_deepseek_official_url,
     is_search_tracker_url, merge_capabilities, normalize_source_dedup_key,
     open_url_in_default_browser, openai_web_search_tools, parse_dsml_tool_calls,
     perform_reverse_image_search, refresh_models_dev_catalog, resolve_intensive_mode,
-    stream_chat_completion, strip_dsml_markup, test_provider_connection as core_test_provider,
-    AiError, AiErrorKind, AskAiTurn, ChatMessage, ConnectionTestResult, FetchModelsResult,
-    IntensiveMode, ModelCapabilities, ProviderPreset, StreamChunk, StreamCompletionResult,
-    WebSearchSource,
+    sanitize_generated_title, stream_chat_completion, strip_dsml_markup,
+    test_provider_connection as core_test_provider, AiError, AiErrorKind, AskAiTurn, ChatMessage,
+    ConnectionTestResult, FetchModelsResult, IntensiveMode, ModelCapabilities, ProviderPreset,
+    StreamChunk, StreamCompletionResult, WebSearchSource,
 };
 use std::collections::HashMap;
 use snaplex_core::capture::clipboard::{write_clipboard_unicode_text, write_image_dual_format};
@@ -38,7 +39,7 @@ use snaplex_core::storage::{
     ProviderConfig, ProxyConfig, QuickPrompt, ScreenshotTranslateEngine,
 };
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State, WebviewUrl, WebviewWindowBuilder};
 
@@ -1185,8 +1186,122 @@ pub async fn start_vlm_translate_stream(
     Ok(())
 }
 
+struct TitleGenGuard {
+    app: AppHandle,
+    session_id: String,
+}
+
+impl Drop for TitleGenGuard {
+    fn drop(&mut self) {
+        self.app
+            .state::<AppState>()
+            .finish_session_title_generation(&self.session_id);
+    }
+}
+
+fn maybe_spawn_session_title_generation(
+    app: &AppHandle,
+    session_id: Option<&str>,
+    history: &[AskAiTurn],
+    question: &str,
+    answer: &str,
+    selected_text: Option<&str>,
+    has_image: bool,
+) {
+    let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let state = app.state::<AppState>();
+    if !state.try_begin_session_title_generation(sid) {
+        return;
+    }
+
+    let mut endpoint = match state
+        .resolve_endpoint(FeatureSlot::Translate)
+        .or_else(|_| state.resolve_endpoint(FeatureSlot::AskAi))
+    {
+        Ok(ep) => ep,
+        Err(err) => {
+            tracing::debug!(session_id = %sid, error = %err.message, "skipping session title generation: no usable endpoint");
+            state.finish_session_title_generation(sid);
+            return;
+        }
+    };
+    endpoint.tools = None;
+    endpoint.tool_choice = None;
+    endpoint.max_tokens = None;
+    endpoint.session_id = Some(format!("snaplex-title-{sid}"));
+
+    let first_question = history
+        .iter()
+        .find(|t| t.role == "user" && !t.content.trim().is_empty())
+        .map(|t| t.content.as_str())
+        .unwrap_or(question);
+    let msgs = build_session_title_messages(first_question, answer, selected_text, has_image);
+
+    let app_handle = app.clone();
+    let sid_owned = sid.to_string();
+    tauri::async_runtime::spawn(async move {
+        let _guard = TitleGenGuard {
+            app: app_handle.clone(),
+            session_id: sid_owned.clone(),
+        };
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let res = tokio::time::timeout(
+            Duration::from_secs(25),
+            stream_chat_completion(&endpoint, &msgs, cancel, |_| {}),
+        )
+        .await;
+
+        match res {
+            Ok(Ok(out)) => {
+                if let Some(title) = sanitize_generated_title(&out.content) {
+                    if app_handle
+                        .state::<AppState>()
+                        .set_ask_ai_session_title(&sid_owned, title.clone())
+                    {
+                        let payload = AskAiTitleUpdatedPayload {
+                            session_id: sid_owned,
+                            title,
+                        };
+                        if let Some(formal) = app_handle.get_webview_window("ask-ai") {
+                            let _ = formal.emit("ask-ai-title-updated", &payload);
+                            let _ = formal.emit("ask-ai-history-updated", ());
+                        }
+                        if let Some(quick) = app_handle.get_webview_window("quick-ask-ai") {
+                            let _ = quick.emit("ask-ai-title-updated", &payload);
+                        }
+                    }
+                } else {
+                    tracing::debug!(
+                        session_id = %sid_owned,
+                        model = %endpoint.model,
+                        "session title generation returned empty content after sanitization"
+                    );
+                }
+            }
+            Ok(Err(err)) => {
+                tracing::debug!(
+                    session_id = %sid_owned,
+                    model = %endpoint.model,
+                    error = %err.message,
+                    "session title generation failed"
+                );
+            }
+            Err(_) => {
+                tracing::debug!(
+                    session_id = %sid_owned,
+                    model = %endpoint.model,
+                    "session title generation timed out"
+                );
+            }
+        }
+    });
+}
+
 #[tauri::command]
 pub async fn start_ask_ai_stream(
+    app: AppHandle,
     state: State<'_, AppState>,
     request_id: String,
     session_id: Option<String>,
@@ -1286,12 +1401,21 @@ pub async fn start_ask_ai_stream(
                     }
                     let _ = channel.send(AiStreamEvent::Done {
                         request_id,
-                        full_text: clean_content,
+                        full_text: clean_content.clone(),
                         elapsed_ms: t0.elapsed().as_millis() as u64,
                         from_cache: false,
                         finish_reason: out.finish_reason,
                         sources: out.citations,
                     });
+                    maybe_spawn_session_title_generation(
+                        &app,
+                        session_id.as_deref(),
+                        &history,
+                        &question,
+                        &clean_content,
+                        selected_text.as_deref(),
+                        has_image,
+                    );
                 }
                 return Ok(());
             }
@@ -1644,12 +1768,21 @@ pub async fn start_ask_ai_stream(
                     } else {
                         let _ = channel.send(AiStreamEvent::Done {
                             request_id,
-                            full_text: final_text,
+                            full_text: final_text.clone(),
                             elapsed_ms: t0.elapsed().as_millis() as u64,
                             from_cache: false,
                             finish_reason: synth_out.finish_reason,
                             sources: collected_sources,
                         });
+                        maybe_spawn_session_title_generation(
+                            &app,
+                            session_id.as_deref(),
+                            &history,
+                            &question,
+                            &final_text,
+                            selected_text.as_deref(),
+                            has_image,
+                        );
                     }
                 }
                 Err(synth_err) => {
@@ -1687,12 +1820,21 @@ pub async fn start_ask_ai_stream(
             }
             let _ = channel.send(AiStreamEvent::Done {
                 request_id,
-                full_text: clean_content,
+                full_text: clean_content.clone(),
                 elapsed_ms: t0.elapsed().as_millis() as u64,
                 from_cache: false,
                 finish_reason: out.finish_reason,
                 sources: collected_sources,
             });
+            maybe_spawn_session_title_generation(
+                &app,
+                session_id.as_deref(),
+                &history,
+                &question,
+                &clean_content,
+                selected_text.as_deref(),
+                has_image,
+            );
         }
         return Ok(());
     }

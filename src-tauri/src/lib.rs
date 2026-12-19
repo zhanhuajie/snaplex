@@ -210,16 +210,11 @@ pub(crate) fn register_configured_hotkeys(app: &AppHandle) -> Vec<HotkeyConflict
                 let app_handle = app_hk.clone();
                 tauri::async_runtime::spawn(async move {
                     match kind {
-                        "screenshot" | "silent_ocr" | "translate" => {
-                            let mode = match kind {
-                                "silent_ocr" => "silent_ocr",
-                                "translate" => "translate",
-                                _ => "normal",
-                            };
+                        "screenshot" => {
                             if let Err(e) =
-                                start_screenshot_overlay_impl(app_handle.clone(), mode).await
+                                start_screenshot_overlay_impl(app_handle.clone(), "normal").await
                             {
-                                tracing::error!(error = %e, mode, "hotkey screenshot failed");
+                                tracing::error!(error = %e, mode = "normal", "hotkey screenshot failed");
                                 emit_toast(&app_handle, format!("截图失败: {e}"));
                             }
                         }
@@ -251,8 +246,6 @@ pub(crate) fn register_configured_hotkeys(app: &AppHandle) -> Vec<HotkeyConflict
     };
 
     try_reg("截图", &hotkeys.screenshot, "screenshot");
-    try_reg("截图识别文本", &hotkeys.silent_ocr, "silent_ocr");
-    try_reg("截图翻译", &hotkeys.screenshot_translate, "translate");
     try_reg("手动划词呼出", &hotkeys.manual_selection, "manual_selection");
     try_reg("恢复问 AI 对话", &hotkeys.restore_ask_ai, "restore_ask_ai");
 
@@ -552,11 +545,7 @@ pub fn run() {
 
             // 4. System Tray Menu (PRD §2.C2)
             let item_capture =
-                MenuItem::with_id(app, "capture", "截图复制 / 取景", true, None::<&str>)?;
-            let item_silent_ocr =
-                MenuItem::with_id(app, "silent_ocr", "截图识别文本", true, None::<&str>)?;
-            let item_shot_translate =
-                MenuItem::with_id(app, "shot_translate", "截图翻译", true, None::<&str>)?;
+                MenuItem::with_id(app, "capture", "截图", true, None::<&str>)?;
             let sep1 = PredefinedMenuItem::separator(app)?;
             let item_toggle_sel =
                 MenuItem::with_id(app, "toggle_sel", "暂停 / 恢复全局划词", true, None::<&str>)?;
@@ -571,8 +560,6 @@ pub fn run() {
                 app,
                 &[
                     &item_capture,
-                    &item_silent_ocr,
-                    &item_shot_translate,
                     &sep1,
                     &item_toggle_sel,
                     &item_restore_ai,
@@ -584,8 +571,6 @@ pub fn run() {
 
             *app.state::<AppState>().tray_items.lock() = Some(TrayMenuItems {
                 capture: item_capture,
-                silent_ocr: item_silent_ocr,
-                shot_translate: item_shot_translate,
                 toggle_sel: item_toggle_sel,
                 restore_ai: item_restore_ai,
             });
@@ -596,20 +581,15 @@ pub fn run() {
                 .show_menu_on_left_click(false)
                 .tooltip("Snaplex — 桌面截图与划词助手")
                 .on_menu_event(|app, event| match event.id.as_ref() {
-                    "capture" | "silent_ocr" | "shot_translate" => {
-                        let mode = match event.id.as_ref() {
-                            "silent_ocr" => "silent_ocr",
-                            "shot_translate" => "translate",
-                            _ => "normal",
-                        };
+                    "capture" => {
                         let app_handle = app.clone();
                         tauri::async_runtime::spawn(async move {
                             // Let the Win32 system tray popup menu finish closing before capturing
                             tokio::time::sleep(Duration::from_millis(160)).await;
                             if let Err(e) =
-                                start_screenshot_overlay_impl(app_handle.clone(), mode).await
+                                start_screenshot_overlay_impl(app_handle.clone(), "normal").await
                             {
-                                tracing::error!(error = %e, mode, "tray screenshot failed");
+                                tracing::error!(error = %e, mode = "normal", "tray screenshot failed");
                                 emit_toast(&app_handle, format!("截图失败: {e}"));
                             }
                         });
@@ -1206,6 +1186,97 @@ mod tests {
         assert_eq!(state.ask_ai_history.lock().len(), 1);
         assert_eq!(state.ask_ai_history.lock()[0].session_id, s2.session_id);
         assert!(data_dir.join("ask_ai_sessions.json").exists());
+
+        state.shutdown();
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn ask_ai_session_title_lifecycle_and_preservation() {
+        let data_dir =
+            std::env::temp_dir().join(format!("snaplex_title_test_{}", uuid::Uuid::new_v4()));
+        let state = AppState::with_data_dir(
+            data_dir.clone(),
+            Arc::new(FrameStore::new(1)),
+            Arc::new(OcrWorkerClient::new(
+                PathBuf::from("snaplex.exe"),
+                vec!["--ocr-worker".into()],
+                Duration::from_secs(60),
+            )),
+            PathBuf::from("models/ppocrv5"),
+            Arc::new((Mutex::new(false), Condvar::new())),
+        );
+
+        let mut s1 = state.create_new_ask_ai_session_state(false);
+        s1.turns.push(snaplex_core::ai::AskAiTurn {
+            role: "user".into(),
+            content: "什么是 Rust 的所有权".into(),
+            sources: Vec::new(),
+        });
+        state.save_ask_ai_session_state(s1.clone());
+
+        // First begin succeeds, second while inflight returns false.
+        assert!(state.try_begin_session_title_generation(&s1.session_id));
+        assert!(!state.try_begin_session_title_generation(&s1.session_id));
+
+        // Saving generated title succeeds and blocks future generation.
+        assert!(state.set_ask_ai_session_title(&s1.session_id, "Rust 所有权概念".into()));
+        state.finish_session_title_generation(&s1.session_id);
+        assert!(!state.try_begin_session_title_generation(&s1.session_id));
+
+        // Stale frontend save with title: None preserves the generated title on active session.
+        let mut stale_s1 = s1.clone();
+        stale_s1.title = None;
+        stale_s1.turns.push(snaplex_core::ai::AskAiTurn {
+            role: "assistant".into(),
+            content: "所有权是 Rust 管理内存的核心机制。".into(),
+            sources: Vec::new(),
+        });
+        state.save_ask_ai_session_state(stale_s1);
+        assert_eq!(
+            state
+                .ask_ai_session
+                .lock()
+                .as_ref()
+                .and_then(|s| s.title.as_deref()),
+            Some("Rust 所有权概念")
+        );
+
+        // Archive s1 by creating s2, then verify stale save preserves s1's title in history.
+        let mut s2 = state.create_new_ask_ai_session_state(false);
+        s2.turns.push(snaplex_core::ai::AskAiTurn {
+            role: "user".into(),
+            content: "解释异步 runtime".into(),
+            sources: Vec::new(),
+        });
+        state.save_ask_ai_session_state(s2.clone());
+
+        let mut stale_archived = s1.clone();
+        stale_archived.title = None;
+        state.save_ask_ai_session_state(stale_archived);
+        assert_eq!(
+            state
+                .ask_ai_history
+                .lock()
+                .iter()
+                .find(|s| s.session_id == s1.session_id)
+                .and_then(|s| s.title.as_deref()),
+            Some("Rust 所有权概念")
+        );
+
+        // Updating title on an archived session works; unknown/deleted session returns false.
+        assert!(state.set_ask_ai_session_title(&s1.session_id, "Rust 所有权机制".into()));
+        assert_eq!(
+            state
+                .ask_ai_history
+                .lock()
+                .iter()
+                .find(|s| s.session_id == s1.session_id)
+                .and_then(|s| s.title.as_deref()),
+            Some("Rust 所有权机制")
+        );
+        assert!(!state.set_ask_ai_session_title("non-existent-id", "无效标题".into()));
 
         state.shutdown();
         drop(state);
