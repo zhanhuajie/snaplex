@@ -7,11 +7,13 @@ use crate::state::{
 use snaplex_core::ai::{
     build_ask_ai_messages, build_intensive_messages, build_quick_translate_messages,
     build_vlm_ocr_messages, build_vlm_translate_messages, builtin_provider_presets,
-    encode_bgra_for_vlm, fetch_provider_models as core_fetch_provider_models,
-    open_url_in_default_browser, resolve_intensive_mode, stream_chat_completion,
-    test_provider_connection as core_test_provider, AiError, AiErrorKind, AskAiTurn,
-    ConnectionTestResult, FetchModelsResult, IntensiveMode, ProviderPreset,
+    encode_bgra_for_vlm, fetch_provider_models as core_fetch_provider_models, merge_capabilities,
+    open_url_in_default_browser, refresh_models_dev_catalog, resolve_intensive_mode,
+    stream_chat_completion, test_provider_connection as core_test_provider, AiError, AiErrorKind,
+    AskAiTurn, ConnectionTestResult, FetchModelsResult, IntensiveMode, ModelCapabilities,
+    ProviderPreset, StreamChunk, StreamCompletionResult,
 };
+use std::collections::HashMap;
 use snaplex_core::capture::clipboard::{write_clipboard_unicode_text, write_image_dual_format};
 use snaplex_core::capture::enumerate_displays;
 use snaplex_core::models::{
@@ -158,10 +160,10 @@ async fn run_ocr_on_crop(
             encode_bgra_for_vlm(cw, ch, &cropped, 2048).map_err(|e| e.to_string())?;
         let msgs = build_vlm_ocr_messages(&data_url, merge_paragraphs);
         let tok = tokio_util::sync::CancellationToken::new();
-        let text = stream_chat_completion(&endpoint, &msgs, tok, |_| {})
+        let out = stream_chat_completion(&endpoint, &msgs, tok, |_| {})
             .await
             .map_err(|e| e.message)?;
-        let cleaned = text.trim().to_string();
+        let cleaned = out.content.trim().to_string();
         return Ok(OcrOutput {
             raw_text: cleaned.clone(),
             merged_text: cleaned,
@@ -494,6 +496,35 @@ pub async fn open_result_card(app: AppHandle, task: ResultCardInitPayload) -> Re
     open_result_card_window(app, task, None).await
 }
 
+fn empty_response_error(out: &StreamCompletionResult) -> AiError {
+    let reason = out.finish_reason.as_deref();
+    let has_reasoning = !out.reasoning.trim().is_empty();
+    let msg = match (reason, has_reasoning) {
+        (Some("length"), true) => {
+            "模型在思考阶段耗尽了输出长度上限，未生成正文。可在设置中降低该场景的「思考等级」后重试。"
+        }
+        (Some("length"), false) => "模型已达到输出长度上限，未生成有效正文，请重试或缩短输入文本。",
+        (Some("content_filter"), _) => "响应被上游内容安全策略拦截，未返回正文。",
+        (_, true) => "模型仅返回了思考过程，未输出正文内容，请重试或调整该场景的「思考等级」。",
+        _ => "上游模型未返回任何正文内容，请重试或检查模型配置。",
+    };
+    AiError::new(AiErrorKind::InvalidResponse, msg)
+}
+
+fn send_stream_chunk(channel: &Channel<AiStreamEvent>, request_id: &str, chunk: StreamChunk<'_>) {
+    let ev = match chunk {
+        StreamChunk::Content(delta) => AiStreamEvent::Delta {
+            request_id: request_id.to_string(),
+            delta: delta.to_string(),
+        },
+        StreamChunk::Reasoning(delta) => AiStreamEvent::ReasoningDelta {
+            request_id: request_id.to_string(),
+            delta: delta.to_string(),
+        },
+    };
+    let _ = channel.send(ev);
+}
+
 #[tauri::command]
 pub async fn start_translate_stream(
     state: State<'_, AppState>,
@@ -527,23 +558,41 @@ pub async fn start_translate_stream(
 
     let req_id_delta = request_id.clone();
     let ch_delta = channel.clone();
-    let res = stream_chat_completion(&endpoint, &msgs, cancel_token, move |delta| {
-        let _ = ch_delta.send(AiStreamEvent::Delta {
-            request_id: req_id_delta.clone(),
-            delta: delta.to_string(),
-        });
+    let res = stream_chat_completion(&endpoint, &msgs, cancel_token, move |chunk| {
+        send_stream_chunk(&ch_delta, &req_id_delta, chunk);
     })
     .await;
 
     state.finish_stream(&request_id);
     match res {
-        Ok(full_text) => {
-            let _ = channel.send(AiStreamEvent::Done {
-                request_id,
-                full_text,
-                elapsed_ms: t0.elapsed().as_millis() as u64,
-                from_cache: false,
-            });
+        Ok(out) => {
+            if out.content.trim().is_empty() {
+                tracing::warn!(
+                    model = %endpoint.model,
+                    finish_reason = ?out.finish_reason,
+                    reasoning_chars = out.reasoning.chars().count(),
+                    "translate stream completed with empty content"
+                );
+                let _ = channel.send(AiStreamEvent::Error {
+                    request_id,
+                    error: empty_response_error(&out),
+                });
+            } else {
+                if out.finish_reason.as_deref() == Some("length") {
+                    tracing::warn!(
+                        model = %endpoint.model,
+                        content_chars = out.content.chars().count(),
+                        "translate stream truncated by length limit"
+                    );
+                }
+                let _ = channel.send(AiStreamEvent::Done {
+                    request_id,
+                    full_text: out.content,
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                    from_cache: false,
+                    finish_reason: out.finish_reason,
+                });
+            }
         }
         Err(err) => {
             let _ = channel.send(AiStreamEvent::Error {
@@ -590,6 +639,7 @@ pub async fn start_intensive_stream(
                 full_text: hit.content_md,
                 elapsed_ms: t0.elapsed().as_millis() as u64,
                 from_cache: true,
+                finish_reason: None,
             });
             return Ok(());
         }
@@ -618,33 +668,51 @@ pub async fn start_intensive_stream(
 
     let req_id_delta = request_id.clone();
     let ch_delta = channel.clone();
-    let res = stream_chat_completion(&endpoint, &msgs, cancel_token, move |delta| {
-        let _ = ch_delta.send(AiStreamEvent::Delta {
-            request_id: req_id_delta.clone(),
-            delta: delta.to_string(),
-        });
+    let res = stream_chat_completion(&endpoint, &msgs, cancel_token, move |chunk| {
+        send_stream_chunk(&ch_delta, &req_id_delta, chunk);
     })
     .await;
 
     state.finish_stream(&request_id);
     match res {
-        Ok(full_text) => {
-            if !full_text.trim().is_empty() {
-                let _ = state.cache.lock().put(
-                    &cache_key,
-                    &norm,
-                    resolved_mode.as_str(),
-                    payload.surrounding_sentence.as_deref(),
-                    &endpoint.model,
-                    &full_text,
+        Ok(out) => {
+            if out.content.trim().is_empty() {
+                tracing::warn!(
+                    model = %endpoint.model,
+                    finish_reason = ?out.finish_reason,
+                    reasoning_chars = out.reasoning.chars().count(),
+                    "intensive stream completed with empty content"
                 );
+                let _ = channel.send(AiStreamEvent::Error {
+                    request_id,
+                    error: empty_response_error(&out),
+                });
+            } else {
+                let truncated = out.finish_reason.as_deref() == Some("length");
+                if truncated {
+                    tracing::warn!(
+                        model = %endpoint.model,
+                        content_chars = out.content.chars().count(),
+                        "intensive stream truncated by length limit; skipping cache write"
+                    );
+                } else {
+                    let _ = state.cache.lock().put(
+                        &cache_key,
+                        &norm,
+                        resolved_mode.as_str(),
+                        payload.surrounding_sentence.as_deref(),
+                        &endpoint.model,
+                        &out.content,
+                    );
+                }
+                let _ = channel.send(AiStreamEvent::Done {
+                    request_id,
+                    full_text: out.content,
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                    from_cache: false,
+                    finish_reason: out.finish_reason,
+                });
             }
-            let _ = channel.send(AiStreamEvent::Done {
-                request_id,
-                full_text,
-                elapsed_ms: t0.elapsed().as_millis() as u64,
-                from_cache: false,
-            });
         }
         Err(err) => {
             let _ = channel.send(AiStreamEvent::Error {
@@ -689,23 +757,41 @@ pub async fn start_vlm_translate_stream(
 
     let req_id_delta = request_id.clone();
     let ch_delta = channel.clone();
-    let res = stream_chat_completion(&endpoint, &msgs, cancel_token, move |delta| {
-        let _ = ch_delta.send(AiStreamEvent::Delta {
-            request_id: req_id_delta.clone(),
-            delta: delta.to_string(),
-        });
+    let res = stream_chat_completion(&endpoint, &msgs, cancel_token, move |chunk| {
+        send_stream_chunk(&ch_delta, &req_id_delta, chunk);
     })
     .await;
 
     state.finish_stream(&request_id);
     match res {
-        Ok(full_text) => {
-            let _ = channel.send(AiStreamEvent::Done {
-                request_id,
-                full_text,
-                elapsed_ms: t0.elapsed().as_millis() as u64,
-                from_cache: false,
-            });
+        Ok(out) => {
+            if out.content.trim().is_empty() {
+                tracing::warn!(
+                    model = %endpoint.model,
+                    finish_reason = ?out.finish_reason,
+                    reasoning_chars = out.reasoning.chars().count(),
+                    "vlm translate stream completed with empty content"
+                );
+                let _ = channel.send(AiStreamEvent::Error {
+                    request_id,
+                    error: empty_response_error(&out),
+                });
+            } else {
+                if out.finish_reason.as_deref() == Some("length") {
+                    tracing::warn!(
+                        model = %endpoint.model,
+                        content_chars = out.content.chars().count(),
+                        "vlm translate stream truncated by length limit"
+                    );
+                }
+                let _ = channel.send(AiStreamEvent::Done {
+                    request_id,
+                    full_text: out.content,
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                    from_cache: false,
+                    finish_reason: out.finish_reason,
+                });
+            }
         }
         Err(err) => {
             let _ = channel.send(AiStreamEvent::Error {
@@ -758,23 +844,41 @@ pub async fn start_ask_ai_stream(
 
     let req_id_delta = request_id.clone();
     let ch_delta = channel.clone();
-    let res = stream_chat_completion(&endpoint, &msgs, cancel_token, move |delta| {
-        let _ = ch_delta.send(AiStreamEvent::Delta {
-            request_id: req_id_delta.clone(),
-            delta: delta.to_string(),
-        });
+    let res = stream_chat_completion(&endpoint, &msgs, cancel_token, move |chunk| {
+        send_stream_chunk(&ch_delta, &req_id_delta, chunk);
     })
     .await;
 
     state.finish_stream(&request_id);
     match res {
-        Ok(full_text) => {
-            let _ = channel.send(AiStreamEvent::Done {
-                request_id,
-                full_text,
-                elapsed_ms: t0.elapsed().as_millis() as u64,
-                from_cache: false,
-            });
+        Ok(out) => {
+            if out.content.trim().is_empty() {
+                tracing::warn!(
+                    model = %endpoint.model,
+                    finish_reason = ?out.finish_reason,
+                    reasoning_chars = out.reasoning.chars().count(),
+                    "ask ai stream completed with empty content"
+                );
+                let _ = channel.send(AiStreamEvent::Error {
+                    request_id,
+                    error: empty_response_error(&out),
+                });
+            } else {
+                if out.finish_reason.as_deref() == Some("length") {
+                    tracing::warn!(
+                        model = %endpoint.model,
+                        content_chars = out.content.chars().count(),
+                        "ask ai stream truncated by length limit"
+                    );
+                }
+                let _ = channel.send(AiStreamEvent::Done {
+                    request_id,
+                    full_text: out.content,
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                    from_cache: false,
+                    finish_reason: out.finish_reason,
+                });
+            }
         }
         Err(err) => {
             let _ = channel.send(AiStreamEvent::Error {
@@ -1076,7 +1180,72 @@ pub async fn fetch_provider_models(
         .map(|s| s.to_string())
         .or(stored_key);
 
-    core_fetch_provider_models(&provider, effective_key.as_deref(), &proxy).await
+    let mut result = core_fetch_provider_models(&provider, effective_key.as_deref(), &proxy).await?;
+    let catalog = state.model_catalog.lock();
+    for m in &mut result.models {
+        let catalog_caps = catalog.lookup(&provider.id, &provider.base_url, &m.id);
+        m.capabilities = merge_capabilities(m.capabilities.take(), catalog_caps);
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+pub fn get_configured_model_capabilities(
+    state: State<'_, AppState>,
+) -> HashMap<String, ModelCapabilities> {
+    let cfg = state.config.lock().clone();
+    let catalog = state.model_catalog.lock();
+    let mut out = HashMap::new();
+
+    for p in &cfg.providers {
+        for m in &p.models {
+            if let Some(caps) = catalog.lookup(&p.id, &p.base_url, m) {
+                out.insert(format!("{}\0{}", p.id, m), caps);
+            }
+        }
+    }
+
+    for b in [
+        &cfg.bindings.translate,
+        &cfg.bindings.intensive,
+        &cfg.bindings.ask_ai,
+        &cfg.bindings.vlm,
+    ] {
+        let pid = b.provider_id.trim();
+        let model = b.model.trim();
+        if pid.is_empty() || model.is_empty() {
+            continue;
+        }
+        let key = format!("{pid}\0{model}");
+        if out.contains_key(&key) {
+            continue;
+        }
+        let base_url = cfg
+            .provider(pid)
+            .map(|p| p.base_url.as_str())
+            .unwrap_or("");
+        if let Some(caps) = catalog.lookup(pid, base_url, model) {
+            out.insert(key, caps);
+        }
+    }
+
+    out
+}
+
+#[tauri::command]
+pub async fn refresh_model_catalog(
+    state: State<'_, AppState>,
+    force: Option<bool>,
+) -> Result<bool, String> {
+    if !force.unwrap_or(false) && !state.model_catalog.lock().is_stale() {
+        return Ok(false);
+    }
+    let proxy = state.config.lock().proxy.clone();
+    let fetched = refresh_models_dev_catalog(&proxy)
+        .await
+        .map_err(|e| e.message)?;
+    state.model_catalog.lock().save_cache(fetched)?;
+    Ok(true)
 }
 
 #[tauri::command]

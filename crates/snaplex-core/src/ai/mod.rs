@@ -1,13 +1,19 @@
+pub mod catalog;
 pub mod gateway;
 pub mod prompts;
 pub mod search;
 
+pub use catalog::{
+    merge_capabilities, parse_models_dev_json, refresh_models_dev_catalog, ModelCapabilities,
+    ModelCatalog, ModelsDevCache,
+};
 pub use gateway::{
     auto_model_params, build_http_client, chat_completions_url, encode_bgra_for_vlm,
     fetch_provider_models, is_reasoning_model, models_url, parse_models_response,
-    stream_chat_completion, test_provider_connection, AiEndpointConfig, AiError, AiErrorKind,
-    AutoParamScenario, ConnectionTestResult, FetchModelsResult, RemoteModelInfo, SseLineParser,
-    SseParsedEvent,
+    resolve_reasoning_param, resolve_temperature, stream_chat_completion, test_provider_connection,
+    AiEndpointConfig, AiError, AiErrorKind, AutoParamScenario, ConnectionTestResult,
+    FetchModelsResult, ReasoningRequestParam, RemoteModelInfo, SseLineParser, SseParsedEvent,
+    StreamChunk, StreamCompletionResult,
 };
 pub use prompts::{
     build_ask_ai_messages, build_intensive_messages, build_quick_translate_messages,

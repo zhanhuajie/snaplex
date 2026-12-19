@@ -724,6 +724,8 @@ pub fn run() {
             commands::get_configured_api_key_ids,
             commands::test_provider_connection,
             commands::fetch_provider_models,
+            commands::get_configured_model_capabilities,
+            commands::refresh_model_catalog,
             commands::copy_text_to_clipboard,
             commands::open_external_url,
             commands::open_data_dir,

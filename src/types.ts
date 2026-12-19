@@ -94,11 +94,33 @@ export interface ProviderConfig {
   keyRef: string;
 }
 
+export type ReasoningEffort =
+  | "auto"
+  | "off"
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max";
+
+export interface ModelCapabilities {
+  contextWindow?: number;
+  maxOutputTokens?: number;
+  reasoning?: boolean;
+  reasoningEfforts: string[];
+  reasoningToggle: boolean;
+  supportsTemperature?: boolean;
+  supportsVision?: boolean;
+  source?: string;
+}
+
 export interface ModelBinding {
   providerId: string;
   model: string;
   temperature: number;
   maxTokens: number;
+  reasoningEffort?: ReasoningEffort;
 }
 
 export interface FeatureBindings {
@@ -189,6 +211,7 @@ export interface ConnectionTestResult {
 export interface RemoteModelInfo {
   id: string;
   ownedBy?: string;
+  capabilities?: ModelCapabilities;
 }
 
 export interface FetchModelsResult {
@@ -252,11 +275,17 @@ export type AiStreamEvent =
       delta: string;
     }
   | {
+      event: "reasoning_delta";
+      requestId: string;
+      delta: string;
+    }
+  | {
       event: "done";
       requestId: string;
       fullText: string;
       elapsedMs: number;
       fromCache: boolean;
+      finishReason?: string | null;
     }
   | {
       event: "error";

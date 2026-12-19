@@ -8,6 +8,7 @@ import {
   ArrowDown,
   ArrowUp,
   Bot,
+  Brain,
   Camera,
   ChevronDown,
   ChevronRight,
@@ -67,6 +68,11 @@ import { Textarea } from "@/components/ui/textarea";
 import { applyThemePreference, useTheme } from "@/hooks/useTheme";
 import { useToast } from "@/hooks/useToast";
 import { cn } from "@/lib/utils";
+import {
+  formatCapabilitiesSummary,
+  getReasoningEffortOptions,
+  normalizeReasoningEffort,
+} from "@/utils/modelCapabilities";
 import { HotkeyRecorder } from "./components/HotkeyRecorder";
 import { NumericInput } from "./components/NumericInput";
 import { ProviderConfigModal } from "./components/ProviderConfigModal";
@@ -77,10 +83,12 @@ import type {
   HotkeyConfig,
   HotkeyConflict,
   ModelBinding,
+  ModelCapabilities,
   ProcessMemoryStats,
   ProviderConfig,
   ProviderPreset,
   QuickPrompt,
+  ReasoningEffort,
   RemoteModelInfo,
   SaveConfigResult,
   SelectionEvent,
@@ -158,6 +166,9 @@ export const SettingsWindow: React.FC = () => {
   const [remoteModelsByProvider, setRemoteModelsByProvider] = useState<
     Record<string, RemoteModelInfo[]>
   >({});
+  const [capabilitiesByKey, setCapabilitiesByKey] = useState<
+    Record<string, ModelCapabilities>
+  >({});
   const [hotkeyConflicts, setHotkeyConflicts] = useState<HotkeyConflict[]>([]);
 
   const [newBlacklistApp, setNewBlacklistApp] = useState("");
@@ -189,9 +200,15 @@ export const SettingsWindow: React.FC = () => {
     );
   }, [config, configuredKeyIds]);
 
+  const refreshConfiguredCapabilities = useCallback(() => {
+    invoke<Record<string, ModelCapabilities>>("get_configured_model_capabilities")
+      .then(setCapabilitiesByKey)
+      .catch(() => {});
+  }, []);
+
   const loadAll = useCallback(async () => {
     try {
-      const [cfg, keyIds, presetList, conflicts, paused, stats, recent, runningAsAdmin] =
+      const [cfg, keyIds, presetList, conflicts, paused, stats, recent, runningAsAdmin, capsMap] =
         await Promise.all([
           invoke<AppConfig>("get_app_config"),
           invoke<string[]>("get_configured_api_key_ids"),
@@ -201,6 +218,9 @@ export const SettingsWindow: React.FC = () => {
           invoke<CacheStats>("get_cache_stats"),
           invoke<string[]>("get_recent_source_apps"),
           invoke<boolean>("is_running_as_admin"),
+          invoke<Record<string, ModelCapabilities>>("get_configured_model_capabilities").catch(
+            () => ({} as Record<string, ModelCapabilities>)
+          ),
         ]);
       latestConfigRef.current = cfg;
       lastSavedHotkeysRef.current = JSON.stringify(cfg.hotkeys);
@@ -212,10 +232,20 @@ export const SettingsWindow: React.FC = () => {
       setCacheStats(stats);
       setRecentApps(recent);
       setIsAdmin(runningAsAdmin);
+      setCapabilitiesByKey(capsMap);
+
+      // Non-blocking background refresh of models.dev metadata when stale
+      invoke<boolean>("refresh_model_catalog", { force: false })
+        .then((updated) => {
+          if (updated) {
+            refreshConfiguredCapabilities();
+          }
+        })
+        .catch(() => {});
     } catch (e) {
       showToast(`加载配置失败：${String(e)}`, "error");
     }
-  }, [showToast]);
+  }, [showToast, refreshConfiguredCapabilities]);
 
   const flushSaveQueue = useCallback((): Promise<boolean> => {
     if (saveInFlightRef.current) {
@@ -462,6 +492,7 @@ export const SettingsWindow: React.FC = () => {
 
     const ids = await invoke<string[]>("get_configured_api_key_ids").catch(() => configuredKeyIds);
     setConfiguredKeyIds(ids);
+    refreshConfiguredCapabilities();
     setProviderModal(null);
     if (providerModal.mode === "add") {
       showToast(`已添加供应商「${provider.name}」`, "success");
@@ -525,6 +556,15 @@ export const SettingsWindow: React.FC = () => {
   const handleRemoteModelsFetched = useCallback(
     (providerId: string, models: RemoteModelInfo[]) => {
       setRemoteModelsByProvider((prev) => ({ ...prev, [providerId]: models }));
+      setCapabilitiesByKey((prev) => {
+        const next = { ...prev };
+        for (const m of models) {
+          if (m.capabilities) {
+            next[`${providerId}\0${m.id}`] = m.capabilities;
+          }
+        }
+        return next;
+      });
     },
     []
   );
@@ -762,15 +802,20 @@ export const SettingsWindow: React.FC = () => {
                                 未选择模型，点击右侧编辑配置
                               </span>
                             ) : (
-                              p.models.map((m) => (
-                                <Badge
-                                  key={m}
-                                  variant="outline"
-                                  className="font-mono text-[11px] font-normal text-muted-foreground"
-                                >
-                                  {m}
-                                </Badge>
-                              ))
+                              p.models.map((m) => {
+                                const mCaps = capabilitiesByKey[`${p.id}\0${m}`];
+                                const mTitle = formatCapabilitiesSummary(mCaps) ?? undefined;
+                                return (
+                                  <Badge
+                                    key={m}
+                                    variant="outline"
+                                    title={mTitle}
+                                    className="font-mono text-[11px] font-normal text-muted-foreground"
+                                  >
+                                    {m}
+                                  </Badge>
+                                );
+                              })
                             )}
                           </div>
                         </div>
@@ -840,18 +885,15 @@ export const SettingsWindow: React.FC = () => {
                           binding.providerId
                         } / ${binding.model}（未在已选列表中）`
                       : "";
+                    const currentCaps = rawValue ? capabilitiesByKey[rawValue] : undefined;
+                    const capsSummary = formatCapabilitiesSummary(currentCaps);
+                    const effortMeta = getReasoningEffortOptions(currentCaps);
+                    const effectiveEffort = normalizeReasoningEffort(
+                      binding.reasoningEffort,
+                      currentCaps
+                    );
 
-                    const handleBindingChange = (nextRaw: string) => {
-                      const val = nextRaw === UNBOUND_VALUE ? "" : nextRaw;
-                      let nextProviderId = "";
-                      let nextModel = "";
-                      if (val) {
-                        const sepIdx = val.indexOf("\0");
-                        if (sepIdx >= 0) {
-                          nextProviderId = val.slice(0, sepIdx);
-                          nextModel = val.slice(sepIdx + 1);
-                        }
-                      }
+                    const applyBindingPatch = (patch: Partial<ModelBinding>) => {
                       if (key === "fast") {
                         void updateConfig({
                           ...config,
@@ -859,16 +901,17 @@ export const SettingsWindow: React.FC = () => {
                             ...config.bindings,
                             translate: {
                               ...config.bindings.translate,
-                              providerId: nextProviderId,
-                              model: nextModel,
+                              ...patch,
                             },
                           },
                         });
                       } else if (key === "chat") {
+                        const base = config.bindings.askAi.providerId
+                          ? config.bindings.askAi
+                          : config.bindings.intensive;
                         const updated: ModelBinding = {
-                          ...config.bindings.askAi,
-                          providerId: nextProviderId,
-                          model: nextModel,
+                          ...base,
+                          ...patch,
                         };
                         void updateConfig({
                           ...config,
@@ -885,12 +928,39 @@ export const SettingsWindow: React.FC = () => {
                             ...config.bindings,
                             vlm: {
                               ...config.bindings.vlm,
-                              providerId: nextProviderId,
-                              model: nextModel,
+                              ...patch,
                             },
                           },
                         });
                       }
+                    };
+
+                    const handleBindingChange = (nextRaw: string) => {
+                      const val = nextRaw === UNBOUND_VALUE ? "" : nextRaw;
+                      let nextProviderId = "";
+                      let nextModel = "";
+                      if (val) {
+                        const sepIdx = val.indexOf("\0");
+                        if (sepIdx >= 0) {
+                          nextProviderId = val.slice(0, sepIdx);
+                          nextModel = val.slice(sepIdx + 1);
+                        }
+                      }
+                      const nextCaps = val ? capabilitiesByKey[val] : undefined;
+                      const nextEffort = val
+                        ? normalizeReasoningEffort(binding.reasoningEffort, nextCaps)
+                        : "auto";
+                      applyBindingPatch({
+                        providerId: nextProviderId,
+                        model: nextModel,
+                        reasoningEffort: nextEffort,
+                      });
+                    };
+
+                    const handleEffortChange = (nextEffort: string) => {
+                      applyBindingPatch({
+                        reasoningEffort: nextEffort as ReasoningEffort,
+                      });
                     };
 
                     return (
@@ -900,6 +970,11 @@ export const SettingsWindow: React.FC = () => {
                         description={
                           <>
                             <div>{desc}</div>
+                            {capsSummary && (
+                              <div className="mt-0.5 font-mono text-[11px] text-muted-foreground/85">
+                                {capsSummary}
+                              </div>
+                            )}
                             {eligibleProviders.length === 0 && (
                               <div className="mt-1">
                                 {visionOnly
@@ -910,39 +985,66 @@ export const SettingsWindow: React.FC = () => {
                           </>
                         }
                       >
-                        <Select value={selectValue} onValueChange={handleBindingChange}>
-                          <SelectTrigger
-                            size="sm"
-                            aria-label={`${title} 绑定模型`}
-                            className="w-full shrink-0 font-mono text-xs @md:w-64"
-                          >
-                            <SelectValue placeholder="未选择模型" />
-                          </SelectTrigger>
-                          <SelectContent>
-                            <SelectItem value={UNBOUND_VALUE} className="text-xs">
-                              未选择模型
-                            </SelectItem>
-                            {rawValue && !valueExists && (
-                              <SelectItem value={rawValue} className="font-mono text-xs">
-                                {fallbackLabel}
+                        <div className="flex w-full flex-wrap items-center gap-2 @md:w-auto @md:flex-nowrap">
+                          <Select value={selectValue} onValueChange={handleBindingChange}>
+                            <SelectTrigger
+                              size="sm"
+                              aria-label={`${title} 绑定模型`}
+                              className="min-w-0 flex-1 font-mono text-xs @md:w-56 @md:flex-none"
+                            >
+                              <SelectValue placeholder="未选择模型" />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value={UNBOUND_VALUE} className="text-xs">
+                                未选择模型
                               </SelectItem>
-                            )}
-                            {eligibleProviders.map((p) => (
-                              <SelectGroup key={p.id}>
-                                <SelectLabel>{p.name}</SelectLabel>
-                                {p.models.map((m) => (
-                                  <SelectItem
-                                    key={`${p.id}\0${m}`}
-                                    value={`${p.id}\0${m}`}
-                                    className="font-mono text-xs"
-                                  >
-                                    {m}
-                                  </SelectItem>
-                                ))}
-                              </SelectGroup>
-                            ))}
-                          </SelectContent>
-                        </Select>
+                              {rawValue && !valueExists && (
+                                <SelectItem value={rawValue} className="font-mono text-xs">
+                                  {fallbackLabel}
+                                </SelectItem>
+                              )}
+                              {eligibleProviders.map((p) => (
+                                <SelectGroup key={p.id}>
+                                  <SelectLabel>{p.name}</SelectLabel>
+                                  {p.models.map((m) => (
+                                    <SelectItem
+                                      key={`${p.id}\0${m}`}
+                                      value={`${p.id}\0${m}`}
+                                      className="font-mono text-xs"
+                                    >
+                                      {m}
+                                    </SelectItem>
+                                  ))}
+                                </SelectGroup>
+                              ))}
+                            </SelectContent>
+                          </Select>
+
+                          <Select
+                            value={effectiveEffort}
+                            disabled={!rawValue || !effortMeta.supported}
+                            onValueChange={handleEffortChange}
+                          >
+                            <SelectTrigger
+                              size="sm"
+                              aria-label={`${title} 思考等级`}
+                              title="思考等级（Reasoning Effort）"
+                              className="w-28 shrink-0 text-xs"
+                            >
+                              <span className="flex items-center gap-1.5 truncate">
+                                <Brain className="size-3.5 shrink-0 text-muted-foreground" />
+                                <SelectValue />
+                              </span>
+                            </SelectTrigger>
+                            <SelectContent>
+                              {effortMeta.options.map((opt) => (
+                                <SelectItem key={opt.value} value={opt.value} className="text-xs">
+                                  {opt.label}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        </div>
                       </SettingRow>
                     );
                   })}

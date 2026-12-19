@@ -1,9 +1,10 @@
 //! OpenAI-Compatible streaming Chat Completions gateway with proxy, VLM encoding,
 //! cancellation support, and classified error handling (PRD §2.C1 & §3.2).
 
+use crate::ai::catalog::ModelCapabilities;
 use crate::ai::prompts::ChatMessage;
 use crate::models::{Result, SnaplexError};
-use crate::storage::config::{ProviderConfig, ProxyConfig, ProxyMode};
+use crate::storage::config::{ProviderConfig, ProxyConfig, ProxyMode, ReasoningEffort};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use futures_util::StreamExt;
@@ -80,20 +81,134 @@ pub fn is_reasoning_model(model: &str) -> bool {
         || base.contains("_r1")
         || base.starts_with("qwq")
         || base.contains("thinking")
+        || base.starts_with("deepseek-v4")
+        || base == "deepseek-flash"
+}
+
+fn scenario_default_temperature(scenario: AutoParamScenario) -> f32 {
+    match scenario {
+        AutoParamScenario::Fast => 0.2,
+        AutoParamScenario::Intensive => 0.3,
+        AutoParamScenario::Chat => 0.6,
+        AutoParamScenario::Vision => 0.2,
+    }
+}
+
+/// Determine optimal `temperature` using catalog metadata when available, falling back to model ID heuristics.
+pub fn resolve_temperature(
+    model: &str,
+    scenario: AutoParamScenario,
+    caps: Option<&ModelCapabilities>,
+) -> Option<f32> {
+    match caps.and_then(|c| c.supports_temperature) {
+        Some(false) => None,
+        Some(true) => Some(scenario_default_temperature(scenario)),
+        None => {
+            if is_reasoning_model(model) {
+                None
+            } else {
+                Some(scenario_default_temperature(scenario))
+            }
+        }
+    }
 }
 
 /// Automatically determine optimal `(temperature, max_tokens)` for the given model and scenario.
-/// Returns `temperature: None` for reasoning models so APIs that reject custom temperature succeed.
-pub fn auto_model_params(model: &str, scenario: AutoParamScenario) -> (Option<f32>, u32) {
-    if is_reasoning_model(model) {
-        return (None, 8192);
+/// Leaves `max_tokens` as `None` so providers use the model's native output ceiling instead of
+/// prematurely starving reasoning tokens.
+pub fn auto_model_params(model: &str, scenario: AutoParamScenario) -> (Option<f32>, Option<u32>) {
+    (resolve_temperature(model, scenario, None), None)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReasoningRequestParam {
+    Effort(String),
+    ThinkingDisabled,
+}
+
+const CANONICAL_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+fn effort_rank(val: &str) -> Option<usize> {
+    CANONICAL_EFFORTS.iter().position(|&e| e == val)
+}
+
+fn clamp_effort_to_supported(target: &str, supported: &[String]) -> String {
+    if supported.iter().any(|s| s.eq_ignore_ascii_case(target)) {
+        return target.to_string();
     }
-    match scenario {
-        AutoParamScenario::Fast => (Some(0.2), 2048),
-        AutoParamScenario::Intensive => (Some(0.3), 4096),
-        AutoParamScenario::Chat => (Some(0.6), 4096),
-        AutoParamScenario::Vision => (Some(0.2), 2048),
+    let Some(target_rank) = effort_rank(target) else {
+        return target.to_string();
+    };
+    let mut best: Option<(usize, usize, &str)> = None;
+    for s in supported {
+        let lower = s.to_ascii_lowercase();
+        if let Some(r) = effort_rank(&lower) {
+            let dist = target_rank.abs_diff(r);
+            // Tie-break toward the lower rank to avoid overspending tokens.
+            let candidate = (dist, r, s.as_str());
+            if best.map(|b| candidate < b).unwrap_or(true) {
+                best = Some(candidate);
+            }
+        }
     }
+    best.map(|(_, _, s)| s.to_ascii_lowercase())
+        .unwrap_or_else(|| target.to_string())
+}
+
+/// Map a user-selected `ReasoningEffort` to the request parameter supported by the target model.
+pub fn resolve_reasoning_param(
+    effort: ReasoningEffort,
+    caps: Option<&ModelCapabilities>,
+) -> Option<ReasoningRequestParam> {
+    if effort == ReasoningEffort::Auto {
+        return None;
+    }
+    if caps.and_then(|c| c.reasoning) == Some(false) {
+        return None;
+    }
+
+    let supported = caps
+        .map(|c| c.reasoning_efforts.as_slice())
+        .unwrap_or(&[]);
+
+    if effort == ReasoningEffort::Off {
+        if supported.iter().any(|s| s.eq_ignore_ascii_case("none")) {
+            return Some(ReasoningRequestParam::Effort("none".into()));
+        }
+        if caps.map(|c| c.reasoning_toggle).unwrap_or(false) {
+            return Some(ReasoningRequestParam::ThinkingDisabled);
+        }
+        if !supported.is_empty() {
+            let lowest = supported
+                .iter()
+                .filter_map(|s| {
+                    let lower = s.to_ascii_lowercase();
+                    effort_rank(&lower).map(|r| (r, lower))
+                })
+                .min_by_key(|(r, _)| *r)
+                .map(|(_, lower)| lower)
+                .unwrap_or_else(|| supported[0].to_ascii_lowercase());
+            return Some(ReasoningRequestParam::Effort(lowest));
+        }
+        return Some(ReasoningRequestParam::Effort("none".into()));
+    }
+
+    let target = match effort {
+        ReasoningEffort::Minimal => "minimal",
+        ReasoningEffort::Low => "low",
+        ReasoningEffort::Medium => "medium",
+        ReasoningEffort::High => "high",
+        ReasoningEffort::XHigh => "xhigh",
+        ReasoningEffort::Max => "max",
+        ReasoningEffort::Auto | ReasoningEffort::Off => unreachable!(),
+    };
+
+    let mapped = if !supported.is_empty() {
+        clamp_effort_to_supported(target, supported)
+    } else {
+        target.to_string()
+    };
+    Some(ReasoningRequestParam::Effort(mapped))
 }
 
 #[derive(Debug, Clone)]
@@ -102,7 +217,8 @@ pub struct AiEndpointConfig {
     pub api_key: Option<String>,
     pub model: String,
     pub temperature: Option<f32>,
-    pub max_tokens: u32,
+    pub max_tokens: Option<u32>,
+    pub reasoning_param: Option<ReasoningRequestParam>,
     pub proxy: ProxyConfig,
     pub session_id: Option<String>,
 }
@@ -123,6 +239,8 @@ pub struct ConnectionTestResult {
 pub struct RemoteModelInfo {
     pub id: String,
     pub owned_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<ModelCapabilities>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,12 +253,14 @@ pub struct FetchModelsResult {
 
 pub fn build_http_client(
     proxy: &ProxyConfig,
-    timeout: Duration,
+    timeout: Option<Duration>,
 ) -> std::result::Result<reqwest::Client, AiError> {
     let mut builder = reqwest::Client::builder()
         .user_agent(concat!("Snaplex/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(timeout);
+        .connect_timeout(Duration::from_secs(15));
+    if let Some(t) = timeout {
+        builder = builder.timeout(t);
+    }
 
     match proxy.mode {
         ProxyMode::None => {
@@ -222,7 +342,22 @@ pub fn encode_bgra_for_vlm(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SseParsedEvent {
     Delta(String),
+    ReasoningDelta(String),
+    FinishReason(String),
     Done,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamChunk<'a> {
+    Content(&'a str),
+    Reasoning(&'a str),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamCompletionResult {
+    pub content: String,
+    pub reasoning: String,
+    pub finish_reason: Option<String>,
 }
 
 /// Incremental byte-buffered OpenAI SSE parser that safely handles UTF-8 sequences
@@ -253,13 +388,17 @@ impl SseLineParser {
                 continue;
             }
             let line = String::from_utf8_lossy(&line_bytes);
-            if let Some(ev) = parse_sse_data_line(line.trim())? {
-                let is_done = ev == SseParsedEvent::Done;
-                events.push(ev);
-                if is_done {
-                    self.finished = true;
-                    break;
+            let parsed = parse_sse_data_line(line.trim())?;
+            let mut hit_done = false;
+            for ev in parsed {
+                if ev == SseParsedEvent::Done {
+                    hit_done = true;
                 }
+                events.push(ev);
+            }
+            if hit_done {
+                self.finished = true;
+                break;
             }
         }
         Ok(events)
@@ -271,26 +410,23 @@ impl SseLineParser {
         }
         let line_bytes = std::mem::take(&mut self.buf);
         let line = String::from_utf8_lossy(&line_bytes);
-        if let Some(ev) = parse_sse_data_line(line.trim())? {
-            return Ok(vec![ev]);
-        }
-        Ok(Vec::new())
+        parse_sse_data_line(line.trim())
     }
 }
 
-fn parse_sse_data_line(trimmed: &str) -> std::result::Result<Option<SseParsedEvent>, AiError> {
+fn parse_sse_data_line(trimmed: &str) -> std::result::Result<Vec<SseParsedEvent>, AiError> {
     if trimmed.is_empty() || trimmed.starts_with(':') {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let Some(rest) = trimmed.strip_prefix("data:") else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     let payload = rest.trim();
     if payload.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     if payload == "[DONE]" {
-        return Ok(Some(SseParsedEvent::Done));
+        return Ok(vec![SseParsedEvent::Done]);
     }
 
     let val: Value = serde_json::from_str(payload).map_err(|e| {
@@ -308,33 +444,78 @@ fn parse_sse_data_line(trimmed: &str) -> std::result::Result<Option<SseParsedEve
         return Err(AiError::new(AiErrorKind::InvalidResponse, msg.to_string()));
     }
 
-    let delta = extract_delta_text(&val);
-    if delta.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(SseParsedEvent::Delta(delta)))
-    }
+    Ok(extract_choice_events(&val))
 }
 
-fn extract_delta_text(val: &Value) -> String {
+fn extract_choice_events(val: &Value) -> Vec<SseParsedEvent> {
     let Some(choice) = val.get("choices").and_then(|c| c.get(0)) else {
-        return String::new();
+        return Vec::new();
     };
-    if let Some(s) = choice
+    let mut events = Vec::new();
+
+    let reasoning = choice
+        .get("delta")
+        .and_then(|d| {
+            d.get("reasoning_content")
+                .or_else(|| d.get("reasoning"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            choice.get("message").and_then(|m| {
+                m.get("reasoning_content")
+                    .or_else(|| m.get("reasoning"))
+                    .and_then(Value::as_str)
+            })
+        })
+        .unwrap_or("");
+    if !reasoning.is_empty() {
+        events.push(SseParsedEvent::ReasoningDelta(reasoning.to_string()));
+    }
+
+    let content = choice
         .get("delta")
         .and_then(|d| d.get("content"))
-        .and_then(|c| c.as_str())
-    {
-        return s.to_string();
+        .and_then(Value::as_str)
+        .or_else(|| {
+            choice
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("");
+    if !content.is_empty() {
+        events.push(SseParsedEvent::Delta(content.to_string()));
     }
-    if let Some(s) = choice
-        .get("message")
-        .and_then(|m| m.get("content"))
-        .and_then(|c| c.as_str())
+
+    if let Some(reason) = choice
+        .get("finish_reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
-        return s.to_string();
+        events.push(SseParsedEvent::FinishReason(reason.to_string()));
     }
-    String::new()
+
+    events
+}
+
+fn extract_completion_from_json(val: &Value) -> StreamCompletionResult {
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut finish_reason = None;
+    for ev in extract_choice_events(val) {
+        match ev {
+            SseParsedEvent::Delta(s) => content.push_str(&s),
+            SseParsedEvent::ReasoningDelta(s) => reasoning.push_str(&s),
+            SseParsedEvent::FinishReason(r) => finish_reason = Some(r),
+            SseParsedEvent::Done => {}
+        }
+    }
+    StreamCompletionResult {
+        content,
+        reasoning,
+        finish_reason,
+    }
 }
 
 fn classify_reqwest_error(err: reqwest::Error, proxy: &ProxyConfig) -> AiError {
@@ -462,8 +643,8 @@ pub fn parse_models_response(
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for item in items {
-        let (raw_id, owned_by) = if let Some(s) = item.as_str() {
-            (s, None)
+        let (raw_id, owned_by, capabilities) = if let Some(s) = item.as_str() {
+            (s, None, None)
         } else if let Some(obj) = item.as_object() {
             let id_str = obj
                 .get("id")
@@ -476,7 +657,8 @@ pub fn parse_models_response(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string());
-            (id_str, owner)
+            let caps = extract_provider_model_capabilities(obj);
+            (id_str, owner, caps)
         } else {
             continue;
         };
@@ -494,6 +676,7 @@ pub fn parse_models_response(
             out.push(RemoteModelInfo {
                 id: id.to_string(),
                 owned_by,
+                capabilities,
             });
         }
     }
@@ -535,15 +718,75 @@ fn attach_provider_headers(
     req
 }
 
-/// Stream an OpenAI-Compatible Chat Completion request with instant `CancellationToken` support.
+fn extract_provider_model_capabilities(
+    obj: &serde_json::Map<String, Value>,
+) -> Option<ModelCapabilities> {
+    let context_window = obj
+        .get("context_length")
+        .or_else(|| obj.get("context_window"))
+        .or_else(|| obj.get("inputTokenLimit"))
+        .or_else(|| obj.get("limit").and_then(|l| l.get("context")))
+        .and_then(Value::as_u64)
+        .filter(|&v| v > 0);
+
+    let max_output_tokens = obj
+        .get("top_provider")
+        .and_then(|tp| tp.get("max_completion_tokens"))
+        .or_else(|| obj.get("max_completion_tokens"))
+        .or_else(|| obj.get("max_output_tokens"))
+        .or_else(|| obj.get("outputTokenLimit"))
+        .or_else(|| obj.get("limit").and_then(|l| l.get("output")))
+        .and_then(Value::as_u64)
+        .filter(|&v| v > 0);
+
+    let reasoning = obj
+        .get("supported_parameters")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            let has_reasoning = arr.iter().filter_map(Value::as_str).any(|s| {
+                s.eq_ignore_ascii_case("reasoning") || s.eq_ignore_ascii_case("include_reasoning")
+            });
+            has_reasoning.then_some(true)
+        })
+        .or_else(|| obj.get("reasoning").and_then(Value::as_bool));
+
+    let supports_vision = obj
+        .get("architecture")
+        .and_then(|a| a.get("input_modalities"))
+        .or_else(|| obj.get("modalities").and_then(|m| m.get("input")))
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            let has_image = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|s| s.eq_ignore_ascii_case("image"));
+            has_image.then_some(true)
+        });
+
+    let caps = ModelCapabilities {
+        context_window,
+        max_output_tokens,
+        reasoning,
+        reasoning_efforts: Vec::new(),
+        reasoning_toggle: false,
+        supports_temperature: None,
+        supports_vision,
+        source: Some("provider_api".into()),
+    };
+
+    (!caps.is_empty()).then_some(caps)
+}
+
+/// Stream an OpenAI-Compatible Chat Completion request with instant `CancellationToken` support,
+/// reasoning delta streaming, finish_reason tracking, and per-chunk idle timeouts.
 pub async fn stream_chat_completion<F>(
     cfg: &AiEndpointConfig,
     messages: &[ChatMessage],
     cancel_token: CancellationToken,
-    mut on_delta: F,
-) -> std::result::Result<String, AiError>
+    mut on_chunk: F,
+) -> std::result::Result<StreamCompletionResult, AiError>
 where
-    F: FnMut(&str) + Send,
+    F: FnMut(StreamChunk<'_>) + Send,
 {
     if cfg.base_url.trim().is_empty() || cfg.model.trim().is_empty() {
         return Err(AiError::new(
@@ -552,16 +795,29 @@ where
         ));
     }
 
-    let client = build_http_client(&cfg.proxy, Duration::from_secs(90))?;
+    // No total request timeout for streaming; enforce separate header & per-chunk idle timeouts.
+    let client = build_http_client(&cfg.proxy, None)?;
     let url = chat_completions_url(&cfg.base_url);
     let mut body = json!({
         "model": cfg.model,
         "messages": messages,
-        "max_tokens": cfg.max_tokens,
         "stream": true,
     });
+    if let Some(max_tok) = cfg.max_tokens.filter(|&n| n > 0) {
+        body["max_tokens"] = json!(max_tok);
+    }
     if let Some(t) = cfg.temperature {
         body["temperature"] = json!(t);
+    }
+    if let Some(ref rp) = cfg.reasoning_param {
+        match rp {
+            ReasoningRequestParam::Effort(val) => {
+                body["reasoning_effort"] = json!(val);
+            }
+            ReasoningRequestParam::ThinkingDisabled => {
+                body["thinking"] = json!({ "type": "disabled" });
+            }
+        }
     }
 
     let mut req = client.post(&url).json(&body);
@@ -574,8 +830,16 @@ where
         _ = cancel_token.cancelled() => {
             return Err(AiError::new(AiErrorKind::Cancelled, "已停止生成"));
         }
-        res = req.send() => {
-            res.map_err(|e| classify_reqwest_error(e, &cfg.proxy))?
+        res = tokio::time::timeout(Duration::from_secs(90), req.send()) => {
+            match res {
+                Ok(inner) => inner.map_err(|e| classify_reqwest_error(e, &cfg.proxy))?,
+                Err(_) => {
+                    return Err(AiError::new(
+                        AiErrorKind::Timeout,
+                        "等待上游响应头超时 (90s)",
+                    ));
+                }
+            }
         }
     };
 
@@ -599,8 +863,16 @@ where
             _ = cancel_token.cancelled() => {
                 return Err(AiError::new(AiErrorKind::Cancelled, "已停止生成"));
             }
-            res = resp.text() => {
-                res.map_err(|e| classify_reqwest_error(e, &cfg.proxy))?
+            res = tokio::time::timeout(Duration::from_secs(60), resp.text()) => {
+                match res {
+                    Ok(inner) => inner.map_err(|e| classify_reqwest_error(e, &cfg.proxy))?,
+                    Err(_) => {
+                        return Err(AiError::new(
+                            AiErrorKind::Timeout,
+                            "读取非流式 JSON 响应超时 (60s)",
+                        ));
+                    }
+                }
             }
         };
         let val: Value = serde_json::from_str(&raw_json).map_err(|e| {
@@ -609,15 +881,20 @@ where
                 format!("解析非流式 JSON 响应失败: {e}"),
             )
         })?;
-        let full = extract_delta_text(&val);
-        if !full.is_empty() {
-            on_delta(&full);
+        let out = extract_completion_from_json(&val);
+        if !out.reasoning.is_empty() {
+            on_chunk(StreamChunk::Reasoning(&out.reasoning));
         }
-        return Ok(full);
+        if !out.content.is_empty() {
+            on_chunk(StreamChunk::Content(&out.content));
+        }
+        return Ok(out);
     }
 
     let mut parser = SseLineParser::default();
     let mut full_text = String::new();
+    let mut full_reasoning = String::new();
+    let mut finish_reason: Option<String> = None;
     let mut stream = resp.bytes_stream();
 
     loop {
@@ -625,14 +902,34 @@ where
             _ = cancel_token.cancelled() => {
                 return Err(AiError::new(AiErrorKind::Cancelled, "已停止生成"));
             }
-            item = stream.next() => item,
+            item = tokio::time::timeout(Duration::from_secs(60), stream.next()) => {
+                match item {
+                    Ok(opt) => opt,
+                    Err(_) => {
+                        return Err(AiError::new(
+                            AiErrorKind::Timeout,
+                            "流式响应长时间无数据 (60s)",
+                        ));
+                    }
+                }
+            }
         };
 
         let Some(chunk_res) = next_item else {
             for ev in parser.finish()? {
-                if let SseParsedEvent::Delta(delta) = ev {
-                    on_delta(&delta);
-                    full_text.push_str(&delta);
+                match ev {
+                    SseParsedEvent::Delta(delta) => {
+                        on_chunk(StreamChunk::Content(&delta));
+                        full_text.push_str(&delta);
+                    }
+                    SseParsedEvent::ReasoningDelta(delta) => {
+                        on_chunk(StreamChunk::Reasoning(&delta));
+                        full_reasoning.push_str(&delta);
+                    }
+                    SseParsedEvent::FinishReason(reason) => {
+                        finish_reason = Some(reason);
+                    }
+                    SseParsedEvent::Done => {}
                 }
             }
             break;
@@ -644,8 +941,15 @@ where
         for ev in events {
             match ev {
                 SseParsedEvent::Delta(delta) => {
-                    on_delta(&delta);
+                    on_chunk(StreamChunk::Content(&delta));
                     full_text.push_str(&delta);
+                }
+                SseParsedEvent::ReasoningDelta(delta) => {
+                    on_chunk(StreamChunk::Reasoning(&delta));
+                    full_reasoning.push_str(&delta);
+                }
+                SseParsedEvent::FinishReason(reason) => {
+                    finish_reason = Some(reason);
                 }
                 SseParsedEvent::Done => {
                     done = true;
@@ -657,7 +961,11 @@ where
         }
     }
 
-    Ok(full_text)
+    Ok(StreamCompletionResult {
+        content: full_text,
+        reasoning: full_reasoning,
+        finish_reason,
+    })
 }
 
 /// Test a provider's `/chat/completions` connectivity (and optionally multimodal vision input).
@@ -686,17 +994,18 @@ pub async fn test_provider_connection(
         ));
     }
 
-    let client = build_http_client(proxy, Duration::from_secs(20))?;
+    let client = build_http_client(proxy, Some(Duration::from_secs(20)))?;
     let url = chat_completions_url(&provider.base_url);
     let t0 = Instant::now();
 
-    let text_body = json!({
+    let mut text_body = json!({
         "model": model,
         "messages": [ChatMessage::user("Reply with exactly: OK")],
-        "temperature": 0.0,
-        "max_tokens": 16,
         "stream": false,
     });
+    if !is_reasoning_model(model) {
+        text_body["temperature"] = json!(0.0);
+    }
     let test_session_id = format!("snaplex-test-{}", uuid::Uuid::new_v4());
     let mut req = client.post(&url).json(&text_body);
     if let Some(key) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
@@ -725,7 +1034,14 @@ pub async fn test_provider_connection(
             format!("连接返回非标准 JSON: {e}"),
         )
     })?;
-    let reply = extract_delta_text(&val);
+    let parsed = extract_completion_from_json(&val);
+    let reply = if !parsed.content.trim().is_empty() {
+        parsed.content.trim().to_string()
+    } else if !parsed.reasoning.trim().is_empty() {
+        format!("(仅返回思考过程，{} 字)", parsed.reasoning.chars().count())
+    } else {
+        "(空回复)".to_string()
+    };
     let latency_ms = t0.elapsed().as_millis() as u64;
 
     let mut vision_tested = false;
@@ -742,7 +1058,6 @@ pub async fn test_provider_connection(
         let v_body = json!({
             "model": model,
             "messages": [ChatMessage::user_with_image("Reply OK if you can see this image.", data_url)],
-            "max_tokens": 16,
             "stream": false,
         });
         let mut v_req = client.post(&url).json(&v_body);
@@ -801,7 +1116,7 @@ pub async fn fetch_provider_models(
         ));
     }
 
-    let client = build_http_client(proxy, Duration::from_secs(20))?;
+    let client = build_http_client(proxy, Some(Duration::from_secs(20)))?;
     let mut endpoint = models_url(trimmed_base);
     let is_google = trimmed_base
         .to_ascii_lowercase()
@@ -915,7 +1230,8 @@ mod tests {
             api_key: Some("test-key".into()),
             model: "test-model".into(),
             temperature: Some(0.2),
-            max_tokens: 128,
+            max_tokens: None,
+            reasoning_param: None,
             proxy: ProxyConfig {
                 mode: ProxyMode::None,
                 url: String::new(),
@@ -927,11 +1243,15 @@ mod tests {
             &cfg,
             &[ChatMessage::user("hi")],
             CancellationToken::new(),
-            |d| chunks.push(d.to_string()),
+            |ch| {
+                if let StreamChunk::Content(d) = ch {
+                    chunks.push(d.to_string());
+                }
+            },
         )
         .await
         .expect("stream success");
-        assert_eq!(full, "Hello World");
+        assert_eq!(full.content, "Hello World");
         assert_eq!(chunks, vec!["Hello ", "World"]);
         let _ = server.await;
 
@@ -1050,7 +1370,8 @@ mod tests {
             api_key: None,
             model: "test".into(),
             temperature: Some(0.0),
-            max_tokens: 16,
+            max_tokens: None,
+            reasoning_param: None,
             proxy: ProxyConfig {
                 mode: ProxyMode::None,
                 url: String::new(),
@@ -1065,7 +1386,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(out, "OK");
+        assert_eq!(out.content, "OK");
 
         let captured = server.await.unwrap().to_ascii_lowercase();
         assert!(
@@ -1074,7 +1395,7 @@ mod tests {
         );
 
         // Verify attach_provider_headers injects x-opencode-session only for opencode.ai hosts
-        let client = build_http_client(&cfg.proxy, Duration::from_secs(5)).unwrap();
+        let client = build_http_client(&cfg.proxy, Some(Duration::from_secs(5))).unwrap();
         let req_oc = attach_provider_headers(
             client.post("https://opencode.ai/zen/go/v1/chat/completions"),
             "https://opencode.ai/zen/go/v1/chat/completions",
@@ -1138,14 +1459,17 @@ mod tests {
                 RemoteModelInfo {
                     id: "Alpha".into(),
                     owned_by: Some("acme".into()),
+                    capabilities: None,
                 },
                 RemoteModelInfo {
                     id: "b-model".into(),
                     owned_by: None,
+                    capabilities: None,
                 },
                 RemoteModelInfo {
                     id: "gpt-4o".into(),
                     owned_by: Some("openai".into()),
+                    capabilities: None,
                 },
             ]
         );
@@ -1305,19 +1629,19 @@ mod tests {
         }
         assert_eq!(
             auto_model_params("deepseek-chat", AutoParamScenario::Fast),
-            (Some(0.2), 2048)
+            (Some(0.2), None)
         );
         assert_eq!(
             auto_model_params("deepseek-chat", AutoParamScenario::Intensive),
-            (Some(0.3), 4096)
+            (Some(0.3), None)
         );
         assert_eq!(
             auto_model_params("gpt-4.1-mini", AutoParamScenario::Chat),
-            (Some(0.6), 4096)
+            (Some(0.6), None)
         );
         assert_eq!(
             auto_model_params("gpt-4o", AutoParamScenario::Vision),
-            (Some(0.2), 2048)
+            (Some(0.2), None)
         );
 
         for reasoning in [
@@ -1328,18 +1652,197 @@ mod tests {
             "deepseek-reasoner",
             "deepseek-r1",
             "deepseek_r1",
+            "deepseek-v4.1-flash",
+            "deepseek-flash",
             "qwq-32b",
             "claude-3.7-sonnet-thinking",
         ] {
             assert!(is_reasoning_model(reasoning), "{reasoning} should be reasoning");
             assert_eq!(
                 auto_model_params(reasoning, AutoParamScenario::Fast),
-                (None, 8192)
+                (None, None)
             );
             assert_eq!(
                 auto_model_params(reasoning, AutoParamScenario::Chat),
-                (None, 8192)
+                (None, None)
             );
         }
+    }
+
+    #[test]
+    fn sse_parser_extracts_reasoning_content_and_finish_reason() {
+        let mut parser = SseLineParser::default();
+        let raw = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"思考\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning\":\"中\",\"content\":\"答\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let bytes = raw.as_bytes();
+        // Split right inside multi-byte UTF-8 character "思"
+        let split_pos = raw.find('思').unwrap() + 1;
+        let mut events = parser.push_bytes(&bytes[..split_pos]).unwrap();
+        events.extend(parser.push_bytes(&bytes[split_pos..]).unwrap());
+        assert_eq!(
+            events,
+            vec![
+                SseParsedEvent::ReasoningDelta("思考".into()),
+                SseParsedEvent::ReasoningDelta("中".into()),
+                SseParsedEvent::Delta("答".into()),
+                SseParsedEvent::FinishReason("length".into()),
+                SseParsedEvent::Done,
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_reasoning_param_clamps_and_handles_toggle() {
+        let go_caps = ModelCapabilities {
+            reasoning: Some(true),
+            reasoning_efforts: vec!["low".into(), "high".into(), "max".into()],
+            reasoning_toggle: false,
+            ..Default::default()
+        };
+        assert_eq!(resolve_reasoning_param(ReasoningEffort::Auto, Some(&go_caps)), None);
+        assert_eq!(
+            resolve_reasoning_param(ReasoningEffort::Off, Some(&go_caps)),
+            Some(ReasoningRequestParam::Effort("low".into()))
+        );
+        assert_eq!(
+            resolve_reasoning_param(ReasoningEffort::Medium, Some(&go_caps)),
+            Some(ReasoningRequestParam::Effort("low".into()))
+        );
+        assert_eq!(
+            resolve_reasoning_param(ReasoningEffort::XHigh, Some(&go_caps)),
+            Some(ReasoningRequestParam::Effort("high".into()))
+        );
+
+        let toggle_caps = ModelCapabilities {
+            reasoning: Some(true),
+            reasoning_efforts: vec!["low".into(), "high".into(), "max".into()],
+            reasoning_toggle: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_reasoning_param(ReasoningEffort::Off, Some(&toggle_caps)),
+            Some(ReasoningRequestParam::ThinkingDisabled)
+        );
+
+        let non_reasoning = ModelCapabilities {
+            reasoning: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_reasoning_param(ReasoningEffort::High, Some(&non_reasoning)),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_models_response_extracts_openrouter_capabilities() {
+        let raw = r#"{
+            "data": [{
+                "id": "deepseek/deepseek-v4.1-flash",
+                "context_length": 1000000,
+                "top_provider": {"max_completion_tokens": 384000},
+                "supported_parameters": ["temperature", "reasoning"],
+                "architecture": {"input_modalities": ["text", "image"]}
+            }]
+        }"#;
+        let parsed = parse_models_response(raw, false).unwrap();
+        let caps = parsed[0].capabilities.as_ref().expect("caps extracted");
+        assert_eq!(caps.context_window, Some(1_000_000));
+        assert_eq!(caps.max_output_tokens, Some(384_000));
+        assert_eq!(caps.reasoning, Some(true));
+        assert_eq!(caps.supports_vision, Some(true));
+        assert_eq!(caps.source.as_deref(), Some("provider_api"));
+    }
+
+    #[tokio::test]
+    async fn stream_request_body_omits_max_tokens_and_sends_reasoning_params() {
+        let proxy = ProxyConfig {
+            mode: ProxyMode::None,
+            url: String::new(),
+        };
+
+        async fn capture_body(cfg: AiEndpointConfig) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+                let sse = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"plan\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                req_text
+            });
+
+            let mut c = cfg;
+            c.base_url = format!("http://{addr}/v1");
+            let mut got_reasoning = String::new();
+            let mut got_content = String::new();
+            let out = stream_chat_completion(
+                &c,
+                &[ChatMessage::user("hi")],
+                CancellationToken::new(),
+                |ch| match ch {
+                    StreamChunk::Content(s) => got_content.push_str(s),
+                    StreamChunk::Reasoning(s) => got_reasoning.push_str(s),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(out.reasoning, "plan");
+            assert_eq!(out.content, "done");
+            assert_eq!(out.finish_reason.as_deref(), Some("stop"));
+            assert_eq!(got_reasoning, "plan");
+            assert_eq!(got_content, "done");
+
+            let full_req = server.await.unwrap();
+            full_req.split("\r\n\r\n").nth(1).unwrap_or("").to_string()
+        }
+
+        let body_effort = capture_body(AiEndpointConfig {
+            base_url: String::new(),
+            api_key: None,
+            model: "deepseek-v4.1-flash".into(),
+            temperature: Some(0.3),
+            max_tokens: None,
+            reasoning_param: Some(ReasoningRequestParam::Effort("low".into())),
+            proxy: proxy.clone(),
+            session_id: None,
+        })
+        .await;
+        let v1: Value = serde_json::from_str(&body_effort).unwrap();
+        assert!(v1.get("max_tokens").is_none(), "max_tokens must be omitted");
+        assert_eq!(v1.get("reasoning_effort").and_then(Value::as_str), Some("low"));
+
+        let body_disabled = capture_body(AiEndpointConfig {
+            base_url: String::new(),
+            api_key: None,
+            model: "deepseek-v4.1-flash".into(),
+            temperature: Some(0.3),
+            max_tokens: None,
+            reasoning_param: Some(ReasoningRequestParam::ThinkingDisabled),
+            proxy,
+            session_id: None,
+        })
+        .await;
+        let v2: Value = serde_json::from_str(&body_disabled).unwrap();
+        assert!(v2.get("max_tokens").is_none());
+        assert_eq!(
+            v2.get("thinking").and_then(|t| t.get("type")).and_then(Value::as_str),
+            Some("disabled")
+        );
     }
 }

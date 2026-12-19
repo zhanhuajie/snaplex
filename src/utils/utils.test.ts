@@ -16,7 +16,13 @@ import {
   mergeModelIds,
   parseModelIds,
 } from "./modelDrafts.ts";
-import type { AiErrorKind } from "../types.ts";
+import {
+  formatCapabilitiesSummary,
+  formatTokenCount,
+  getReasoningEffortOptions,
+  normalizeReasoningEffort,
+} from "./modelCapabilities.ts";
+import type { AiErrorKind, ModelCapabilities } from "../types.ts";
 
 describe("parseVlmTags", () => {
   it("hides incomplete opening/closing XML tag fragments while streaming", () => {
@@ -207,5 +213,59 @@ describe("modelDrafts", () => {
       { id: "deepseek", models: ["deepseek-chat", "deepseek-r1"] },
       { id: "openai", models: ["gpt-4o-mini", "gpt-4.1-mini"] },
     ]);
+  });
+});
+
+describe("modelCapabilities", () => {
+  it("formats token counts cleanly for decimal and binary limits", () => {
+    assert.equal(formatTokenCount(undefined), null);
+    assert.equal(formatTokenCount(0), null);
+    assert.equal(formatTokenCount(1_000_000), "1M");
+    assert.equal(formatTokenCount(1_048_576), "1M");
+    assert.equal(formatTokenCount(2_000_000), "2M");
+    assert.equal(formatTokenCount(384_000), "384K");
+    assert.equal(formatTokenCount(131_072), "128K");
+    assert.equal(formatTokenCount(65_536), "64K");
+    assert.equal(formatTokenCount(128_000), "128K");
+  });
+
+  it("derives reasoning effort options and normalizes stale selections", () => {
+    const goCaps: ModelCapabilities = {
+      contextWindow: 1_000_000,
+      maxOutputTokens: 384_000,
+      reasoning: true,
+      reasoningEfforts: ["low", "high", "max"],
+      reasoningToggle: false,
+    };
+    assert.equal(
+      formatCapabilitiesSummary(goCaps),
+      "上下文 1M · 最大输出 384K · 支持思考"
+    );
+    const goOpts = getReasoningEffortOptions(goCaps);
+    assert.equal(goOpts.supported, true);
+    assert.deepEqual(
+      goOpts.options.map((o) => o.value),
+      ["auto", "low", "high", "max"]
+    );
+    assert.equal(normalizeReasoningEffort("medium", goCaps), "auto");
+    assert.equal(normalizeReasoningEffort("high", goCaps), "high");
+
+    const toggleCaps: ModelCapabilities = {
+      reasoning: true,
+      reasoningEfforts: ["low", "high"],
+      reasoningToggle: true,
+    };
+    assert.deepEqual(
+      getReasoningEffortOptions(toggleCaps).options.map((o) => o.value),
+      ["auto", "off", "low", "high"]
+    );
+
+    const nonReasoning: ModelCapabilities = {
+      reasoning: false,
+      reasoningEfforts: [],
+      reasoningToggle: false,
+    };
+    assert.equal(getReasoningEffortOptions(nonReasoning).supported, false);
+    assert.equal(normalizeReasoningEffort("high", nonReasoning), "auto");
   });
 });

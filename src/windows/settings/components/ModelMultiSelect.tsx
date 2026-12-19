@@ -4,7 +4,8 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
-import type { RemoteModelInfo } from "../../../types";
+import { formatTokenCount } from "@/utils/modelCapabilities";
+import type { ModelCapabilities, RemoteModelInfo } from "../../../types";
 
 interface ModelMultiSelectProps {
   selectedModels: string[];
@@ -20,6 +21,7 @@ interface ModelMultiSelectProps {
 interface CandidateModel {
   id: string;
   ownedBy?: string;
+  capabilities?: ModelCapabilities;
 }
 
 export const ModelMultiSelect: React.FC<ModelMultiSelectProps> = ({
@@ -45,9 +47,14 @@ export const ModelMultiSelect: React.FC<ModelMultiSelectProps> = ({
     for (const m of remoteModels) {
       const existing = map.get(m.id);
       if (!existing) {
-        map.set(m.id, { id: m.id, ownedBy: m.ownedBy });
-      } else if (!existing.ownedBy && m.ownedBy) {
-        existing.ownedBy = m.ownedBy;
+        map.set(m.id, { id: m.id, ownedBy: m.ownedBy, capabilities: m.capabilities });
+      } else {
+        if (!existing.ownedBy && m.ownedBy) {
+          existing.ownedBy = m.ownedBy;
+        }
+        if (!existing.capabilities && m.capabilities) {
+          existing.capabilities = m.capabilities;
+        }
       }
     }
     for (const id of presetModels) {
@@ -252,6 +259,27 @@ export const ModelMultiSelect: React.FC<ModelMultiSelectProps> = ({
                           </Badge>
                         )}
                       </span>
+                      {(formatTokenCount(m.capabilities?.contextWindow) ||
+                        m.capabilities?.reasoning === true) && (
+                        <span className="flex shrink-0 items-center gap-1">
+                          {formatTokenCount(m.capabilities?.contextWindow) && (
+                            <Badge
+                              variant="outline"
+                              className="px-1.5 py-0 font-mono text-[10px] font-normal text-muted-foreground"
+                            >
+                              {formatTokenCount(m.capabilities?.contextWindow)}
+                            </Badge>
+                          )}
+                          {m.capabilities?.reasoning === true && (
+                            <Badge
+                              variant="secondary"
+                              className="px-1.5 py-0 text-[10px] font-normal text-muted-foreground"
+                            >
+                              思考
+                            </Badge>
+                          )}
+                        </span>
+                      )}
                     </button>
                   );
                 })}

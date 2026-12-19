@@ -8,7 +8,7 @@ pub use cache::{compute_cache_key, normalize_cache_text, CacheStats, CachedInten
 pub use config::{
     default_quick_prompts, AppConfig, ConfigStore, FeatureBindings, GeneralConfig, HotkeyConfig,
     ModelBinding, OcrEngineMode, ProviderConfig, ProxyConfig, ProxyMode, QuickPrompt,
-    ScreenshotConfig, ScreenshotTranslateEngine, SelectionConfig,
+    ReasoningEffort, ScreenshotConfig, ScreenshotTranslateEngine, SelectionConfig,
 };
 pub use dpapi::SecretVault;
 

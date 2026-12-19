@@ -9,8 +9,8 @@ use snaplex_core::action_bar::reveal_overlay_window;
 #[cfg(windows)]
 use snaplex_core::capture::{NativeOverlay, OverlayMode};
 use snaplex_core::ai::{
-    auto_model_params, AiEndpointConfig, AiError, AiErrorKind, AskAiTurn, AutoParamScenario,
-    IntensiveMode, ResolvedIntensiveMode,
+    resolve_reasoning_param, resolve_temperature, AiEndpointConfig, AiError, AiErrorKind,
+    AskAiTurn, AutoParamScenario, IntensiveMode, ModelCatalog, ResolvedIntensiveMode,
 };
 use snaplex_core::capture::{
     release_capture_gpu_resources, release_capture_gpu_resources_if_idle, FrameStore,
@@ -95,11 +95,14 @@ pub enum AiStreamEvent {
     #[serde(rename_all = "camelCase")]
     Delta { request_id: String, delta: String },
     #[serde(rename_all = "camelCase")]
+    ReasoningDelta { request_id: String, delta: String },
+    #[serde(rename_all = "camelCase")]
     Done {
         request_id: String,
         full_text: String,
         elapsed_ms: u64,
         from_cache: bool,
+        finish_reason: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
     Error { request_id: String, error: AiError },
@@ -165,6 +168,7 @@ pub struct AppState {
     pub config: Mutex<AppConfig>,
     pub vault: Mutex<SecretVault>,
     pub cache: Mutex<IntensiveCache>,
+    pub model_catalog: Mutex<ModelCatalog>,
     pub active_streams: Mutex<HashMap<String, (StreamScope, CancellationToken)>>,
     pub pending_card_task: Mutex<Option<ResultCardInitPayload>>,
     pub ask_ai_session: Mutex<Option<AskAiSessionState>>,
@@ -222,6 +226,8 @@ impl AppState {
                 .expect("fallback sqlite db")
         });
 
+        let model_catalog = ModelCatalog::open(data_dir.join("models_catalog.json"));
+
         Self {
             data_dir,
             frames,
@@ -241,6 +247,7 @@ impl AppState {
             config: Mutex::new(config),
             vault: Mutex::new(vault),
             cache: Mutex::new(cache),
+            model_catalog: Mutex::new(model_catalog),
             active_streams: Mutex::new(HashMap::new()),
             pending_card_task: Mutex::new(None),
             ask_ai_session: Mutex::new(None),
@@ -454,14 +461,20 @@ impl AppState {
             binding.model.clone()
         };
 
-        let (temperature, max_tokens) = auto_model_params(&model, scenario);
+        let caps = self
+            .model_catalog
+            .lock()
+            .lookup(&provider.id, &provider.base_url, &model);
+        let temperature = resolve_temperature(&model, scenario, caps.as_ref());
+        let reasoning_param = resolve_reasoning_param(binding.reasoning_effort, caps.as_ref());
 
         Ok(AiEndpointConfig {
             base_url: provider.base_url.clone(),
             api_key,
             model,
             temperature,
-            max_tokens,
+            max_tokens: None,
+            reasoning_param,
             proxy: cfg.proxy,
             session_id: None,
         })

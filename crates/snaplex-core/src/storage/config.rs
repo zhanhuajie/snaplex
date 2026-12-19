@@ -19,6 +19,20 @@ pub struct ProviderConfig {
     pub key_ref: String,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    #[default]
+    Auto,
+    Off,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ModelBinding {
@@ -26,6 +40,7 @@ pub struct ModelBinding {
     pub model: String,
     pub temperature: f32,
     pub max_tokens: u32,
+    pub reasoning_effort: ReasoningEffort,
 }
 
 impl Default for ModelBinding {
@@ -35,6 +50,7 @@ impl Default for ModelBinding {
             model: String::new(),
             temperature: 0.2,
             max_tokens: 2048,
+            reasoning_effort: ReasoningEffort::Auto,
         }
     }
 }
@@ -56,24 +72,28 @@ impl Default for FeatureBindings {
                 model: String::new(),
                 temperature: 0.2,
                 max_tokens: 2048,
+                reasoning_effort: ReasoningEffort::Auto,
             },
             intensive: ModelBinding {
                 provider_id: String::new(),
                 model: String::new(),
                 temperature: 0.3,
                 max_tokens: 4096,
+                reasoning_effort: ReasoningEffort::Auto,
             },
             ask_ai: ModelBinding {
                 provider_id: String::new(),
                 model: String::new(),
                 temperature: 0.6,
                 max_tokens: 4096,
+                reasoning_effort: ReasoningEffort::Auto,
             },
             vlm: ModelBinding {
                 provider_id: String::new(),
                 model: String::new(),
                 temperature: 0.2,
                 max_tokens: 2048,
+                reasoning_effort: ReasoningEffort::Auto,
             },
         }
     }
@@ -574,24 +594,28 @@ mod tests {
                     model: "deepseek-chat".into(),
                     temperature: 0.2,
                     max_tokens: 2048,
+                    reasoning_effort: ReasoningEffort::Auto,
                 },
                 intensive: ModelBinding {
                     provider_id: "deepseek".into(),
                     model: "deepseek-chat".into(),
                     temperature: 0.3,
                     max_tokens: 4096,
+                    reasoning_effort: ReasoningEffort::Auto,
                 },
                 ask_ai: ModelBinding {
                     provider_id: "deepseek".into(),
                     model: "deepseek-chat".into(),
                     temperature: 0.5,
                     max_tokens: 4096,
+                    reasoning_effort: ReasoningEffort::Auto,
                 },
                 vlm: ModelBinding {
                     provider_id: "openai".into(),
                     model: "gpt-4o".into(),
                     temperature: 0.2,
                     max_tokens: 2048,
+                    reasoning_effort: ReasoningEffort::Auto,
                 },
             },
             ..AppConfig::default()

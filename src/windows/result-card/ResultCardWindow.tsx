@@ -63,6 +63,9 @@ export const ResultCardWindow: React.FC = () => {
 
   const [task, setTask] = useState<ResultCardInitPayload | null>(null);
   const [markdown, setMarkdown] = useState("");
+  const [reasoningText, setReasoningText] = useState("");
+  const [reasoningOpen, setReasoningOpen] = useState(false);
+  const [finishReason, setFinishReason] = useState<string | null>(null);
   const [streaming, setStreaming] = useState(false);
   const [modelId, setModelId] = useState<string | null>(null);
   const [resolvedMode, setResolvedMode] = useState<ResolvedIntensiveMode>("sentence");
@@ -101,6 +104,9 @@ export const ResultCardWindow: React.FC = () => {
 
       if (currentTask.kind === "screenshot_ocr_empty") {
         setMarkdown("");
+        setReasoningText("");
+        setReasoningOpen(false);
+        setFinishReason(null);
         setError(null);
         setStreaming(false);
         setModelId(null);
@@ -124,6 +130,9 @@ export const ResultCardWindow: React.FC = () => {
         !textOverride
       ) {
         setMarkdown("");
+        setReasoningText("");
+        setReasoningOpen(false);
+        setFinishReason(null);
         setError(null);
         setStreaming(false);
         setModelId(null);
@@ -135,6 +144,9 @@ export const ResultCardWindow: React.FC = () => {
       const reqId = crypto.randomUUID();
       activeRequestIdRef.current = reqId;
       setMarkdown("");
+      setReasoningText("");
+      setReasoningOpen(false);
+      setFinishReason(null);
       setError(null);
       setStreaming(true);
       setModelId(null);
@@ -150,6 +162,9 @@ export const ResultCardWindow: React.FC = () => {
             setFromCache(ev.fromCache);
             if (ev.resolvedMode) setResolvedMode(ev.resolvedMode);
             break;
+          case "reasoning_delta":
+            setReasoningText((prev) => prev + ev.delta);
+            break;
           case "delta":
             setMarkdown((prev) => prev + ev.delta);
             break;
@@ -157,6 +172,7 @@ export const ResultCardWindow: React.FC = () => {
             setMarkdown(ev.fullText);
             setFromCache(ev.fromCache);
             setElapsedMs(ev.elapsedMs);
+            setFinishReason(ev.finishReason ?? null);
             setStreaming(false);
             activeRequestIdRef.current = null;
             break;
@@ -411,7 +427,7 @@ export const ResultCardWindow: React.FC = () => {
             </Badge>
           )}
           {elapsedMs !== null && !streaming && (
-            <span className="pointer-events-none hidden shrink-0 font-mono text-xs text-muted-foreground sm:inline">
+            <span className="pointer-events-none shrink-0 font-mono text-xs text-muted-foreground">
               {elapsedMs} ms
             </span>
           )}
@@ -750,12 +766,91 @@ export const ResultCardWindow: React.FC = () => {
           </Alert>
         )}
 
+        {reasoningText.trim().length > 0 && (
+          <Collapsible
+            open={reasoningOpen}
+            onOpenChange={setReasoningOpen}
+            className="mb-3 rounded-lg border border-border bg-muted/25 px-3 py-1.5"
+          >
+            <CollapsibleTrigger asChild>
+              <button
+                type="button"
+                className="flex w-full cursor-pointer items-center gap-1.5 py-0.5 text-left text-xs text-muted-foreground hover:text-foreground"
+              >
+                {reasoningOpen ? (
+                  <ChevronDown className="size-3.5 shrink-0" />
+                ) : (
+                  <ChevronRight className="size-3.5 shrink-0" />
+                )}
+                {streaming && !displayBody && (
+                  <Loader2 className="size-3 shrink-0 animate-spin" />
+                )}
+                <span>
+                  {streaming && !displayBody
+                    ? "正在思考..."
+                    : `已思考（${reasoningText.trim().length} 字）`}
+                </span>
+              </button>
+            </CollapsibleTrigger>
+            <CollapsibleContent>
+              <div className="mt-1.5 mb-1 max-h-40 overflow-y-auto whitespace-pre-wrap rounded-md border border-border/60 bg-background/70 p-2.5 font-mono text-xs leading-relaxed text-muted-foreground select-text">
+                {reasoningText}
+              </div>
+            </CollapsibleContent>
+          </Collapsible>
+        )}
+
         {displayBody ? (
-          <MarkdownView content={displayBody} />
+          <>
+            <MarkdownView content={displayBody} />
+            {!streaming && finishReason === "length" && (
+              <Alert className="mt-3 border-amber-500/40 bg-amber-500/5">
+                <AlertTriangle className="size-4 text-amber-600 dark:text-amber-400" />
+                <AlertTitle>输出已达长度上限</AlertTitle>
+                <AlertDescription className="space-y-2.5">
+                  <p>
+                    当前内容可能未完整生成（未写入缓存）。建议重试，或在设置中降低该场景的「思考等级」。
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    {task && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() =>
+                          void runTaskStream(
+                            task,
+                            resolvedMode,
+                            true,
+                            activeTextOverride ?? undefined,
+                            longTextAccepted
+                          )
+                        }
+                      >
+                        <RefreshCw className="size-3.5" />
+                        <span>重试</span>
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() =>
+                        void invoke("open_settings_window", { section: "providers" })
+                      }
+                    >
+                      <Settings className="size-3.5" />
+                      <span>调整思考等级</span>
+                    </Button>
+                  </div>
+                </AlertDescription>
+              </Alert>
+            )}
+          </>
         ) : streaming ? (
           <div className="flex items-center gap-2 py-2 text-[13px] text-muted-foreground">
             <Loader2 className="size-3.5 animate-spin" />
-            <span>正在流式生成...</span>
+            <span>{reasoningText ? "模型正在思考..." : "正在流式生成..."}</span>
           </div>
         ) : null}
       </main>

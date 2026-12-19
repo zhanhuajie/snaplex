@@ -80,6 +80,8 @@ export const AskAiWindow: React.FC = () => {
   const [input, setInput] = useState("");
   const [streaming, setStreaming] = useState(false);
   const [streamDraft, setStreamDraft] = useState("");
+  const [reasoningDraft, setReasoningDraft] = useState("");
+  const [reasoningOpen, setReasoningOpen] = useState(false);
   const [modelId, setModelId] = useState<string | null>(null);
   const [error, setError] = useState<AiError | null>(null);
   const [quoteOpen, setQuoteOpen] = useState(false);
@@ -130,6 +132,8 @@ export const AskAiWindow: React.FC = () => {
         }
       }
       setStreamDraft("");
+      setReasoningDraft("");
+      setReasoningOpen(false);
       setStreaming(false);
       if (activeRequestIdRef.current === reqId) {
         activeRequestIdRef.current = null;
@@ -155,6 +159,8 @@ export const AskAiWindow: React.FC = () => {
         activeRequestIdRef.current = null;
         streamMetaRef.current = null;
         setStreamDraft("");
+        setReasoningDraft("");
+        setReasoningOpen(false);
         setStreaming(false);
         await invoke("cancel_ai_stream", { requestId: reqId }).catch(() => {});
         return;
@@ -208,6 +214,8 @@ export const AskAiWindow: React.FC = () => {
       }
       void cancelActiveStream(false);
       setStreamDraft("");
+      setReasoningDraft("");
+      setReasoningOpen(false);
       setError(null);
       setQuoteOpen(false);
       setEditingQuote(false);
@@ -290,6 +298,8 @@ export const AskAiWindow: React.FC = () => {
       setError(null);
       setClearedBackup(null);
       setStreamDraft("");
+      setReasoningDraft("");
+      setReasoningOpen(false);
       setStreaming(true);
       isNearBottomRef.current = true;
 
@@ -312,6 +322,9 @@ export const AskAiWindow: React.FC = () => {
           case "started":
             setModelId(ev.modelId);
             break;
+          case "reasoning_delta":
+            setReasoningDraft((prev) => prev + ev.delta);
+            break;
           case "delta":
             meta.acc += ev.delta;
             setStreamDraft(meta.acc);
@@ -332,9 +345,14 @@ export const AskAiWindow: React.FC = () => {
               void persistSession(merged);
             }
             setStreamDraft("");
+            setReasoningDraft("");
+            setReasoningOpen(false);
             setStreaming(false);
             activeRequestIdRef.current = null;
             streamMetaRef.current = null;
+            if (ev.finishReason === "length") {
+              showToast("回复已达长度上限，内容可能不完整", "warning");
+            }
             break;
           }
           case "error":
@@ -344,6 +362,8 @@ export const AskAiWindow: React.FC = () => {
               meta.committed = true;
               setStreaming(false);
               setStreamDraft("");
+              setReasoningDraft("");
+              setReasoningOpen(false);
               activeRequestIdRef.current = null;
               streamMetaRef.current = null;
               setError(ev.error);
@@ -366,13 +386,15 @@ export const AskAiWindow: React.FC = () => {
           meta.committed = true;
           setStreaming(false);
           setStreamDraft("");
+          setReasoningDraft("");
+          setReasoningOpen(false);
           activeRequestIdRef.current = null;
           streamMetaRef.current = null;
           setError({ kind: "network", message: String(e) });
         }
       }
     },
-    [commitInterruptedIfNeeded, persistSession, session, streaming]
+    [commitInterruptedIfNeeded, persistSession, session, showToast, streaming]
   );
 
   const handleRegenerateLast = () => {
@@ -406,6 +428,8 @@ export const AskAiWindow: React.FC = () => {
     setSession(cleared);
     persistSession(cleared);
     setStreamDraft("");
+    setReasoningDraft("");
+    setReasoningOpen(false);
     setError(null);
     if (prevTurns.length > 0) {
       setClearedBackup(prevTurns);
@@ -435,6 +459,8 @@ export const AskAiWindow: React.FC = () => {
         pinned: typeof actualPinned === "boolean" ? actualPinned : prev.pinned,
       }));
       setStreamDraft("");
+      setReasoningDraft("");
+      setReasoningOpen(false);
       setError(null);
       setQuoteOpen(false);
       setEditingQuote(false);
@@ -768,8 +794,34 @@ export const AskAiWindow: React.FC = () => {
             <div className="mr-3 rounded-lg border border-border bg-card p-3.5">
               <div className="mb-1.5 flex items-center gap-2 text-xs font-medium text-muted-foreground">
                 <Loader2 className="size-3.5 animate-spin" />
-                <span>AI 正在回复...</span>
+                <span>{!streamDraft && reasoningDraft ? "AI 正在思考..." : "AI 正在回复..."}</span>
               </div>
+              {reasoningDraft.trim().length > 0 && (
+                <Collapsible
+                  open={reasoningOpen}
+                  onOpenChange={setReasoningOpen}
+                  className="mb-2 rounded-md border border-border bg-muted/25 px-2.5 py-1"
+                >
+                  <CollapsibleTrigger asChild>
+                    <button
+                      type="button"
+                      className="flex w-full cursor-pointer items-center gap-1 text-left text-[11px] text-muted-foreground hover:text-foreground"
+                    >
+                      {reasoningOpen ? (
+                        <ChevronDown className="size-3 shrink-0" />
+                      ) : (
+                        <ChevronRight className="size-3 shrink-0" />
+                      )}
+                      <span>思考过程（{reasoningDraft.trim().length} 字）</span>
+                    </button>
+                  </CollapsibleTrigger>
+                  <CollapsibleContent>
+                    <div className="mt-1 mb-0.5 max-h-32 overflow-y-auto whitespace-pre-wrap rounded border border-border/60 bg-background/70 p-2 font-mono text-[11px] leading-relaxed text-muted-foreground select-text">
+                      {reasoningDraft}
+                    </div>
+                  </CollapsibleContent>
+                </Collapsible>
+              )}
               {streamDraft && <MarkdownView content={streamDraft} />}
             </div>
           )}
