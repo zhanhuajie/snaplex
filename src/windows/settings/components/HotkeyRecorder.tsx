@@ -128,32 +128,30 @@ export const HotkeyRecorder: React.FC<HotkeyRecorderProps> = ({
         {recording ? "按下组合键 (Esc 取消)..." : value || "未设置（点击录制）"}
       </Button>
 
-      {value && (
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-sm"
-          onClick={() => onChange("")}
-          title="清除此快捷键"
-          aria-label={`清除 ${label} 快捷键`}
-          className="text-muted-foreground hover:text-destructive"
-        >
-          <X className="size-3.5" />
-        </Button>
-      )}
-      {value !== defaultValue && (
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-sm"
-          onClick={() => onChange(defaultValue)}
-          title={`恢复默认 (${defaultValue})`}
-          aria-label={`恢复 ${label} 默认快捷键`}
-          className="text-muted-foreground hover:text-foreground"
-        >
-          <RotateCcw className="size-3.5" />
-        </Button>
-      )}
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon-sm"
+        disabled={value === defaultValue}
+        onClick={() => onChange(defaultValue)}
+        title={value === defaultValue ? "已是默认快捷键" : `恢复默认 (${defaultValue})`}
+        aria-label={`恢复 ${label} 默认快捷键`}
+        className="text-muted-foreground hover:text-foreground disabled:opacity-30"
+      >
+        <RotateCcw className="size-3.5" />
+      </Button>
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon-sm"
+        disabled={!value}
+        onClick={() => onChange("")}
+        title={value ? "清除此快捷键" : "未设置快捷键"}
+        aria-label={`清除 ${label} 快捷键`}
+        className="text-muted-foreground hover:text-destructive disabled:opacity-30"
+      >
+        <X className="size-3.5" />
+      </Button>
     </div>
   );
 };

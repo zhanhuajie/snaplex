@@ -27,7 +27,6 @@ import type {
 interface ProviderConfigModalProps {
   mode: "add" | "edit";
   initialProvider: ProviderConfig;
-  initialApiKeyDraft: string;
   hasStoredKey: boolean;
   proxy: ProxyConfig;
   presetModels: string[];
@@ -38,14 +37,13 @@ interface ProviderConfigModalProps {
     provider: ProviderConfig;
     apiKeyDraft: string;
     clearStoredKey: boolean;
-  }) => void;
-  onDelete?: (providerId: string) => void;
+  }) => void | Promise<void>;
+  onDelete?: (providerId: string) => void | Promise<void>;
 }
 
 export const ProviderConfigModal: React.FC<ProviderConfigModalProps> = ({
   mode,
   initialProvider,
-  initialApiKeyDraft,
   hasStoredKey,
   proxy,
   presetModels,
@@ -56,10 +54,11 @@ export const ProviderConfigModal: React.FC<ProviderConfigModalProps> = ({
   onDelete,
 }) => {
   const [draft, setDraft] = useState<ProviderConfig>({ ...initialProvider });
-  const [apiKeyDraft, setApiKeyDraft] = useState(initialApiKeyDraft);
+  const [apiKeyDraft, setApiKeyDraft] = useState("");
   const [clearStoredKey, setClearStoredKey] = useState(false);
   const [showApiKey, setShowApiKey] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
 
   const [remoteModels, setRemoteModels] = useState<RemoteModelInfo[]>(initialRemoteModels);
@@ -145,8 +144,9 @@ export const ProviderConfigModal: React.FC<ProviderConfigModalProps> = ({
     }
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     const trimmedName = draft.name.trim();
     const trimmedUrl = draft.baseUrl.trim();
     if (!trimmedName) {
@@ -158,15 +158,20 @@ export const ProviderConfigModal: React.FC<ProviderConfigModalProps> = ({
       return;
     }
     setValidationError(null);
-    onSave({
-      provider: {
-        ...draft,
-        name: trimmedName,
-        baseUrl: trimmedUrl,
-      },
-      apiKeyDraft: apiKeyDraft.trim(),
-      clearStoredKey,
-    });
+    setSubmitting(true);
+    try {
+      await onSave({
+        provider: {
+          ...draft,
+          name: trimmedName,
+          baseUrl: trimmedUrl,
+        },
+        apiKeyDraft: apiKeyDraft.trim(),
+        clearStoredKey,
+      });
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -320,7 +325,7 @@ export const ProviderConfigModal: React.FC<ProviderConfigModalProps> = ({
                 </div>
                 {clearStoredKey && (
                   <p className="text-xs text-amber-600 dark:text-amber-400">
-                    点击「保存配置」后将清除本机已保存的密钥。
+                    点击「确定」后将清除本机已保存的密钥。
                   </p>
                 )}
               </div>
@@ -437,8 +442,17 @@ export const ProviderConfigModal: React.FC<ProviderConfigModalProps> = ({
                       type="button"
                       variant="destructive"
                       size="sm"
+                      disabled={submitting}
                       className="h-6 px-2 text-xs"
-                      onClick={() => onDelete(draft.id)}
+                      onClick={async () => {
+                        if (submitting) return;
+                        setSubmitting(true);
+                        try {
+                          await onDelete(draft.id);
+                        } finally {
+                          setSubmitting(false);
+                        }
+                      }}
                     >
                       删除
                     </Button>
@@ -446,6 +460,7 @@ export const ProviderConfigModal: React.FC<ProviderConfigModalProps> = ({
                       type="button"
                       variant="ghost"
                       size="sm"
+                      disabled={submitting}
                       className="h-6 px-2 text-xs"
                       onClick={() => setConfirmDelete(false)}
                     >
@@ -457,6 +472,7 @@ export const ProviderConfigModal: React.FC<ProviderConfigModalProps> = ({
                     type="button"
                     variant="ghost"
                     size="sm"
+                    disabled={submitting}
                     onClick={() => setConfirmDelete(true)}
                     className="text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
                   >
@@ -467,10 +483,10 @@ export const ProviderConfigModal: React.FC<ProviderConfigModalProps> = ({
               )}
             </div>
             <div className="flex items-center gap-2">
-              <Button type="button" variant="outline" size="sm" onClick={onClose}>
+              <Button type="button" variant="outline" size="sm" disabled={submitting} onClick={onClose}>
                 取消
               </Button>
-              <Button type="submit" size="sm">
+              <Button type="submit" size="sm" disabled={submitting}>
                 {mode === "add" ? "确认添加" : "确定"}
               </Button>
             </div>

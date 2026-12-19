@@ -872,8 +872,18 @@ pub fn sync_system_theme(app: AppHandle) {
 }
 
 #[tauri::command]
-pub fn preview_settings_window_theme(app: AppHandle, theme: String) {
+pub fn preview_settings_window_theme(app: AppHandle, state: State<'_, AppState>, theme: String) {
     let dark = snaplex_core::storage::resolve_theme_is_dark(&theme);
+    if let Some(bar) = state.native_bar.lock().as_ref() {
+        bar.set_dark_mode(dark);
+    }
+    if let Some(toast) = state.native_toast.lock().as_ref() {
+        toast.set_dark_mode(dark);
+    }
+    #[cfg(windows)]
+    if let Some(ov) = state.native_overlay.lock().as_ref() {
+        ov.set_dark_mode(dark);
+    }
     if let Some(w) = app.get_webview_window("settings") {
         crate::state::apply_window_chrome(&w, dark, false);
     }

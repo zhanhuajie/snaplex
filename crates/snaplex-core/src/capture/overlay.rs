@@ -394,6 +394,7 @@ pub struct NativeOverlay {
     hwnd_raw: isize,
     pending: PendingOverlayFrame,
     visible: Arc<AtomicBool>,
+    dark_mode: Arc<AtomicBool>,
     thread_handle: Option<JoinHandle<()>>,
 }
 
@@ -401,6 +402,7 @@ pub struct NativeOverlay {
 struct OverlayWindowState {
     pending: PendingOverlayFrame,
     visible: Arc<AtomicBool>,
+    dark_mode: Arc<AtomicBool>,
     on_event: Arc<dyn Fn(OverlayEvent) + Send + Sync>,
     frame: Option<Arc<CapturedFrame>>,
     mode: OverlayMode,
@@ -444,8 +446,9 @@ impl OverlayWindowState {
         let pad_x = sc(6.0);
         let pad_y = sc(4.0);
         let gap_btn = sc(2.0);
+        let sep_gap = sc(9.0);
         let widths = [sc(68.0), sc(92.0), sc(68.0), sc(64.0)];
-        let bar_w = pad_x * 2 + widths.iter().sum::<i32>() + gap_btn * 3;
+        let bar_w = pad_x * 2 + widths.iter().sum::<i32>() + gap_btn * 2 + sep_gap;
         let bar_h = sc(38.0);
         let bar = compute_toolbar_rect(sel, bar_w, bar_h, (mx, my, mw, mh), sc(8.0));
         let mut buttons = [(0, 0, 0, 0); 4];
@@ -454,7 +457,7 @@ impl OverlayWindowState {
         let bot = bar.3 - pad_y;
         for (i, w) in widths.into_iter().enumerate() {
             buttons[i] = (x, top, x + w, bot);
-            x += w + gap_btn;
+            x += w + if i == 2 { sep_gap } else { gap_btn };
         }
         Some(ToolbarLayout {
             bar,
@@ -708,83 +711,15 @@ unsafe fn measure_text_width(dc: windows::Win32::Graphics::Gdi::HDC, font: windo
 }
 
 #[cfg(windows)]
-unsafe fn draw_toolbar_icon(
-    dc: windows::Win32::Graphics::Gdi::HDC,
-    idx: usize,
-    cx: i32,
-    cy: i32,
-    half: i32,
-    color: windows::Win32::Foundation::COLORREF,
-    stroke_w: i32,
-) {
-    use windows::Win32::Graphics::Gdi::{
-        CreatePen, DeleteObject, Ellipse, GetStockObject, LineTo, MoveToEx, Rectangle,
-        SelectObject, NULL_BRUSH, PS_SOLID,
-    };
-    let pen = CreatePen(PS_SOLID, stroke_w.max(1), color);
-    let old_pen = SelectObject(dc, pen.into());
-    let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    let s = half.max(4);
-    let d2 = (s / 3).max(1);
-    match idx {
-        // Copy: overlapping rectangles
-        0 => {
-            let _ = Rectangle(dc, cx - s, cy - s + d2, cx + s - d2, cy + s);
-            let _ = MoveToEx(dc, cx - s + d2 + 1, cy - s + d2, None);
-            let _ = LineTo(dc, cx - s + d2 + 1, cy - s);
-            let _ = LineTo(dc, cx + s, cy - s);
-            let _ = LineTo(dc, cx + s, cy + s - d2 - 1);
-            let _ = LineTo(dc, cx + s - d2, cy + s - d2 - 1);
-        }
-        // OCR: scan frame corners + center line
-        1 => {
-            let c = (s * 2) / 3;
-            let _ = MoveToEx(dc, cx - s, cy - s + c, None);
-            let _ = LineTo(dc, cx - s, cy - s);
-            let _ = LineTo(dc, cx - s + c, cy - s);
-            let _ = MoveToEx(dc, cx + s - c, cy - s, None);
-            let _ = LineTo(dc, cx + s, cy - s);
-            let _ = LineTo(dc, cx + s, cy - s + c);
-            let _ = MoveToEx(dc, cx - s, cy + s - c, None);
-            let _ = LineTo(dc, cx - s, cy + s);
-            let _ = LineTo(dc, cx - s + c, cy + s);
-            let _ = MoveToEx(dc, cx + s - c, cy + s, None);
-            let _ = LineTo(dc, cx + s, cy + s);
-            let _ = LineTo(dc, cx + s, cy + s - c);
-            let _ = MoveToEx(dc, cx - s + d2, cy, None);
-            let _ = LineTo(dc, cx + s - d2, cy);
-        }
-        // Translate: globe
-        2 => {
-            let _ = Ellipse(dc, cx - s, cy - s, cx + s, cy + s);
-            let _ = MoveToEx(dc, cx - s + 1, cy, None);
-            let _ = LineTo(dc, cx + s - 1, cy);
-            let _ = MoveToEx(dc, cx, cy - s + 1, None);
-            let _ = LineTo(dc, cx, cy + s - 1);
-        }
-        // Cancel: X mark
-        _ => {
-            let k = (s * 4) / 5;
-            let _ = MoveToEx(dc, cx - k, cy - k, None);
-            let _ = LineTo(dc, cx + k, cy + k);
-            let _ = MoveToEx(dc, cx + k, cy - k, None);
-            let _ = LineTo(dc, cx - k, cy + k);
-        }
-    }
-    SelectObject(dc, old_brush);
-    SelectObject(dc, old_pen);
-    let _ = DeleteObject(pen.into());
-}
-
-#[cfg(windows)]
 unsafe fn paint_overlay(hwnd: windows::Win32::Foundation::HWND, st: &OverlayWindowState) {
     use windows::Win32::Foundation::{COLORREF, RECT};
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, BitBlt, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
-        GetStockObject, LineTo, MoveToEx, Rectangle, RoundRect, SelectObject, SetBkMode,
-        SetStretchBltMode, SetTextColor, StretchBlt, COLORONCOLOR, DT_CENTER, DT_LEFT,
-        DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, NULL_BRUSH, PAINTSTRUCT, PS_SOLID, SRCCOPY,
-        TRANSPARENT,
+        ExtCreatePen, GetStockObject, LineTo, MoveToEx, Rectangle, RoundRect, SelectObject,
+        SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt, BACKGROUND_MODE, BS_SOLID,
+        COLORONCOLOR, DT_CENTER,
+        DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, LOGBRUSH, NULL_BRUSH, PAINTSTRUCT,
+        PS_ENDCAP_FLAT, PS_GEOMETRIC, PS_JOIN_MITER, PS_SOLID, PS_USERSTYLE, SRCCOPY, TRANSPARENT,
     };
 
     let mut ps = PAINTSTRUCT::default();
@@ -805,21 +740,55 @@ unsafe fn paint_overlay(hwnd: windows::Win32::Foundation::HWND, st: &OverlayWind
     // 1. Full dimmed virtual desktop backdrop
     let _ = BitBlt(back, 0, 0, fw, fh, Some(st.dim_dc), 0, 0, SRCCOPY);
 
-    // Accent & neutral palette (COLORREF = 0x00BBGGRR)
-    let sky_400 = COLORREF(0x00F8_BD38); // #38BDF8
-    let sky_600 = COLORREF(0x00C7_8402); // #0284C7
-    let sky_700 = COLORREF(0x00A1_6903); // #0369A1
-    let dark_bg = COLORREF(0x001E_140F); // #0F141E
-    let dark_hover = COLORREF(0x003B_291E); // #1E293B
-    let dark_press = COLORREF(0x004A_3528); // #28354A
-    let dark_border = COLORREF(0x0048_352B); // #2B3548
-    let danger = COLORREF(0x0026_26DC); // #DC2626
-    let danger_press = COLORREF(0x001C_1CB9); // #B91C1C
+    // shadcn/ui Neutral monochrome palette synced with window theme (COLORREF = 0x00BBGGRR)
+    let dark = st.dark_mode.load(Ordering::Acquire);
+    let (
+        surface_bg,
+        surface_border,
+        div_col,
+        hover_bg,
+        press_bg,
+        primary_bg,
+        primary_hover,
+        primary_press,
+        primary_fg,
+        text_fg,
+        muted_fg,
+    ) = if dark {
+        (
+            COLORREF(0x0014_1414), // #141414 popover/surface
+            COLORREF(0x002E_2E2E), // #2E2E2E border
+            COLORREF(0x0026_2626), // #262626 divider
+            COLORREF(0x0026_2626), // #262626 hover
+            COLORREF(0x0033_3333), // #333333 press
+            COLORREF(0x00FA_FAFA), // #FAFAFA primary
+            COLORREF(0x00E5_E5E5), // #E5E5E5 primary hover
+            COLORREF(0x00D4_D4D4), // #D4D4D4 primary press
+            COLORREF(0x0017_1717), // #171717 primary foreground
+            COLORREF(0x00FA_FAFA), // #FAFAFA foreground
+            COLORREF(0x00A3_A3A3), // #A3A3A3 muted foreground
+        )
+    } else {
+        (
+            COLORREF(0x00FF_FFFF), // #FFFFFF popover/surface
+            COLORREF(0x00E5_E5E5), // #E5E5E5 border
+            COLORREF(0x00E5_E5E5), // #E5E5E5 divider
+            COLORREF(0x00F5_F5F5), // #F5F5F5 hover
+            COLORREF(0x00E5_E5E5), // #E5E5E5 press
+            COLORREF(0x0017_1717), // #171717 primary
+            COLORREF(0x0026_2626), // #262626 primary hover
+            COLORREF(0x000A_0A0A), // #0A0A0A primary press
+            COLORREF(0x00FA_FAFA), // #FAFAFA primary foreground
+            COLORREF(0x000A_0A0A), // #0A0A0A foreground
+            COLORREF(0x0066_6666), // #666666 muted foreground
+        )
+    };
     let white = COLORREF(0x00FF_FFFF);
-    let text_light = COLORREF(0x00FC_FAF8); // #F8FAFC
-    let text_muted = COLORREF(0x00B8_A394); // #94A3B8
+    let near_black = COLORREF(0x000A_0A0A);
+    let handle_border = COLORREF(0x0017_1717);
+    let frame_inner = COLORREF(0x00FA_FAFA);
 
-    // 2. Selection cutout + crisp sky-blue frame + 8 handles + size pill + toolbar
+    // 2. Selection cutout + dual-contrast monochrome frame + 8 handles + size pill + toolbar
     if let Some(sel) = st.selection {
         let sx = sel.x;
         let sy = sel.y;
@@ -832,20 +801,39 @@ unsafe fn paint_overlay(hwnd: windows::Win32::Foundation::HWND, st: &OverlayWind
         let scale = st.scale_at(sx + sw / 2, sy + sh / 2);
         let sc = |v: f32| (v * scale).round() as i32;
 
-        // Selection border (2px sky-400)
-        let border_pen = CreatePen(PS_SOLID, sc(2.0).max(2), sky_400);
-        let old_p = SelectObject(back, border_pen.into());
+        // Neutral gray dashed selection border (#999999, DPI-scaled dash/gap)
+        let dash_gray = COLORREF(0x0099_9999);
+        let dash_len = sc(5.0).max(4) as u32;
+        let gap_len = sc(4.0).max(3) as u32;
+        let dash_pattern = [dash_len, gap_len];
+        let lb = LOGBRUSH {
+            lbStyle: BS_SOLID,
+            lbColor: dash_gray,
+            lbHatch: 0,
+        };
+        let prev_bk_mode = SetBkMode(back, TRANSPARENT);
         let old_b = SelectObject(back, GetStockObject(NULL_BRUSH));
+        let dash_pen = ExtCreatePen(
+            PS_GEOMETRIC | PS_USERSTYLE | PS_ENDCAP_FLAT | PS_JOIN_MITER,
+            sc(1.5).max(1) as u32,
+            &lb,
+            Some(&dash_pattern),
+        );
+        let old_p = SelectObject(back, dash_pen.into());
         let _ = Rectangle(back, sx, sy, sx + sw, sy + sh);
-        SelectObject(back, old_b);
         SelectObject(back, old_p);
-        let _ = DeleteObject(border_pen.into());
+        SelectObject(back, old_b);
+        if prev_bk_mode != 0 {
+            SetBkMode(back, BACKGROUND_MODE(prev_bk_mode as u32));
+        }
+        let _ = DeleteObject(dash_pen.into());
 
-        // 8 resize handles (white fill + sky-blue border) when selection is non-trivial
+        // 8 resize handles (rounded monochrome squares: white fill + #171717 border)
         if sw >= 16 && sh >= 16 {
-            let hs = sc(4.0).max(4);
+            let hs = sc(3.5).max(3);
+            let hr = sc(3.0).max(2);
             let h_brush = CreateSolidBrush(white);
-            let h_pen = CreatePen(PS_SOLID, sc(1.5).max(1), sky_600);
+            let h_pen = CreatePen(PS_SOLID, sc(1.5).max(1), handle_border);
             let ob = SelectObject(back, h_brush.into());
             let op = SelectObject(back, h_pen.into());
             let xm = sx + sw / 2;
@@ -861,7 +849,7 @@ unsafe fn paint_overlay(hwnd: windows::Win32::Foundation::HWND, st: &OverlayWind
                 (sx + sw, ym),
             ];
             for (hx, hy) in pts {
-                let _ = Rectangle(back, hx - hs, hy - hs, hx + hs, hy + hs);
+                let _ = RoundRect(back, hx - hs, hy - hs, hx + hs, hy + hs, hr, hr);
             }
             SelectObject(back, ob);
             SelectObject(back, op);
@@ -887,9 +875,9 @@ unsafe fn paint_overlay(hwnd: windows::Win32::Foundation::HWND, st: &OverlayWind
             (bx, by, bw, bh),
             &PillStyle {
                 radius: sc(6.0),
-                fill: dark_bg,
-                border: dark_border,
-                text_color: text_light,
+                fill: surface_bg,
+                border: surface_border,
+                text_color: text_fg,
                 font: badge_font,
             },
             &dim_text,
@@ -900,19 +888,35 @@ unsafe fn paint_overlay(hwnd: windows::Win32::Foundation::HWND, st: &OverlayWind
         if let Some(layout) = st.toolbar_layout() {
             let (bar, btns, t_scale) = (layout.bar, layout.buttons, layout.scale);
             let tsc = |v: f32| (v * t_scale).round() as i32;
-            let bar_brush = CreateSolidBrush(dark_bg);
-            let bar_pen = CreatePen(PS_SOLID, 1, dark_border);
+            let bar_brush = CreateSolidBrush(surface_bg);
+            let bar_pen = CreatePen(PS_SOLID, 1, surface_border);
             let ob = SelectObject(back, bar_brush.into());
             let op = SelectObject(back, bar_pen.into());
-            let _ = RoundRect(back, bar.0, bar.1, bar.2, bar.3, tsc(10.0), tsc(10.0));
+            let _ = RoundRect(back, bar.0, bar.1, bar.2, bar.3, tsc(9.0), tsc(9.0));
             SelectObject(back, ob);
             SelectObject(back, op);
             let _ = DeleteObject(bar_brush.into());
             let _ = DeleteObject(bar_pen.into());
 
+            // Subtle vertical divider between button 2 (翻译) and button 3 (取消)
+            let sep_x = (btns[2].2 + btns[3].0) / 2;
+            let sep_pen = CreatePen(PS_SOLID, 1, div_col);
+            let old_sp = SelectObject(back, sep_pen.into());
+            let _ = MoveToEx(back, sep_x, bar.1 + tsc(9.0), None);
+            let _ = LineTo(back, sep_x, bar.3 - tsc(9.0));
+            SelectObject(back, old_sp);
+            let _ = DeleteObject(sep_pen.into());
+
             let btn_font = create_ui_font(tsc(12.0), false);
             let old_f = SelectObject(back, btn_font.into());
             SetBkMode(back, TRANSPARENT);
+
+            let toolbar_icons = [
+                crate::action_bar::icons::UiIcon::Copy,
+                crate::action_bar::icons::UiIcon::ScanText,
+                crate::action_bar::icons::UiIcon::Globe,
+                crate::action_bar::icons::UiIcon::Close,
+            ];
 
             for (idx, (l, t, r, b)) in btns.into_iter().enumerate() {
                 let is_pressed = st.pressed_btn == Some(idx);
@@ -920,61 +924,63 @@ unsafe fn paint_overlay(hwnd: windows::Win32::Foundation::HWND, st: &OverlayWind
                 let fill = match idx {
                     0 => {
                         if is_pressed {
-                            sky_700
+                            primary_press
                         } else if is_hovered {
-                            sky_600
+                            primary_hover
                         } else {
-                            COLORREF(0x00B8_7804) // slight muted sky when idle
-                        }
-                    }
-                    3 => {
-                        if is_pressed {
-                            danger_press
-                        } else if is_hovered {
-                            danger
-                        } else {
-                            dark_bg
+                            primary_bg
                         }
                     }
                     _ => {
                         if is_pressed {
-                            dark_press
+                            press_bg
                         } else if is_hovered {
-                            dark_hover
+                            hover_bg
                         } else {
-                            dark_bg
+                            surface_bg
                         }
                     }
                 };
-                if fill != dark_bg {
+                if fill != surface_bg {
                     let fb = CreateSolidBrush(fill);
                     let fp = CreatePen(PS_SOLID, 1, fill);
                     let ob = SelectObject(back, fb.into());
                     let op = SelectObject(back, fp.into());
-                    let _ = RoundRect(back, l, t, r, b, tsc(7.0), tsc(7.0));
+                    let _ = RoundRect(back, l, t, r, b, tsc(6.0), tsc(6.0));
                     SelectObject(back, ob);
                     SelectObject(back, op);
                     let _ = DeleteObject(fb.into());
                     let _ = DeleteObject(fp.into());
                 }
 
-                let fg = if idx == 0 || (idx == 3 && (is_hovered || is_pressed)) {
-                    white
-                } else {
-                    text_light
+                let (icon_fg, label_fg) = match idx {
+                    0 => (primary_fg, primary_fg),
+                    3 => {
+                        if is_hovered || is_pressed {
+                            (text_fg, text_fg)
+                        } else {
+                            (muted_fg, muted_fg)
+                        }
+                    }
+                    _ => {
+                        if is_hovered || is_pressed {
+                            (text_fg, text_fg)
+                        } else {
+                            (muted_fg, text_fg)
+                        }
+                    }
                 };
-                let icon_x = l + tsc(16.0);
+                let icon_x = l + tsc(15.0);
                 let icon_y = (t + b) / 2;
-                draw_toolbar_icon(
+                crate::action_bar::icons::draw_ui_icon(
                     back,
-                    idx,
+                    toolbar_icons[idx],
                     icon_x,
                     icon_y,
-                    tsc(6.0),
-                    fg,
-                    tsc(1.4).max(1),
+                    tsc(14.0).max(12),
+                    icon_fg,
                 );
-                SetTextColor(back, fg);
+                SetTextColor(back, label_fg);
                 let mut label_w: Vec<u16> = TOOLBAR_LABELS[idx].encode_utf16().collect();
                 let mut rc = RECT {
                     left: l + tsc(26.0),
@@ -1016,9 +1022,9 @@ unsafe fn paint_overlay(hwnd: windows::Win32::Foundation::HWND, st: &OverlayWind
             (px, py, pw, ph),
             &PillStyle {
                 radius: sc(17.0),
-                fill: dark_bg,
-                border: dark_border,
-                text_color: text_light,
+                fill: surface_bg,
+                border: surface_border,
+                text_color: text_fg,
                 font: hint_font,
             },
             hint,
@@ -1041,8 +1047,8 @@ unsafe fn paint_overlay(hwnd: windows::Win32::Foundation::HWND, st: &OverlayWind
         let box_h = view_sz + footer_h;
         let (bx, by) = compute_magnifier_rect(cx, cy, box_w, box_h, (mx, my, mw, mh), sc(22.0));
 
-        let frame_bg = CreateSolidBrush(dark_bg);
-        let frame_pen = CreatePen(PS_SOLID, 1, dark_border);
+        let frame_bg = CreateSolidBrush(surface_bg);
+        let frame_pen = CreatePen(PS_SOLID, 1, surface_border);
         let ob = SelectObject(back, frame_bg.into());
         let op = SelectObject(back, frame_pen.into());
         let _ = RoundRect(back, bx, by, bx + box_w, by + box_h, sc(8.0), sc(8.0));
@@ -1071,17 +1077,26 @@ unsafe fn paint_overlay(hwnd: windows::Win32::Foundation::HWND, st: &OverlayWind
             SRCCOPY,
         );
 
-        // Crosshair aligned to center of magnifier viewport
+        // Dual-contrast monochrome crosshair aligned to center of magnifier viewport
         let mid_x = bx + view_sz / 2;
         let mid_y = by + view_sz / 2;
-        let ch_pen = CreatePen(PS_SOLID, 1, sky_400);
-        let op = SelectObject(back, ch_pen.into());
+        let ch_dark_pen = CreatePen(PS_SOLID, 3, near_black);
+        let op_d = SelectObject(back, ch_dark_pen.into());
         let _ = MoveToEx(back, bx + 2, mid_y, None);
         let _ = LineTo(back, bx + view_sz - 2, mid_y);
         let _ = MoveToEx(back, mid_x, by + 2, None);
         let _ = LineTo(back, mid_x, by + view_sz - 2);
-        SelectObject(back, op);
-        let _ = DeleteObject(ch_pen.into());
+        SelectObject(back, op_d);
+        let _ = DeleteObject(ch_dark_pen.into());
+
+        let ch_light_pen = CreatePen(PS_SOLID, 1, frame_inner);
+        let op_l = SelectObject(back, ch_light_pen.into());
+        let _ = MoveToEx(back, bx + 2, mid_y, None);
+        let _ = LineTo(back, bx + view_sz - 2, mid_y);
+        let _ = MoveToEx(back, mid_x, by + 2, None);
+        let _ = LineTo(back, mid_x, by + view_sz - 2);
+        SelectObject(back, op_l);
+        let _ = DeleteObject(ch_light_pen.into());
 
         // Read center pixel color from CapturedFrame BGRA
         let px_c = cx.clamp(0, fw - 1) as usize;
@@ -1104,7 +1119,7 @@ unsafe fn paint_overlay(hwnd: windows::Win32::Foundation::HWND, st: &OverlayWind
         let f_sub = create_ui_font(sc(10.0), false);
         SetBkMode(back, TRANSPARENT);
         let of = SelectObject(back, f_main.into());
-        SetTextColor(back, text_light);
+        SetTextColor(back, text_fg);
         let mut w1: Vec<u16> = line1.encode_utf16().collect();
         let mut rc1 = RECT {
             left: bx + sc(6.0),
@@ -1114,7 +1129,7 @@ unsafe fn paint_overlay(hwnd: windows::Win32::Foundation::HWND, st: &OverlayWind
         };
         let _ = DrawTextW(back, &mut w1, &mut rc1, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         SelectObject(back, f_sub.into());
-        SetTextColor(back, text_muted);
+        SetTextColor(back, muted_fg);
         let mut w2: Vec<u16> = line2.encode_utf16().collect();
         let mut rc2 = RECT {
             left: bx + sc(6.0),
@@ -1132,7 +1147,7 @@ unsafe fn paint_overlay(hwnd: windows::Win32::Foundation::HWND, st: &OverlayWind
         let sw_x = bx + sc(10.0);
         let sw_y = by + view_sz + sc(24.0);
         let sw_b = CreateSolidBrush(COLORREF((b as u32) << 16 | (g as u32) << 8 | r as u32));
-        let sw_p = CreatePen(PS_SOLID, 1, dark_border);
+        let sw_p = CreatePen(PS_SOLID, 1, surface_border);
         let ob = SelectObject(back, sw_b.into());
         let op = SelectObject(back, sw_p.into());
         let _ = Rectangle(back, sw_x, sw_y, sw_x + sw_sz, sw_y + sw_sz);
@@ -1262,9 +1277,13 @@ impl NativeOverlay {
 
         let pending = Arc::new(Mutex::new(None));
         let visible = Arc::new(AtomicBool::new(false));
+        let dark_mode = Arc::new(AtomicBool::new(
+            crate::storage::system_prefers_dark_theme(),
+        ));
         let on_event: Arc<dyn Fn(OverlayEvent) + Send + Sync> = Arc::new(on_event);
         let pending_bg = pending.clone();
         let visible_bg = visible.clone();
+        let dark_bg = dark_mode.clone();
         let (ready_tx, ready_rx) = mpsc::channel::<std::result::Result<isize, String>>();
 
         let thread_handle = thread::Builder::new()
@@ -1663,6 +1682,7 @@ impl NativeOverlay {
                 let state_ptr = Box::into_raw(Box::new(OverlayWindowState {
                     pending: pending_bg,
                     visible: visible_bg,
+                    dark_mode: dark_bg,
                     on_event,
                     frame: None,
                     mode: OverlayMode::Normal,
@@ -1725,8 +1745,20 @@ impl NativeOverlay {
             hwnd_raw,
             pending,
             visible,
+            dark_mode,
             thread_handle: Some(thread_handle),
         })
+    }
+
+    pub fn set_dark_mode(&self, dark: bool) {
+        self.dark_mode.store(dark, Ordering::SeqCst);
+        if self.visible.load(Ordering::Acquire) {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::Graphics::Gdi::InvalidateRect;
+            unsafe {
+                let _ = InvalidateRect(Some(HWND(self.hwnd_raw as *mut _)), None, false);
+            }
+        }
     }
 
     pub fn show(&self, frame: Arc<CapturedFrame>, mode: OverlayMode) {

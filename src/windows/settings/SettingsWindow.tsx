@@ -11,9 +11,6 @@ import {
   Camera,
   ChevronDown,
   ChevronRight,
-  Database,
-  FileText,
-  FolderOpen,
   Keyboard,
   Monitor,
   Moon,
@@ -21,7 +18,6 @@ import {
   Pencil,
   Plus,
   RotateCcw,
-  Save,
   ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
@@ -32,24 +28,14 @@ import {
 import { BrandLogo } from "@/components/BrandLogo";
 import { Toast } from "@/components/Toast";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import {
-  AlertDialog,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Card,
   CardContent,
-  CardDescription,
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
-import { Checkbox } from "@/components/ui/checkbox";
 import {
   Collapsible,
   CollapsibleContent,
@@ -65,7 +51,6 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import {
   Select,
   SelectContent,
@@ -91,7 +76,6 @@ import type {
   DisplayInfo,
   HotkeyConfig,
   HotkeyConflict,
-  LogInfo,
   ModelBinding,
   ProcessMemoryStats,
   ProviderConfig,
@@ -124,17 +108,49 @@ const DEFAULT_HOTKEYS: HotkeyConfig = {
   restoreAskAi: "Ctrl+Alt+I",
 };
 
+const SEARCH_ENGINES = [
+  { label: "Google", url: "https://www.google.com/search?q={query}" },
+  { label: "Bing", url: "https://www.bing.com/search?q={query}" },
+  { label: "百度", url: "https://www.baidu.com/s?wd={query}" },
+  { label: "DuckDuckGo", url: "https://duckduckgo.com/?q={query}" },
+] as const;
+
+interface SettingRowProps {
+  title: React.ReactNode;
+  description?: React.ReactNode;
+  htmlFor?: string;
+  children: React.ReactNode;
+}
+
+const SettingRow: React.FC<SettingRowProps> = ({
+  title,
+  description,
+  htmlFor,
+  children,
+}) => (
+  <div className="flex flex-col gap-2.5 rounded-lg border border-border bg-muted/25 px-4 py-3 @md:flex-row @md:items-center @md:justify-between">
+    <div className="min-w-0">
+      {htmlFor ? (
+        <Label htmlFor={htmlFor} className="cursor-pointer text-sm font-medium text-foreground">
+          {title}
+        </Label>
+      ) : (
+        <div className="text-sm font-medium text-foreground">{title}</div>
+      )}
+      {description && <div className="mt-0.5 text-xs text-muted-foreground">{description}</div>}
+    </div>
+    <div className="flex shrink-0 items-center">{children}</div>
+  </div>
+);
+
 export const SettingsWindow: React.FC = () => {
   const initialSection = (new URLSearchParams(window.location.search).get("section") ||
     "providers") as SectionId;
 
   const [activeSection, setActiveSection] = useState<SectionId>(initialSection);
   const [config, setConfig] = useState<AppConfig | null>(null);
-  const [savedSnapshot, setSavedSnapshot] = useState<string>("");
   const [presets, setPresets] = useState<ProviderPreset[]>([]);
   const [configuredKeyIds, setConfiguredKeyIds] = useState<string[]>([]);
-  const [apiKeyDrafts, setApiKeyDrafts] = useState<Record<string, string>>({});
-  const [pendingDeletedKeyIds, setPendingDeletedKeyIds] = useState<string[]>([]);
   const [providerModal, setProviderModal] = useState<{
     mode: "add" | "edit";
     provider: ProviderConfig;
@@ -142,62 +158,40 @@ export const SettingsWindow: React.FC = () => {
   const [remoteModelsByProvider, setRemoteModelsByProvider] = useState<
     Record<string, RemoteModelInfo[]>
   >({});
-  const [saving, setSaving] = useState(false);
   const [hotkeyConflicts, setHotkeyConflicts] = useState<HotkeyConflict[]>([]);
 
   const [newBlacklistApp, setNewBlacklistApp] = useState("");
   const [recentApps, setRecentApps] = useState<string[]>([]);
-  const [builtinBlacklist, setBuiltinBlacklist] = useState<string[]>([]);
   const [isAdmin, setIsAdmin] = useState(false);
   const [cacheStats, setCacheStats] = useState<CacheStats | null>(null);
 
-  // Diagnostics & logs (collapsed by default)
+  // Diagnostics (collapsed by default)
   const [diagOpen, setDiagOpen] = useState(false);
-  const [logsOpen, setLogsOpen] = useState(false);
-  const [logInfo, setLogInfo] = useState<LogInfo | null>(null);
   const [displays, setDisplays] = useState<DisplayInfo[]>([]);
   const [memory, setMemory] = useState<ProcessMemoryStats | null>(null);
   const [selPaused, setSelPaused] = useState(false);
   const [selections, setSelections] = useState<SelectionEvent[]>([]);
   const [selectionTraces, setSelectionTraces] = useState<SelectionTrace[]>([]);
 
-  // Unsaved-changes close guard modal
-  const [closePromptOpen, setClosePromptOpen] = useState(false);
+  const latestConfigRef = useRef<AppConfig | null>(null);
+  const queuedConfigRef = useRef<AppConfig | null>(null);
+  const saveInFlightRef = useRef<Promise<boolean> | null>(null);
+  const debounceTimerRef = useRef<number | null>(null);
+  const lastSavedHotkeysRef = useRef<string>("");
 
   const { toast, showToast } = useToast(3000);
   useTheme(config?.general.theme);
 
-  const hasUnsavedKeyDrafts = useMemo(
-    () => Object.values(apiKeyDrafts).some((v) => v.trim().length > 0),
-    [apiKeyDrafts]
-  );
-
-  const isDirty = useMemo(() => {
-    if (!config) return false;
-    return (
-      JSON.stringify(config) !== savedSnapshot ||
-      hasUnsavedKeyDrafts ||
-      pendingDeletedKeyIds.length > 0
-    );
-  }, [config, savedSnapshot, hasUnsavedKeyDrafts, pendingDeletedKeyIds.length]);
-
-  const isDirtyRef = useRef(false);
-  isDirtyRef.current = isDirty;
-
   const hasUsableProvider = useMemo(() => {
     if (!config) return true;
     return config.providers.some(
-      (p) =>
-        p.enabled &&
-        (!p.requiresApiKey ||
-          (configuredKeyIds.includes(p.id) && !pendingDeletedKeyIds.includes(p.id)) ||
-          Boolean(apiKeyDrafts[p.id]?.trim()))
+      (p) => p.enabled && (!p.requiresApiKey || configuredKeyIds.includes(p.id))
     );
-  }, [config, configuredKeyIds, pendingDeletedKeyIds, apiKeyDrafts]);
+  }, [config, configuredKeyIds]);
 
   const loadAll = useCallback(async () => {
     try {
-      const [cfg, keyIds, presetList, conflicts, paused, stats, recent, builtin, runningAsAdmin] =
+      const [cfg, keyIds, presetList, conflicts, paused, stats, recent, runningAsAdmin] =
         await Promise.all([
           invoke<AppConfig>("get_app_config"),
           invoke<string[]>("get_configured_api_key_ids"),
@@ -206,23 +200,86 @@ export const SettingsWindow: React.FC = () => {
           invoke<boolean>("get_selection_paused"),
           invoke<CacheStats>("get_cache_stats"),
           invoke<string[]>("get_recent_source_apps"),
-          invoke<string[]>("get_builtin_blacklist"),
           invoke<boolean>("is_running_as_admin"),
         ]);
+      latestConfigRef.current = cfg;
+      lastSavedHotkeysRef.current = JSON.stringify(cfg.hotkeys);
       setConfig(cfg);
-      setSavedSnapshot(JSON.stringify(cfg));
       setConfiguredKeyIds(keyIds);
       setPresets(presetList);
       setHotkeyConflicts(conflicts);
       setSelPaused(paused);
       setCacheStats(stats);
       setRecentApps(recent);
-      setBuiltinBlacklist(builtin);
       setIsAdmin(runningAsAdmin);
     } catch (e) {
       showToast(`加载配置失败：${String(e)}`, "error");
     }
   }, [showToast]);
+
+  const flushSaveQueue = useCallback((): Promise<boolean> => {
+    if (saveInFlightRef.current) {
+      return saveInFlightRef.current;
+    }
+
+    const run = (async (): Promise<boolean> => {
+      let ok = true;
+      while (queuedConfigRef.current !== null) {
+        const target = queuedConfigRef.current;
+        queuedConfigRef.current = null;
+        try {
+          const res = await invoke<SaveConfigResult>("save_app_config", { config: target });
+          const hotkeysChanged = JSON.stringify(target.hotkeys) !== lastSavedHotkeysRef.current;
+          lastSavedHotkeysRef.current = JSON.stringify(res.config.hotkeys);
+          setHotkeyConflicts(res.hotkeyConflicts);
+          applyThemePreference(res.config.general.theme, true);
+          if (latestConfigRef.current === target) {
+            latestConfigRef.current = res.config;
+            setConfig(res.config);
+          }
+          if (hotkeysChanged && res.hotkeyConflicts.length > 0) {
+            showToast("存在快捷键冲突，请检查快捷键配置", "warning");
+          }
+        } catch (e) {
+          ok = false;
+          showToast(`保存失败：${String(e)}`, "error");
+        }
+      }
+      return ok;
+    })();
+
+    saveInFlightRef.current = run.finally(() => {
+      saveInFlightRef.current = null;
+    });
+    return saveInFlightRef.current;
+  }, [showToast]);
+
+  const updateConfig = useCallback(
+    (next: AppConfig, options?: { debounceMs?: number }): Promise<boolean> => {
+      latestConfigRef.current = next;
+      setConfig(next);
+
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+
+      if (options?.debounceMs) {
+        debounceTimerRef.current = window.setTimeout(() => {
+          debounceTimerRef.current = null;
+          if (latestConfigRef.current) {
+            queuedConfigRef.current = latestConfigRef.current;
+            void flushSaveQueue();
+          }
+        }, options.debounceMs);
+        return Promise.resolve(true);
+      }
+
+      queuedConfigRef.current = next;
+      return flushSaveQueue();
+    },
+    [flushSaveQueue]
+  );
 
   useEffect(() => {
     void loadAll();
@@ -248,13 +305,30 @@ export const SettingsWindow: React.FC = () => {
     });
 
     const unlistenClose = getCurrentWindow().onCloseRequested((event) => {
-      if (isDirtyRef.current) {
+      if (
+        debounceTimerRef.current !== null ||
+        queuedConfigRef.current !== null ||
+        saveInFlightRef.current !== null
+      ) {
         event.preventDefault();
-        setClosePromptOpen(true);
+        if (debounceTimerRef.current !== null) {
+          window.clearTimeout(debounceTimerRef.current);
+          debounceTimerRef.current = null;
+          if (latestConfigRef.current) {
+            queuedConfigRef.current = latestConfigRef.current;
+          }
+        }
+        void flushSaveQueue().finally(() => {
+          void getCurrentWindow().destroy();
+        });
       }
     });
 
     return () => {
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
       void unlistenSel.then((fn) => fn());
       void unlistenTrace.then((fn) => fn());
       void unlistenToast.then((fn) => fn());
@@ -263,7 +337,7 @@ export const SettingsWindow: React.FC = () => {
       void unlistenConflicts.then((fn) => fn());
       void unlistenClose.then((fn) => fn());
     };
-  }, [loadAll, showToast]);
+  }, [loadAll, showToast, flushSaveQueue]);
 
   // Only poll diagnostics when expanded
   useEffect(() => {
@@ -278,85 +352,6 @@ export const SettingsWindow: React.FC = () => {
     const timer = window.setInterval(refreshDiag, 3000);
     return () => window.clearInterval(timer);
   }, [diagOpen]);
-
-  const handleSaveConfig = useCallback(
-    async (nextConfig?: AppConfig): Promise<boolean> => {
-      const target = nextConfig ?? config;
-      if (!target) return false;
-      setSaving(true);
-      try {
-        const pendingKeys = Object.entries(apiKeyDrafts).filter(
-          ([, val]) => val.trim().length > 0
-        );
-        for (const [providerId, keyVal] of pendingKeys) {
-          await invoke("set_provider_api_key", {
-            providerId,
-            apiKey: keyVal.trim(),
-          });
-        }
-        if (pendingKeys.length > 0) {
-          setApiKeyDrafts({});
-        }
-
-        const res = await invoke<SaveConfigResult>("save_app_config", { config: target });
-        if (pendingDeletedKeyIds.length > 0) {
-          for (const deletedId of pendingDeletedKeyIds) {
-            await invoke("delete_provider_api_key", { providerId: deletedId }).catch(() => {});
-          }
-          setPendingDeletedKeyIds([]);
-        }
-        const ids = await invoke<string[]>("get_configured_api_key_ids");
-        setConfig(res.config);
-        setSavedSnapshot(JSON.stringify(res.config));
-        applyThemePreference(res.config.general.theme, true);
-        setConfiguredKeyIds(ids);
-        setHotkeyConflicts(res.hotkeyConflicts);
-
-        if (res.hotkeyConflicts.length > 0) {
-          showToast("配置已保存，但存在快捷键冲突，请前往快捷键页检查", "warning");
-        } else if (pendingKeys.length > 0) {
-          showToast("配置与 API Key 已通过 DPAPI 加密保存并生效", "success");
-        } else {
-          showToast("配置已保存并生效", "success");
-        }
-        return true;
-      } catch (e) {
-        showToast(`保存失败：${String(e)}`, "error");
-        return false;
-      } finally {
-        setSaving(false);
-      }
-    },
-    [apiKeyDrafts, config, pendingDeletedKeyIds, showToast]
-  );
-
-  // Global Ctrl+S shortcut
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "s") {
-        e.preventDefault();
-        if (isDirtyRef.current && !saving) {
-          void handleSaveConfig();
-        }
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleSaveConfig, saving]);
-
-  const handleDiscardChanges = () => {
-    if (!savedSnapshot) return;
-    try {
-      const parsed = JSON.parse(savedSnapshot) as AppConfig;
-      setConfig(parsed);
-      setApiKeyDrafts({});
-      setPendingDeletedKeyIds([]);
-      applyThemePreference(parsed.general.theme, true);
-      showToast("已放弃未保存的更改", "warning");
-    } catch {
-      void loadAll();
-    }
-  };
 
   const openAddPresetModal = (preset: ProviderPreset) => {
     if (!config) return;
@@ -403,7 +398,7 @@ export const SettingsWindow: React.FC = () => {
     });
   };
 
-  const handleSaveProviderModal = ({
+  const handleSaveProviderModal = async ({
     provider,
     apiKeyDraft,
     clearStoredKey,
@@ -414,6 +409,21 @@ export const SettingsWindow: React.FC = () => {
   }) => {
     if (!config || !providerModal) return;
 
+    try {
+      if (apiKeyDraft) {
+        await invoke("set_provider_api_key", {
+          providerId: provider.id,
+          apiKey: apiKeyDraft,
+        });
+      } else if (clearStoredKey && configuredKeyIds.includes(provider.id)) {
+        await invoke("delete_provider_api_key", { providerId: provider.id });
+      }
+    } catch (e) {
+      showToast(`保存 API Key 失败：${String(e)}`, "error");
+      return;
+    }
+
+    let nextConfig: AppConfig;
     if (providerModal.mode === "add") {
       const nextProviders = [...config.providers, provider];
       const firstModel = provider.models[0] ?? "";
@@ -430,7 +440,7 @@ export const SettingsWindow: React.FC = () => {
       );
       const nextVlm = fillIfEmpty(config.bindings.vlm, true);
 
-      setConfig({
+      nextConfig = {
         ...config,
         providers: nextProviders,
         bindings: {
@@ -439,42 +449,33 @@ export const SettingsWindow: React.FC = () => {
           intensive: { ...nextAskAi },
           vlm: nextVlm,
         },
-      });
-      if (apiKeyDraft) {
-        setApiKeyDrafts((prev) => ({ ...prev, [provider.id]: apiKeyDraft }));
-      }
-      setPendingDeletedKeyIds((prev) => prev.filter((id) => id !== provider.id));
-      showToast(`已添加供应商「${provider.name}」（保存后生效）`, "success");
+      };
     } else {
-      setConfig({
+      nextConfig = {
         ...config,
         providers: config.providers.map((p) => (p.id === provider.id ? provider : p)),
-      });
-      if (apiKeyDraft) {
-        setApiKeyDrafts((prev) => ({ ...prev, [provider.id]: apiKeyDraft }));
-        setPendingDeletedKeyIds((prev) => prev.filter((id) => id !== provider.id));
-      } else if (clearStoredKey) {
-        setApiKeyDrafts((prev) => {
-          if (!(provider.id in prev)) return prev;
-          const next = { ...prev };
-          delete next[provider.id];
-          return next;
-        });
-        if (configuredKeyIds.includes(provider.id)) {
-          setPendingDeletedKeyIds((prev) =>
-            prev.includes(provider.id) ? prev : [...prev, provider.id]
-          );
-        }
-      }
-      showToast(`已更新供应商「${provider.name}」（保存后生效）`, "info");
+      };
     }
 
+    const ok = await updateConfig(nextConfig);
+    if (!ok) return;
+
+    const ids = await invoke<string[]>("get_configured_api_key_ids").catch(() => configuredKeyIds);
+    setConfiguredKeyIds(ids);
     setProviderModal(null);
+    if (providerModal.mode === "add") {
+      showToast(`已添加供应商「${provider.name}」`, "success");
+    } else {
+      showToast(`已更新供应商「${provider.name}」`, "info");
+    }
   };
 
-  const handleDeleteProviderFromModal = (id: string) => {
+  const handleDeleteProviderFromModal = async (id: string) => {
     if (!config) return;
     const target = config.providers.find((p) => p.id === id);
+    if (configuredKeyIds.includes(id)) {
+      await invoke("delete_provider_api_key", { providerId: id }).catch(() => {});
+    }
     const remaining = config.providers.filter((p) => p.id !== id);
     const fallbackEnabled = remaining.find((p) => p.enabled);
     const fallbackVision = remaining.find((p) => p.enabled && p.supportsVision);
@@ -493,7 +494,7 @@ export const SettingsWindow: React.FC = () => {
     );
     const nextVlm = fixBinding(config.bindings.vlm, fallbackVision);
 
-    setConfig({
+    const nextConfig: AppConfig = {
       ...config,
       providers: remaining,
       bindings: {
@@ -502,16 +503,15 @@ export const SettingsWindow: React.FC = () => {
         intensive: { ...nextAskAi },
         vlm: nextVlm,
       },
-    });
-    setApiKeyDrafts((prev) => {
-      if (!(id in prev)) return prev;
-      const next = { ...prev };
-      delete next[id];
-      return next;
-    });
-    if (configuredKeyIds.includes(id)) {
-      setPendingDeletedKeyIds((prev) => (prev.includes(id) ? prev : [...prev, id]));
-    }
+    };
+
+    const ok = await updateConfig(nextConfig);
+    if (!ok) return;
+
+    const ids = await invoke<string[]>("get_configured_api_key_ids").catch(() =>
+      configuredKeyIds.filter((x) => x !== id)
+    );
+    setConfiguredKeyIds(ids);
     setRemoteModelsByProvider((prev) => {
       if (!(id in prev)) return prev;
       const next = { ...prev };
@@ -519,7 +519,7 @@ export const SettingsWindow: React.FC = () => {
       return next;
     });
     setProviderModal(null);
-    showToast(`已移除供应商「${target?.name ?? id}」（保存后生效）`, "warning");
+    showToast(`已移除供应商「${target?.name ?? id}」`, "warning");
   };
 
   const handleRemoteModelsFetched = useCallback(
@@ -548,7 +548,7 @@ export const SettingsWindow: React.FC = () => {
       setNewBlacklistApp("");
       return;
     }
-    setConfig({
+    void updateConfig({
       ...config,
       selection: {
         ...config.selection,
@@ -562,24 +562,20 @@ export const SettingsWindow: React.FC = () => {
     if (!config) return;
     try {
       const defaults = await invoke<QuickPrompt[]>("get_default_quick_prompts");
-      setConfig({ ...config, quickPrompts: defaults });
-      showToast("已恢复默认快捷预设（保存后生效）", "info");
+      const ok = await updateConfig({ ...config, quickPrompts: defaults });
+      if (ok) {
+        showToast("已恢复默认快捷预设", "info");
+      }
     } catch (e) {
       showToast(`恢复失败：${String(e)}`, "error");
     }
   };
 
-  const handleLoadLogs = async () => {
-    try {
-      const info = await invoke<LogInfo>("get_recent_logs", { maxLines: 180 });
-      setLogInfo(info);
-      setLogsOpen(true);
-    } catch (e) {
-      showToast(`读取日志失败：${String(e)}`, "error");
-    }
-  };
-
   const formatMb = (bytes: number) => (bytes / (1024 * 1024)).toFixed(1);
+  const formatCacheSize = (bytes: number) =>
+    bytes < 1024 * 1024
+      ? `${(bytes / 1024).toFixed(1)} KB`
+      : `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 
   if (!config) {
     return (
@@ -641,31 +637,11 @@ export const SettingsWindow: React.FC = () => {
             );
           })}
         </nav>
-
-        <div className="mt-3 space-y-2.5">
-          <Separator />
-          {isDirty && (
-            <div className="flex items-center gap-1.5 px-1 text-xs font-medium text-muted-foreground">
-              <span className="size-1.5 rounded-full bg-amber-500" />
-              <span>存在未保存更改</span>
-            </div>
-          )}
-          <Button
-            type="button"
-            size="sm"
-            disabled={saving || !isDirty}
-            onClick={() => void handleSaveConfig()}
-            className="w-full"
-          >
-            <Save className="size-3.5" />
-            <span>{saving ? "保存中..." : "保存配置"}</span>
-          </Button>
-        </div>
       </aside>
 
       {/* Main Content Area */}
       <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden bg-background">
-        <main className="@container flex-1 min-w-0 overflow-y-auto px-8 py-6 pb-20">
+        <main className="@container flex-1 min-w-0 overflow-y-auto px-8 py-6">
           {/* ===================== SECTION: PROVIDERS ===================== */}
           {activeSection === "providers" && (
             <div className="space-y-6">
@@ -674,20 +650,15 @@ export const SettingsWindow: React.FC = () => {
                   <Sparkles className="size-4" />
                   <AlertTitle>欢迎使用 Snaplex — 3 步完成 BYOK AI 配置</AlertTitle>
                   <AlertDescription>
-                    1. 点击右上角「添加供应商」选择主流供应商或自定义网关 → 2. 填写 API Key 并点击「拉取模型」勾选可用模型 → 3. 在下方绑定场景模型并点击「保存配置」。
+                    1. 点击右上角「添加供应商」选择主流供应商或自定义网关 → 2. 填写 API Key 并点击「拉取模型」勾选可用模型 → 3. 在下方绑定场景模型即可使用。
                   </AlertDescription>
                 </Alert>
               )}
 
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h1 className="text-lg font-semibold tracking-tight text-foreground">
-                    AI 供应商与模型绑定
-                  </h1>
-                  <p className="mt-0.5 text-sm text-muted-foreground">
-                    API Key 仅使用 Windows DPAPI 加密存放在本机，绝不以明文写入配置文件。
-                  </p>
-                </div>
+                <h1 className="text-lg font-semibold tracking-tight text-foreground">
+                  AI 供应商与模型绑定
+                </h1>
 
                 <DropdownMenu>
                   <DropdownMenuTrigger asChild>
@@ -745,10 +716,7 @@ export const SettingsWindow: React.FC = () => {
                   </div>
                 ) : (
                   config.providers.map((p) => {
-                    const hasStoredKey =
-                      configuredKeyIds.includes(p.id) && !pendingDeletedKeyIds.includes(p.id);
-                    const hasKeyDraft = Boolean(apiKeyDrafts[p.id]?.trim());
-                    const hasKey = hasStoredKey || hasKeyDraft;
+                    const hasKey = configuredKeyIds.includes(p.id);
 
                     return (
                       <Card
@@ -763,12 +731,6 @@ export const SettingsWindow: React.FC = () => {
                             <span className="truncate text-sm font-medium text-foreground">
                               {p.name}
                             </span>
-                            {hasKeyDraft && (
-                              <span
-                                title="有未保存的 API Key 草稿"
-                                className="size-1.5 shrink-0 rounded-full bg-amber-500"
-                              />
-                            )}
                             <Badge
                               variant={
                                 !p.enabled
@@ -831,14 +793,9 @@ export const SettingsWindow: React.FC = () => {
               {/* Scenario Model Bindings */}
               <Card className="gap-4 py-5">
                 <CardHeader className="px-5">
-                  <div className="flex flex-wrap items-baseline justify-between gap-2">
-                    <CardTitle className="text-sm">场景模型绑定</CardTitle>
-                    <CardDescription className="text-xs">
-                      温度与输出长度将根据所选模型和场景自动优化配置。
-                    </CardDescription>
-                  </div>
+                  <CardTitle className="text-sm">场景模型绑定</CardTitle>
                 </CardHeader>
-                <CardContent className="grid grid-cols-1 gap-3 px-5 @lg:grid-cols-3">
+                <CardContent className="space-y-3 px-5">
                   {(
                     [
                       {
@@ -896,7 +853,7 @@ export const SettingsWindow: React.FC = () => {
                         }
                       }
                       if (key === "fast") {
-                        setConfig({
+                        void updateConfig({
                           ...config,
                           bindings: {
                             ...config.bindings,
@@ -913,7 +870,7 @@ export const SettingsWindow: React.FC = () => {
                           providerId: nextProviderId,
                           model: nextModel,
                         };
-                        setConfig({
+                        void updateConfig({
                           ...config,
                           bindings: {
                             ...config.bindings,
@@ -922,7 +879,7 @@ export const SettingsWindow: React.FC = () => {
                           },
                         });
                       } else {
-                        setConfig({
+                        void updateConfig({
                           ...config,
                           bindings: {
                             ...config.bindings,
@@ -937,19 +894,27 @@ export const SettingsWindow: React.FC = () => {
                     };
 
                     return (
-                      <div
+                      <SettingRow
                         key={key}
-                        className="space-y-2.5 rounded-lg border border-border bg-muted/25 p-3.5"
+                        title={title}
+                        description={
+                          <>
+                            <div>{desc}</div>
+                            {eligibleProviders.length === 0 && (
+                              <div className="mt-1">
+                                {visionOnly
+                                  ? "请先添加支持视觉（VLM）的供应商并勾选模型"
+                                  : "请先在上方添加供应商并勾选模型"}
+                              </div>
+                            )}
+                          </>
+                        }
                       >
-                        <div>
-                          <div className="text-sm font-medium text-foreground">{title}</div>
-                          <div className="mt-0.5 text-xs text-muted-foreground">{desc}</div>
-                        </div>
                         <Select value={selectValue} onValueChange={handleBindingChange}>
                           <SelectTrigger
                             size="sm"
                             aria-label={`${title} 绑定模型`}
-                            className="w-full font-mono text-xs"
+                            className="w-full shrink-0 font-mono text-xs @md:w-64"
                           >
                             <SelectValue placeholder="未选择模型" />
                           </SelectTrigger>
@@ -978,14 +943,7 @@ export const SettingsWindow: React.FC = () => {
                             ))}
                           </SelectContent>
                         </Select>
-                        {eligibleProviders.length === 0 && (
-                          <div className="text-xs text-muted-foreground">
-                            {visionOnly
-                              ? "请先添加支持视觉（VLM）的供应商并勾选模型"
-                              : "请先在上方添加供应商并勾选模型"}
-                          </div>
-                        )}
-                      </div>
+                      </SettingRow>
                     );
                   })}
                 </CardContent>
@@ -997,16 +955,14 @@ export const SettingsWindow: React.FC = () => {
                   <Label htmlFor="system-proxy-switch" className="cursor-pointer text-sm font-semibold">
                     网络代理
                   </Label>
-                  <p className="text-xs text-muted-foreground">
-                    使用系统代理（自动跟随 Windows 系统代理设置，关闭后将直连网络）
-                  </p>
+                  <p className="text-xs text-muted-foreground">使用系统代理</p>
                 </div>
                 <Switch
                   id="system-proxy-switch"
                   checked={config.proxy.mode === "system"}
                   aria-label="使用系统代理"
                   onCheckedChange={(checked) =>
-                    setConfig({
+                    void updateConfig({
                       ...config,
                       proxy: {
                         mode: checked ? "system" : "none",
@@ -1021,11 +977,7 @@ export const SettingsWindow: React.FC = () => {
                 <ProviderConfigModal
                   mode={providerModal.mode}
                   initialProvider={providerModal.provider}
-                  initialApiKeyDraft={apiKeyDrafts[providerModal.provider.id] ?? ""}
-                  hasStoredKey={
-                    configuredKeyIds.includes(providerModal.provider.id) &&
-                    !pendingDeletedKeyIds.includes(providerModal.provider.id)
-                  }
+                  hasStoredKey={configuredKeyIds.includes(providerModal.provider.id)}
                   proxy={config.proxy}
                   presetModels={presetModelsFor(providerModal.provider)}
                   initialRemoteModels={remoteModelsByProvider[providerModal.provider.id] ?? []}
@@ -1042,46 +994,37 @@ export const SettingsWindow: React.FC = () => {
 
           {/* ===================== SECTION: HOTKEYS ===================== */}
           {activeSection === "hotkeys" && (
-            <div className="max-w-2xl space-y-5">
-              <div>
-                <h1 className="text-lg font-semibold tracking-tight text-foreground">
-                  全局快捷键
-                </h1>
-                <p className="mt-0.5 text-sm text-muted-foreground">
-                  点击右侧按键框后直接按下组合键即可录制（如 Ctrl+Alt+A）。按 Backspace 可清除，保存后立即生效。
-                </p>
-              </div>
-              <Card className="gap-0 py-0">
-                {(
-                  [
-                    ["screenshot", "截图取景 / 复制"],
-                    ["silentOcr", "静默截图识别文本（直接复制）"],
-                    ["screenshotTranslate", "截图翻译"],
-                    ["manualSelection", "手动呼出划词浮条（键盘选词）"],
-                    ["restoreAskAi", "恢复上次 AI 对话"],
-                  ] as const
-                ).map(([key, label], idx) => (
-                  <React.Fragment key={key}>
-                    {idx > 0 && <Separator />}
-                    <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
-                      <Label htmlFor={`hotkey-${key}`} className="font-normal text-foreground">
-                        {label}
-                      </Label>
+            <div className="space-y-5">
+              <h1 className="text-lg font-semibold tracking-tight text-foreground">
+                全局快捷键
+              </h1>
+              <Card className="p-5">
+                <div className="space-y-3">
+                  {(
+                    [
+                      ["screenshot", "截图取景 / 复制"],
+                      ["silentOcr", "静默截图识别文本（直接复制）"],
+                      ["screenshotTranslate", "截图翻译"],
+                      ["manualSelection", "手动呼出划词浮条（键盘选词）"],
+                      ["restoreAskAi", "恢复上次 AI 对话"],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <SettingRow key={key} htmlFor={`hotkey-${key}`} title={label}>
                       <HotkeyRecorder
                         id={`hotkey-${key}`}
                         label={label}
                         value={config.hotkeys[key]}
                         defaultValue={DEFAULT_HOTKEYS[key]}
                         onChange={(nextVal) =>
-                          setConfig({
+                          void updateConfig({
                             ...config,
                             hotkeys: { ...config.hotkeys, [key]: nextVal },
                           })
                         }
                       />
-                    </div>
-                  </React.Fragment>
-                ))}
+                    </SettingRow>
+                  ))}
+                </div>
               </Card>
 
               {(() => {
@@ -1142,64 +1085,71 @@ export const SettingsWindow: React.FC = () => {
           {activeSection === "selection" && (
             <div className="space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h1 className="text-lg font-semibold tracking-tight text-foreground">
-                    全局划词与进程黑名单
-                  </h1>
-                  <p className="mt-0.5 text-sm text-muted-foreground">
-                    无焦点悬浮动作条不会抢占当前应用焦点，全屏游戏/演示时自动静音。
-                  </p>
+                <h1 className="text-lg font-semibold tracking-tight text-foreground">
+                  全局划词与进程黑名单
+                </h1>
+                <div className="flex items-center gap-2">
+                  <Label
+                    htmlFor="selection-enabled-switch"
+                    className="cursor-pointer text-sm font-normal text-foreground"
+                  >
+                    启用
+                  </Label>
+                  <Switch
+                    id="selection-enabled-switch"
+                    checked={!selPaused}
+                    aria-label="启用全局划词"
+                    onCheckedChange={(checked) =>
+                      void invoke<boolean>("set_selection_paused", { paused: !checked }).then(
+                        setSelPaused
+                      )
+                    }
+                  />
                 </div>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant={selPaused ? "destructive" : "outline"}
-                  onClick={() =>
-                    invoke<boolean>("set_selection_paused", { paused: !selPaused }).then(
-                      setSelPaused
-                    )
-                  }
-                >
-                  {selPaused ? "划词已暂停 · 点击恢复" : "监听中 · 点击暂停"}
-                </Button>
               </div>
 
-              <Card className="gap-3 px-5 py-4">
-                <div className="flex items-center gap-2.5">
-                  <Checkbox
-                    id="auto-popup-bar"
-                    checked={config.selection.autoPopupActionBar}
-                    onCheckedChange={(checked) =>
-                      setConfig({
-                        ...config,
-                        selection: {
-                          ...config.selection,
-                          autoPopupActionBar: checked === true,
-                        },
-                      })
-                    }
-                  />
-                  <Label htmlFor="auto-popup-bar" className="cursor-pointer font-normal">
-                    拖选 / 双击 / 三击释放后自动弹出无焦点悬浮动作条
-                  </Label>
-                </div>
-                <div className="flex items-center gap-2.5">
-                  <Checkbox
-                    id="merge-pdf-linebreaks"
-                    checked={config.selection.mergePdfLinebreaks}
-                    onCheckedChange={(checked) =>
-                      setConfig({
-                        ...config,
-                        selection: {
-                          ...config.selection,
-                          mergePdfLinebreaks: checked === true,
-                        },
-                      })
-                    }
-                  />
-                  <Label htmlFor="merge-pdf-linebreaks" className="cursor-pointer font-normal">
-                    划词复制与翻译时自动合并 PDF / 文档硬换行
-                  </Label>
+              <Card className="p-5">
+                <div className="space-y-3">
+                  <SettingRow
+                    htmlFor="auto-popup-bar"
+                    title="自动弹出无焦点悬浮动作条"
+                    description="拖选 / 双击 / 三击释放后自动弹出"
+                  >
+                    <Switch
+                      id="auto-popup-bar"
+                      checked={config.selection.autoPopupActionBar}
+                      aria-label="自动弹出无焦点悬浮动作条"
+                      onCheckedChange={(checked) =>
+                        void updateConfig({
+                          ...config,
+                          selection: {
+                            ...config.selection,
+                            autoPopupActionBar: checked,
+                          },
+                        })
+                      }
+                    />
+                  </SettingRow>
+                  <SettingRow
+                    htmlFor="merge-pdf-linebreaks"
+                    title="自动合并 PDF / 文档硬换行"
+                    description="划词复制与翻译时自动合并"
+                  >
+                    <Switch
+                      id="merge-pdf-linebreaks"
+                      checked={config.selection.mergePdfLinebreaks}
+                      aria-label="自动合并 PDF / 文档硬换行"
+                      onCheckedChange={(checked) =>
+                        void updateConfig({
+                          ...config,
+                          selection: {
+                            ...config.selection,
+                            mergePdfLinebreaks: checked,
+                          },
+                        })
+                      }
+                    />
+                  </SettingRow>
                 </div>
               </Card>
 
@@ -1221,235 +1171,223 @@ export const SettingsWindow: React.FC = () => {
                 </Alert>
               )}
 
-              <div className="grid grid-cols-1 gap-4 @lg:grid-cols-2">
-                <Card className="gap-3 py-5">
-                  <CardHeader className="px-5">
-                    <CardTitle className="text-sm">自定义进程黑名单</CardTitle>
-                  </CardHeader>
-                  <CardContent className="space-y-3 px-5">
-                    <div className="flex gap-2">
-                      <Input
-                        type="text"
-                        aria-label="添加黑名单进程名"
-                        value={newBlacklistApp}
-                        onChange={(e) => setNewBlacklistApp(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                          if (e.key === "Enter") {
-                            e.preventDefault();
-                            handleAddBlacklistApp(newBlacklistApp);
-                          }
-                        }}
-                        placeholder="输入进程名（如 notion.exe）按 Enter 添加"
-                        className="font-mono text-xs"
-                      />
-                      <Button
-                        type="button"
-                        size="sm"
-                        className="h-9 shrink-0"
-                        onClick={() => handleAddBlacklistApp(newBlacklistApp)}
-                      >
-                        添加
-                      </Button>
-                    </div>
+              <Card className="gap-3 py-5">
+                <CardHeader className="px-5">
+                  <CardTitle className="text-sm">自定义进程黑名单</CardTitle>
+                </CardHeader>
+                <CardContent className="space-y-3 px-5">
+                  <div className="flex gap-2">
+                    <Input
+                      type="text"
+                      aria-label="添加黑名单进程名"
+                      value={newBlacklistApp}
+                      onChange={(e) => setNewBlacklistApp(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          handleAddBlacklistApp(newBlacklistApp);
+                        }
+                      }}
+                      placeholder="输入进程名（如 notion.exe）按 Enter 添加"
+                      className="font-mono text-xs"
+                    />
+                    <Button
+                      type="button"
+                      size="sm"
+                      className="h-9 shrink-0"
+                      onClick={() => handleAddBlacklistApp(newBlacklistApp)}
+                    >
+                      添加
+                    </Button>
+                  </div>
 
-                    {recentApps.length > 0 && (
-                      <div className="space-y-1.5">
-                        <div className="text-xs text-muted-foreground">
-                          最近划词应用（点击一键拉黑）：
-                        </div>
-                        <div className="flex flex-wrap gap-1.5">
-                          {recentApps.map((exe) => (
-                            <Button
-                              key={exe}
-                              type="button"
-                              variant="outline"
-                              size="sm"
-                              onClick={() => handleAddBlacklistApp(exe)}
-                              className="h-6 px-2 font-mono text-[11px] font-normal"
-                            >
-                              + {exe}
-                            </Button>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
+                  {recentApps.length > 0 && (
                     <div className="space-y-1.5">
-                      {config.selection.customBlacklist.length === 0 ? (
-                        <div className="text-xs text-muted-foreground">暂无自定义黑名单进程</div>
-                      ) : (
-                        config.selection.customBlacklist.map((exe) => (
-                          <div
+                      <div className="text-xs text-muted-foreground">
+                        最近划词应用（点击一键拉黑）：
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {recentApps.map((exe) => (
+                          <Button
                             key={exe}
-                            className="flex items-center justify-between rounded-md border border-border bg-muted/30 px-3 py-1.5 font-mono text-xs"
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => handleAddBlacklistApp(exe)}
+                            className="h-6 px-2 font-mono text-[11px] font-normal"
                           >
-                            <span className="truncate text-foreground">{exe}</span>
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="sm"
-                              onClick={() =>
-                                setConfig({
-                                  ...config,
-                                  selection: {
-                                    ...config.selection,
-                                    customBlacklist: config.selection.customBlacklist.filter(
-                                      (x) => x !== exe
-                                    ),
-                                  },
-                                })
-                              }
-                              className="h-6 px-2 font-sans text-xs text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
-                            >
-                              移除
-                            </Button>
-                          </div>
-                        ))
-                      )}
+                            + {exe}
+                          </Button>
+                        ))}
+                      </div>
                     </div>
-                  </CardContent>
-                </Card>
+                  )}
 
-                <Card className="gap-3 py-5">
-                  <CardHeader className="px-5">
-                    <CardTitle className="text-sm">内置安全黑名单</CardTitle>
-                    <CardDescription className="text-xs">
-                      自动保护终端命令行（防 SIGINT 误杀）、密码管理器与专业 CAD 绘图软件
-                    </CardDescription>
-                  </CardHeader>
-                  <CardContent className="px-5">
-                    <div className="flex max-h-56 flex-wrap gap-1.5 overflow-y-auto">
-                      {builtinBlacklist.map((exe) => (
-                        <Badge
+                  <div className="space-y-1.5">
+                    {config.selection.customBlacklist.length === 0 ? (
+                      <div className="text-xs text-muted-foreground">暂无自定义黑名单进程</div>
+                    ) : (
+                      config.selection.customBlacklist.map((exe) => (
+                        <div
                           key={exe}
-                          variant="secondary"
-                          className="font-mono text-[11px] font-normal"
+                          className="flex items-center justify-between rounded-md border border-border bg-muted/30 px-3 py-1.5 font-mono text-xs"
                         >
-                          {exe}
-                        </Badge>
-                      ))}
-                    </div>
-                  </CardContent>
-                </Card>
-              </div>
+                          <span className="truncate text-foreground">{exe}</span>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            onClick={() =>
+                              void updateConfig({
+                                ...config,
+                                selection: {
+                                  ...config.selection,
+                                  customBlacklist: config.selection.customBlacklist.filter(
+                                    (x) => x !== exe
+                                  ),
+                                },
+                              })
+                            }
+                            className="h-6 px-2 font-sans text-xs text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                          >
+                            移除
+                          </Button>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </CardContent>
+              </Card>
             </div>
           )}
 
           {/* ===================== SECTION: SCREENSHOT & OCR ===================== */}
           {activeSection === "screenshot" && (
-            <div className="max-w-2xl space-y-5">
-              <div>
-                <h1 className="text-lg font-semibold tracking-tight text-foreground">
-                  截图、OCR 与截图翻译
-                </h1>
-                <p className="mt-0.5 text-sm text-muted-foreground">
-                  支持 4K / Mixed DPI / HDR 物理像素取景，本地 RapidOCR 空闲后自动释放内存。
-                </p>
-              </div>
+            <div className="space-y-5">
+              <h1 className="text-lg font-semibold tracking-tight text-foreground">
+                截图、OCR 与截图翻译
+              </h1>
 
-              <Card className="gap-5 px-5 py-5">
-                <div className="space-y-2.5">
-                  <Label className="text-sm font-medium">默认文字识别引擎（OCR）</Label>
-                  <RadioGroup
-                    value={config.screenshot.ocrEngine}
-                    onValueChange={(val) =>
-                      setConfig({
-                        ...config,
-                        screenshot: {
-                          ...config.screenshot,
-                          ocrEngine: val as AppConfig["screenshot"]["ocrEngine"],
-                        },
-                      })
-                    }
-                    className="gap-2.5"
+              <Card className="p-5">
+                <div className="space-y-3">
+                  <SettingRow
+                    htmlFor="ocr-engine"
+                    title="默认文字识别引擎（OCR）"
+                    description="本地离线空闲自动释放，在线 VLM 适合公式与复杂表格"
+                  >
+                    <Select
+                      value={config.screenshot.ocrEngine}
+                      onValueChange={(val) =>
+                        void updateConfig({
+                          ...config,
+                          screenshot: {
+                            ...config.screenshot,
+                            ocrEngine: val as AppConfig["screenshot"]["ocrEngine"],
+                          },
+                        })
+                      }
+                    >
+                      <SelectTrigger
+                        id="ocr-engine"
+                        size="sm"
+                        className="w-full shrink-0 text-xs @md:w-64"
+                      >
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="rapid_ocr" className="text-xs">
+                          本地离线 RapidOCR（默认）
+                        </SelectItem>
+                        <SelectItem value="vlm" className="text-xs">
+                          在线视觉大模型 VLM OCR
+                        </SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </SettingRow>
+
+                  <SettingRow
+                    htmlFor="translate-engine"
+                    title="截图翻译默认路径"
+                    description="本地 OCR + 文本模型低延迟低成本，或 VLM 直接识图翻译"
+                  >
+                    <Select
+                      value={config.screenshot.translateEngine}
+                      onValueChange={(val) =>
+                        void updateConfig({
+                          ...config,
+                          screenshot: {
+                            ...config.screenshot,
+                            translateEngine: val as AppConfig["screenshot"]["translateEngine"],
+                          },
+                        })
+                      }
+                    >
+                      <SelectTrigger
+                        id="translate-engine"
+                        size="sm"
+                        className="w-full shrink-0 text-xs @md:w-64"
+                      >
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="ocr_llm" className="text-xs">
+                          本地 OCR + 文本大模型翻译
+                        </SelectItem>
+                        <SelectItem value="vlm_direct" className="text-xs">
+                          在线视觉大模型直译（VLM Direct）
+                        </SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </SettingRow>
+
+                  <SettingRow
+                    htmlFor="merge-ocr-paragraphs"
+                    title="OCR 后处理智能合并自然段"
+                    description="英文折行补空格、保留列表与空行"
+                  >
+                    <Switch
+                      id="merge-ocr-paragraphs"
+                      checked={config.screenshot.mergeOcrParagraphs}
+                      aria-label="OCR 后处理智能合并自然段"
+                      onCheckedChange={(checked) =>
+                        void updateConfig({
+                          ...config,
+                          screenshot: {
+                            ...config.screenshot,
+                            mergeOcrParagraphs: checked,
+                          },
+                        })
+                      }
+                    />
+                  </SettingRow>
+
+                  <SettingRow
+                    htmlFor="ocr-idle-unload"
+                    title="本地 OCR Worker 空闲卸载时间"
+                    description="空闲后自动释放内存（10–600 秒）"
                   >
                     <div className="flex items-center gap-2">
-                      <RadioGroupItem value="rapid_ocr" id="ocr-rapid" />
-                      <Label htmlFor="ocr-rapid" className="cursor-pointer font-normal text-muted-foreground">
-                        本地离线 RapidOCR（默认，空闲自动释放）
-                      </Label>
+                      <NumericInput
+                        id="ocr-idle-unload"
+                        value={config.screenshot.ocrIdleUnloadSecs}
+                        min={10}
+                        max={600}
+                        integer
+                        onChange={(val) =>
+                          void updateConfig(
+                            {
+                              ...config,
+                              screenshot: { ...config.screenshot, ocrIdleUnloadSecs: val },
+                            },
+                            { debounceMs: 350 }
+                          )
+                        }
+                        className="h-8 w-24 text-right font-mono text-xs"
+                      />
+                      <span className="text-xs text-muted-foreground">秒</span>
                     </div>
-                    <div className="flex items-center gap-2">
-                      <RadioGroupItem value="vlm" id="ocr-vlm" />
-                      <Label htmlFor="ocr-vlm" className="cursor-pointer font-normal text-muted-foreground">
-                        在线视觉大模型 VLM OCR（适合公式 / 复杂表格）
-                      </Label>
-                    </div>
-                  </RadioGroup>
-                </div>
-
-                <Separator />
-
-                <div className="space-y-2.5">
-                  <Label className="text-sm font-medium">截图翻译默认路径</Label>
-                  <RadioGroup
-                    value={config.screenshot.translateEngine}
-                    onValueChange={(val) =>
-                      setConfig({
-                        ...config,
-                        screenshot: {
-                          ...config.screenshot,
-                          translateEngine: val as AppConfig["screenshot"]["translateEngine"],
-                        },
-                      })
-                    }
-                    className="gap-2.5"
-                  >
-                    <div className="flex items-center gap-2">
-                      <RadioGroupItem value="ocr_llm" id="trans-ocr-llm" />
-                      <Label htmlFor="trans-ocr-llm" className="cursor-pointer font-normal text-muted-foreground">
-                        本地 OCR + 文本大模型翻译（默认，低延迟低成本）
-                      </Label>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <RadioGroupItem value="vlm_direct" id="trans-vlm-direct" />
-                      <Label htmlFor="trans-vlm-direct" className="cursor-pointer font-normal text-muted-foreground">
-                        在线视觉大模型直译（VLM Direct）
-                      </Label>
-                    </div>
-                  </RadioGroup>
-                </div>
-
-                <Separator />
-
-                <div className="flex items-center gap-2.5">
-                  <Checkbox
-                    id="merge-ocr-paragraphs"
-                    checked={config.screenshot.mergeOcrParagraphs}
-                    onCheckedChange={(checked) =>
-                      setConfig({
-                        ...config,
-                        screenshot: {
-                          ...config.screenshot,
-                          mergeOcrParagraphs: checked === true,
-                        },
-                      })
-                    }
-                  />
-                  <Label htmlFor="merge-ocr-paragraphs" className="cursor-pointer font-normal">
-                    OCR 后处理智能合并自然段（英文折行补空格、保留列表与空行）
-                  </Label>
-                </div>
-
-                <div className="space-y-1.5">
-                  <Label htmlFor="ocr-idle-unload" className="text-muted-foreground">
-                    本地 OCR Worker 空闲卸载时间（10–600 秒）
-                  </Label>
-                  <NumericInput
-                    id="ocr-idle-unload"
-                    value={config.screenshot.ocrIdleUnloadSecs}
-                    min={10}
-                    max={600}
-                    integer
-                    onChange={(val) =>
-                      setConfig({
-                        ...config,
-                        screenshot: { ...config.screenshot, ocrIdleUnloadSecs: val },
-                      })
-                    }
-                    className="w-32 font-mono text-sm"
-                  />
+                  </SettingRow>
                 </div>
               </Card>
             </div>
@@ -1457,14 +1395,14 @@ export const SettingsWindow: React.FC = () => {
 
           {/* ===================== SECTION: QUICK PROMPTS ===================== */}
           {activeSection === "prompts" && (
-            <div className="max-w-2xl space-y-5">
+            <div className="space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <h1 className="text-lg font-semibold tracking-tight text-foreground">
                     问 AI 快捷预设胶囊
                   </h1>
                   <p className="mt-0.5 text-sm text-muted-foreground">
-                    配置展示在「问 AI」输入框上方的常用一键指令，保存后实时同步到对话窗口。
+                    配置展示在「问 AI」输入框上方的常用一键指令，更改后实时同步到对话窗口。
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
@@ -1481,7 +1419,7 @@ export const SettingsWindow: React.FC = () => {
                     type="button"
                     size="sm"
                     onClick={() =>
-                      setConfig({
+                      void updateConfig({
                         ...config,
                         quickPrompts: [
                           ...config.quickPrompts,
@@ -1516,7 +1454,10 @@ export const SettingsWindow: React.FC = () => {
                           onChange={(e) => {
                             const list = [...config.quickPrompts];
                             list[idx] = { ...qp, label: e.target.value };
-                            setConfig({ ...config, quickPrompts: list });
+                            void updateConfig(
+                              { ...config, quickPrompts: list },
+                              { debounceMs: 350 }
+                            );
                           }}
                           className="h-8 w-52 font-medium"
                         />
@@ -1530,7 +1471,7 @@ export const SettingsWindow: React.FC = () => {
                             onClick={() => {
                               const list = [...config.quickPrompts];
                               [list[idx - 1], list[idx]] = [list[idx], list[idx - 1]];
-                              setConfig({ ...config, quickPrompts: list });
+                              void updateConfig({ ...config, quickPrompts: list });
                             }}
                           >
                             <ArrowUp className="size-3.5" />
@@ -1544,7 +1485,7 @@ export const SettingsWindow: React.FC = () => {
                             onClick={() => {
                               const list = [...config.quickPrompts];
                               [list[idx + 1], list[idx]] = [list[idx], list[idx + 1]];
-                              setConfig({ ...config, quickPrompts: list });
+                              void updateConfig({ ...config, quickPrompts: list });
                             }}
                           >
                             <ArrowDown className="size-3.5" />
@@ -1555,7 +1496,7 @@ export const SettingsWindow: React.FC = () => {
                             size="icon-sm"
                             aria-label="删除预设"
                             onClick={() =>
-                              setConfig({
+                              void updateConfig({
                                 ...config,
                                 quickPrompts: config.quickPrompts.filter((_, i) => i !== idx),
                               })
@@ -1573,7 +1514,10 @@ export const SettingsWindow: React.FC = () => {
                         onChange={(e) => {
                           const list = [...config.quickPrompts];
                           list[idx] = { ...qp, prompt: e.target.value };
-                          setConfig({ ...config, quickPrompts: list });
+                          void updateConfig(
+                            { ...config, quickPrompts: list },
+                            { debounceMs: 350 }
+                          );
                         }}
                         className="text-[13px]"
                       />
@@ -1587,233 +1531,180 @@ export const SettingsWindow: React.FC = () => {
           {/* ===================== SECTION: GENERAL, THEME, CACHE & DIAGNOSTICS ===================== */}
           {activeSection === "general" && (
             <div className="space-y-5">
-              <div>
-                <h1 className="text-lg font-semibold tracking-tight text-foreground">
-                  常规、外观与本地缓存
-                </h1>
-                <p className="mt-0.5 text-sm text-muted-foreground">
-                  配置主题外观、默认翻译语言、开机自启、本地精翻缓存与日志文件。
-                </p>
-              </div>
+              <h1 className="text-lg font-semibold tracking-tight text-foreground">
+                常规、外观与本地缓存
+              </h1>
 
-              <div className="grid grid-cols-1 gap-4 @lg:grid-cols-2">
-                {/* Appearance & Preferences */}
-                <Card className="gap-4 py-5">
-                  <CardHeader className="px-5">
-                    <CardTitle className="text-sm">外观与常规偏好</CardTitle>
-                  </CardHeader>
-                  <CardContent className="space-y-4 px-5">
-                    <div className="space-y-2">
-                      <Label className="text-xs text-muted-foreground">界面主题</Label>
-                      <Tabs
-                        value={config.general.theme || "system"}
-                        onValueChange={(mode) => {
-                          setConfig({
-                            ...config,
-                            general: { ...config.general, theme: mode },
-                          });
-                          applyThemePreference(mode, false);
-                        }}
-                      >
-                        <TabsList className="grid w-full grid-cols-3">
-                          <TabsTrigger value="system">
-                            <Monitor className="size-3.5" />
-                            <span>跟随系统</span>
-                          </TabsTrigger>
-                          <TabsTrigger value="light">
-                            <Sun className="size-3.5" />
-                            <span>浅色</span>
-                          </TabsTrigger>
-                          <TabsTrigger value="dark">
-                            <Moon className="size-3.5" />
-                            <span>深色</span>
-                          </TabsTrigger>
-                        </TabsList>
-                      </Tabs>
-                    </div>
+              {/* Appearance & Preferences */}
+              <Card className="gap-4 py-5">
+                <CardHeader className="px-5">
+                  <CardTitle className="text-sm">外观与常规偏好</CardTitle>
+                </CardHeader>
+                <CardContent className="space-y-3 px-5">
+                  <SettingRow title="界面主题">
+                    <Tabs
+                      value={config.general.theme || "system"}
+                      onValueChange={(mode) => {
+                        applyThemePreference(mode, false);
+                        void updateConfig({
+                          ...config,
+                          general: { ...config.general, theme: mode },
+                        });
+                      }}
+                      className="w-full @md:w-64"
+                    >
+                      <TabsList className="h-8 w-full">
+                        <TabsTrigger value="system" className="px-2">
+                          <Monitor className="size-3.5" />
+                          <span>跟随系统</span>
+                        </TabsTrigger>
+                        <TabsTrigger value="light" className="px-2">
+                          <Sun className="size-3.5" />
+                          <span>浅色</span>
+                        </TabsTrigger>
+                        <TabsTrigger value="dark" className="px-2">
+                          <Moon className="size-3.5" />
+                          <span>深色</span>
+                        </TabsTrigger>
+                      </TabsList>
+                    </Tabs>
+                  </SettingRow>
 
-                    <div className="space-y-1.5">
-                      <Label htmlFor="default-target-lang" className="text-xs text-muted-foreground">
-                        默认翻译目标语言（划词翻译与截图翻译共用）
-                      </Label>
-                      <Select
-                        value={config.screenshot.targetLanguage}
-                        onValueChange={(val) =>
-                          setConfig({
-                            ...config,
-                            screenshot: { ...config.screenshot, targetLanguage: val },
-                          })
-                        }
-                      >
-                        <SelectTrigger id="default-target-lang" size="sm" className="w-48">
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="zh-CN">简体中文</SelectItem>
-                          <SelectItem value="en">English</SelectItem>
-                          <SelectItem value="ja">日本語</SelectItem>
-                        </SelectContent>
-                      </Select>
-                    </div>
-
-                    <div className="space-y-2.5 pt-1">
-                      <div className="flex items-center gap-2.5">
-                        <Checkbox
-                          id="launch-at-startup"
-                          checked={config.general.launchAtStartup}
-                          onCheckedChange={(checked) =>
-                            setConfig({
-                              ...config,
-                              general: { ...config.general, launchAtStartup: checked === true },
-                            })
-                          }
-                        />
-                        <Label htmlFor="launch-at-startup" className="cursor-pointer font-normal">
-                          开机自动启动并静默驻留系统托盘
-                        </Label>
-                      </div>
-                      <div className="flex items-center gap-2.5">
-                        <Checkbox
-                          id="show-toast"
-                          checked={config.general.showToast}
-                          onCheckedChange={(checked) =>
-                            setConfig({
-                              ...config,
-                              general: { ...config.general, showToast: checked === true },
-                            })
-                          }
-                        />
-                        <Label htmlFor="show-toast" className="cursor-pointer font-normal">
-                          启用桌面轻量 Toast 反馈（复制 / OCR / 状态提示）
-                        </Label>
-                      </div>
-                    </div>
-
-                    <div className="space-y-1.5">
-                      <Label htmlFor="search-url-tpl" className="text-xs text-muted-foreground">
-                        搜索 URL 模板（使用 <code className="font-mono">{`{query}`}</code> 占位）
-                      </Label>
-                      <Input
-                        id="search-url-tpl"
-                        type="text"
-                        value={config.general.searchUrlTemplate}
-                        onChange={(e) =>
-                          setConfig({
-                            ...config,
-                            general: { ...config.general, searchUrlTemplate: e.target.value },
-                          })
-                        }
-                        className="font-mono text-xs"
-                      />
-                    </div>
-                  </CardContent>
-                </Card>
-
-                {/* Cache & Data / Logs */}
-                <Card className="gap-4 py-5">
-                  <CardHeader className="px-5">
-                    <div className="flex items-center justify-between gap-2">
-                      <CardTitle className="inline-flex items-center gap-2 text-sm">
-                        <Database className="size-4 text-muted-foreground" />
-                        <span>SQLite 精翻本地缓存</span>
-                      </CardTitle>
-                      <Button
-                        type="button"
-                        variant="outline"
+                  <SettingRow
+                    htmlFor="default-target-lang"
+                    title="默认翻译目标语言"
+                    description="划词翻译与截图翻译共用"
+                  >
+                    <Select
+                      value={config.screenshot.targetLanguage}
+                      onValueChange={(val) =>
+                        void updateConfig({
+                          ...config,
+                          screenshot: { ...config.screenshot, targetLanguage: val },
+                        })
+                      }
+                    >
+                      <SelectTrigger
+                        id="default-target-lang"
                         size="sm"
-                        onClick={() =>
-                          invoke<number>("clear_intensive_cache").then((n) => {
-                            showToast(`已清空 ${n} 条精翻缓存`, "success");
-                            return invoke<CacheStats>("get_cache_stats").then(setCacheStats);
-                          })
-                        }
+                        className="w-full shrink-0 text-xs @md:w-64"
                       >
-                        清空缓存
-                      </Button>
-                    </div>
-                    <CardDescription className="text-xs">
-                      重复查询相同词汇或句子时直接命中本地缓存（0 Token 秒开）。
-                    </CardDescription>
-                  </CardHeader>
-                  <CardContent className="space-y-4 px-5">
-                    {cacheStats && (
-                      <div className="rounded-md border border-border bg-muted/40 px-3 py-2 font-mono text-xs text-muted-foreground">
-                        已缓存条目：{cacheStats.entryCount} 条 · 数据库大小：
-                        {(cacheStats.dbSizeBytes / 1024).toFixed(1)} KB
-                      </div>
-                    )}
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="zh-CN" className="text-xs">
+                          简体中文
+                        </SelectItem>
+                        <SelectItem value="en" className="text-xs">
+                          English
+                        </SelectItem>
+                        <SelectItem value="ja" className="text-xs">
+                          日本語
+                        </SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </SettingRow>
 
-                    <Separator />
+                  <SettingRow
+                    htmlFor="launch-at-startup"
+                    title="开机自动启动"
+                    description="开机时静默驻留系统托盘"
+                  >
+                    <Switch
+                      id="launch-at-startup"
+                      checked={config.general.launchAtStartup}
+                      aria-label="开机自动启动"
+                      onCheckedChange={(checked) =>
+                        void updateConfig({
+                          ...config,
+                          general: { ...config.general, launchAtStartup: checked },
+                        })
+                      }
+                    />
+                  </SettingRow>
 
-                    <div className="space-y-2.5">
-                      <h3 className="text-sm font-medium text-foreground">数据目录与运行日志</h3>
-                      <div className="flex flex-wrap gap-2">
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          onClick={() =>
-                            void invoke("open_data_dir").catch((e) =>
-                              showToast(`无法打开目录：${String(e)}`, "error")
-                            )
-                          }
-                        >
-                          <FolderOpen className="size-3.5" />
-                          <span>打开配置数据目录</span>
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          onClick={() => void handleLoadLogs()}
-                        >
-                          <FileText className="size-3.5" />
-                          <span>查看运行日志</span>
-                        </Button>
-                      </div>
-                    </div>
-                  </CardContent>
-                </Card>
-              </div>
+                  <SettingRow
+                    htmlFor="show-toast"
+                    title="桌面轻量 Toast 反馈"
+                    description="复制、OCR 与状态提示"
+                  >
+                    <Switch
+                      id="show-toast"
+                      checked={config.general.showToast}
+                      aria-label="启用桌面轻量 Toast 反馈"
+                      onCheckedChange={(checked) =>
+                        void updateConfig({
+                          ...config,
+                          general: { ...config.general, showToast: checked },
+                        })
+                      }
+                    />
+                  </SettingRow>
 
-              {/* Log Viewer Card */}
-              {logsOpen && logInfo && (
-                <Card className="gap-3 py-4">
-                  <CardHeader className="px-5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="min-w-0">
-                        <CardTitle className="text-sm">近期运行日志</CardTitle>
-                        <CardDescription className="truncate font-mono text-xs">
-                          {logInfo.logPath}
-                        </CardDescription>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          onClick={() => void handleLoadLogs()}
-                        >
-                          刷新
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => setLogsOpen(false)}
-                        >
-                          收起
-                        </Button>
-                      </div>
-                    </div>
-                  </CardHeader>
-                  <CardContent className="px-5">
-                    <pre className="max-h-56 overflow-auto rounded-md border border-border bg-muted/40 p-3 font-mono text-xs leading-relaxed text-muted-foreground">
-                      {logInfo.content}
-                    </pre>
-                  </CardContent>
-                </Card>
-              )}
+                  <SettingRow htmlFor="search-engine" title="搜索引擎">
+                    <Select
+                      value={config.general.searchUrlTemplate}
+                      onValueChange={(val) =>
+                        void updateConfig({
+                          ...config,
+                          general: { ...config.general, searchUrlTemplate: val },
+                        })
+                      }
+                    >
+                      <SelectTrigger
+                        id="search-engine"
+                        size="sm"
+                        className="w-full shrink-0 text-xs @md:w-64"
+                      >
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {SEARCH_ENGINES.map((engine) => (
+                          <SelectItem key={engine.url} value={engine.url} className="text-xs">
+                            {engine.label}
+                          </SelectItem>
+                        ))}
+                        {config.general.searchUrlTemplate &&
+                          !SEARCH_ENGINES.some(
+                            (engine) => engine.url === config.general.searchUrlTemplate
+                          ) && (
+                            <SelectItem
+                              value={config.general.searchUrlTemplate}
+                              className="text-xs"
+                            >
+                              自定义（{config.general.searchUrlTemplate}）
+                            </SelectItem>
+                          )}
+                      </SelectContent>
+                    </Select>
+                  </SettingRow>
+                </CardContent>
+              </Card>
+
+              {/* Local Cache */}
+              <Card className="flex-row items-center justify-between gap-4 px-5 py-4">
+                <div className="min-w-0 space-y-0.5">
+                  <div className="text-sm font-medium text-foreground">本地缓存</div>
+                  <p className="font-mono text-xs text-muted-foreground">
+                    缓存大小：{cacheStats ? formatCacheSize(cacheStats.dbSizeBytes) : "--"}
+                  </p>
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() =>
+                    void invoke<number>("clear_intensive_cache")
+                      .then((n) => {
+                        showToast(`已清空 ${n} 条精翻缓存`, "success");
+                        return invoke<CacheStats>("get_cache_stats").then(setCacheStats);
+                      })
+                      .catch((e) => showToast(`清空缓存失败：${String(e)}`, "error"))
+                  }
+                >
+                  清空缓存
+                </Button>
+              </Card>
 
               {/* Collapsed-by-default Developer Diagnostics */}
               <Card className="gap-0 py-0">
@@ -1969,92 +1860,7 @@ export const SettingsWindow: React.FC = () => {
             </div>
           )}
         </main>
-
-        {/* Sticky Unsaved-Changes Floating Bar */}
-        {isDirty && (
-          <div className="absolute bottom-3 left-8 right-8 z-30 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-background/95 px-4 py-2.5 shadow-lg backdrop-blur-sm">
-            <div className="flex items-center gap-2 text-[13px] font-medium text-foreground">
-              <span className="size-1.5 rounded-full bg-amber-500" />
-              <span>
-                有未保存的配置更改
-                {hasUnsavedKeyDrafts ? "（含待加密保存的 API Key）" : ""}
-              </span>
-            </div>
-            <div className="flex items-center gap-2">
-              <Button type="button" variant="outline" size="sm" onClick={handleDiscardChanges}>
-                放弃更改
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                disabled={saving}
-                onClick={() => void handleSaveConfig()}
-              >
-                <Save className="size-3.5" />
-                <span>{saving ? "保存中..." : "保存配置 (Ctrl+S)"}</span>
-              </Button>
-            </div>
-          </div>
-        )}
       </div>
-
-      {/* Close Confirmation AlertDialog when Dirty */}
-      <AlertDialog open={closePromptOpen} onOpenChange={setClosePromptOpen}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>是否保存未提交的更改？</AlertDialogTitle>
-            <AlertDialogDescription>
-              你对设置中心进行了修改尚未保存。直接关闭窗口将丢失这些更改。
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => setClosePromptOpen(false)}
-            >
-              继续编辑
-            </Button>
-            <Button
-              type="button"
-              variant="destructive"
-              size="sm"
-              onClick={() => {
-                try {
-                  if (savedSnapshot) {
-                    const saved = JSON.parse(savedSnapshot) as AppConfig;
-                    applyThemePreference(saved.general.theme, true);
-                  }
-                } catch {
-                  // ignore
-                }
-                setClosePromptOpen(false);
-                isDirtyRef.current = false;
-                void getCurrentWindow().destroy();
-              }}
-            >
-              放弃并关闭
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              disabled={saving}
-              onClick={() => {
-                void handleSaveConfig().then((ok) => {
-                  if (ok) {
-                    setClosePromptOpen(false);
-                    isDirtyRef.current = false;
-                    void getCurrentWindow().destroy();
-                  }
-                });
-              }}
-            >
-              {saving ? "保存中..." : "保存并关闭"}
-            </Button>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
 
       <Toast toast={toast} />
     </div>

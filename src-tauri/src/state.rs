@@ -576,6 +576,10 @@ pub fn sync_all_themes(app: &AppHandle) {
     if let Some(toast) = state.native_toast.lock().as_ref() {
         toast.set_dark_mode(dark);
     }
+    #[cfg(windows)]
+    if let Some(ov) = state.native_overlay.lock().as_ref() {
+        ov.set_dark_mode(dark);
+    }
     for (label, round) in [("settings", false), ("result-card", true), ("ask-ai", true)] {
         if let Some(w) = app.get_webview_window(label) {
             apply_window_chrome(&w, dark, round);

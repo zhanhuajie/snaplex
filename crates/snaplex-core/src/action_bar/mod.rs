@@ -1,3 +1,4 @@
+pub mod icons;
 pub mod toast;
 
 #[cfg(windows)]
@@ -312,12 +313,12 @@ impl NativeActionBar {
         };
         use windows::Win32::Graphics::Gdi::{
             BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
-            CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint,
-            FillRect, GetStockObject, InvalidateRect, LineTo, MonitorFromPoint, MoveToEx,
-            Rectangle, RoundRect, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
-            CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_LEFT, DT_NOPREFIX,
-            DT_SINGLELINE, DT_VCENTER, FW_MEDIUM, FW_SEMIBOLD, MONITOR_DEFAULTTONEAREST,
-            NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+            CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
+            InvalidateRect, LineTo, MonitorFromPoint, MoveToEx, RoundRect, SelectObject,
+            SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+            DEFAULT_PITCH, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_MEDIUM,
+            FW_SEMIBOLD, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID,
+            SRCCOPY, TRANSPARENT,
         };
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -410,72 +411,14 @@ impl NativeActionBar {
                     scale_fn: &dyn Fn(i32) -> i32,
                     color: COLORREF,
                 ) {
-                    let stroke = scale_fn(1).max(1);
-                    let pen = CreatePen(PS_SOLID, stroke, color);
-                    let old_pen = SelectObject(dc, pen.into());
-                    let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-                    let s = scale_fn(5).max(4);
-                    let d1 = scale_fn(1).max(1);
-                    let d2 = scale_fn(2).max(2);
-                    let d3 = scale_fn(3).max(2);
-
-                    match idx {
-                        // Copy: overlapping rectangles
-                        0 => {
-                            let _ = Rectangle(dc, cx - s, cy - s + d2, cx + s - d2, cy + s);
-                            let _ = MoveToEx(dc, cx - s + d3, cy - s + d2, None);
-                            let _ = LineTo(dc, cx - s + d3, cy - s);
-                            let _ = LineTo(dc, cx + s, cy - s);
-                            let _ = LineTo(dc, cx + s, cy + s - d3);
-                            let _ = LineTo(dc, cx + s - d2, cy + s - d3);
-                        }
-                        // Translate: globe with meridian & equator
-                        1 => {
-                            let _ = Ellipse(dc, cx - s, cy - s, cx + s, cy + s);
-                            let _ = MoveToEx(dc, cx - s + d1, cy, None);
-                            let _ = LineTo(dc, cx + s - d1, cy);
-                            let _ = MoveToEx(dc, cx, cy - s + d1, None);
-                            let _ = LineTo(dc, cx, cy + s - d1);
-                        }
-                        // Intensive: crisp 4-point sparkle star
-                        2 => {
-                            let _ = MoveToEx(dc, cx, cy - s, None);
-                            let _ = LineTo(dc, cx + s / 3, cy - s / 3);
-                            let _ = LineTo(dc, cx + s, cy);
-                            let _ = LineTo(dc, cx + s / 3, cy + s / 3);
-                            let _ = LineTo(dc, cx, cy + s);
-                            let _ = LineTo(dc, cx - s / 3, cy + s / 3);
-                            let _ = LineTo(dc, cx - s, cy);
-                            let _ = LineTo(dc, cx - s / 3, cy - s / 3);
-                            let _ = LineTo(dc, cx, cy - s);
-                        }
-                        // Ask AI: chat bubble
-                        3 => {
-                            let _ = RoundRect(
-                                dc,
-                                cx - s,
-                                cy - s,
-                                cx + s,
-                                cy + s - d2,
-                                d3,
-                                d3,
-                            );
-                            let _ = MoveToEx(dc, cx - s / 2, cy + s - d2, None);
-                            let _ = LineTo(dc, cx - s / 2 - d2, cy + s + d1);
-                            let _ = LineTo(dc, cx, cy + s - d2);
-                        }
-                        // Search: magnifying glass
-                        _ => {
-                            let r = (s * 2) / 3;
-                            let _ = Ellipse(dc, cx - s, cy - s, cx - s + r * 2, cy - s + r * 2);
-                            let _ = MoveToEx(dc, cx - s + r * 2 - d2, cy - s + r * 2 - d2, None);
-                            let _ = LineTo(dc, cx + s, cy + s);
-                        }
-                    }
-
-                    SelectObject(dc, old_brush);
-                    SelectObject(dc, old_pen);
-                    let _ = DeleteObject(pen.into());
+                    let icon = match idx {
+                        0 => icons::UiIcon::Copy,
+                        1 => icons::UiIcon::Globe,
+                        2 => icons::UiIcon::Sparkles,
+                        3 => icons::UiIcon::MessageSquare,
+                        _ => icons::UiIcon::Search,
+                    };
+                    icons::draw_ui_icon(dc, icon, cx, cy, scale_fn(14).max(12), color);
                 }
 
                 unsafe extern "system" fn wnd_proc(
@@ -541,9 +484,9 @@ impl NativeActionBar {
 
                                 let dark = st.dark_mode.load(Ordering::Acquire);
                                 let border_color = if dark {
-                                    COLORREF(0x0046_3931)
+                                    COLORREF(0x0026_2626) // #262626
                                 } else {
-                                    COLORREF(0x00E1_D5CB)
+                                    COLORREF(0x00E5_E5E5) // #E5E5E5
                                 };
                                 let _ = DwmSetWindowAttribute(
                                     hwnd,
@@ -772,7 +715,7 @@ impl NativeActionBar {
                                     press_col,
                                     focus_fill_col,
                                     txt_col,
-                                    accent_col,
+                                    icon_muted_col,
                                     focus_col,
                                     badge_bg_col,
                                     badge_txt_col,
@@ -780,33 +723,33 @@ impl NativeActionBar {
                                     badge_focus_txt_col,
                                 ) = if dark {
                                     (
-                                        COLORREF(0x001F_1613), // #13161F
-                                        COLORREF(0x003B_2E27), // subtle divider
-                                        COLORREF(0x0033_2721), // hover pill
-                                        COLORREF(0x0046_362E), // press pill
-                                        COLORREF(0x003F_2B17), // #172B3F soft sky focus fill
-                                        COLORREF(0x00FA_F6F4), // #F4F6FA
-                                        COLORREF(0x00F8_BD38), // #38BDF8 Sky 400
-                                        COLORREF(0x00E9_A50E), // #0EA5E9 focus outline
-                                        COLORREF(0x003B_2B25), // #252B3B keycap bg
-                                        COLORREF(0x00B8_A59A), // #9AA5B8 keycap text
-                                        COLORREF(0x00A1_6903), // #0369A1 focused keycap bg
-                                        COLORREF(0x00FF_FFFF), // #FFFFFF focused keycap text
+                                        COLORREF(0x0014_1414), // #141414 popover
+                                        COLORREF(0x0026_2626), // #262626 divider
+                                        COLORREF(0x0026_2626), // #262626 hover pill
+                                        COLORREF(0x0033_3333), // #333333 press pill
+                                        COLORREF(0x0026_2626), // #262626 focus fill
+                                        COLORREF(0x00FA_FAFA), // #FAFAFA foreground
+                                        COLORREF(0x00A3_A3A3), // #A3A3A3 muted icon
+                                        COLORREF(0x00A3_A3A3), // #A3A3A3 focus border
+                                        COLORREF(0x0026_2626), // #262626 keycap bg
+                                        COLORREF(0x00A3_A3A3), // #A3A3A3 keycap text
+                                        COLORREF(0x00FA_FAFA), // #FAFAFA focused keycap bg
+                                        COLORREF(0x0017_1717), // #171717 focused keycap text
                                     )
                                 } else {
                                     (
-                                        COLORREF(0x00FF_FFFF), // #FFFFFF
-                                        COLORREF(0x00F0_E8E2), // #E2E8F0
-                                        COLORREF(0x00F9_F5F1), // #F1F5F9
-                                        COLORREF(0x00F0_E8E2), // #E2E8F0
-                                        COLORREF(0x00FE_F2E0), // #E0F2FE Sky 100 focus fill
-                                        COLORREF(0x002A_170F), // #0F172A
-                                        COLORREF(0x00A1_6903), // #0369A1 Sky 700 (WCAG AA)
-                                        COLORREF(0x00A1_6903), // #0369A1 focus outline
-                                        COLORREF(0x00F0_E8E2), // #E2E8F0 keycap bg
-                                        COLORREF(0x0069_5547), // #475569 keycap text
-                                        COLORREF(0x00A1_6903), // #0369A1 focused keycap bg
-                                        COLORREF(0x00FF_FFFF), // #FFFFFF focused keycap text
+                                        COLORREF(0x00FF_FFFF), // #FFFFFF popover
+                                        COLORREF(0x00E5_E5E5), // #E5E5E5 divider
+                                        COLORREF(0x00F5_F5F5), // #F5F5F5 hover pill
+                                        COLORREF(0x00E5_E5E5), // #E5E5E5 press pill
+                                        COLORREF(0x00F5_F5F5), // #F5F5F5 focus fill
+                                        COLORREF(0x000A_0A0A), // #0A0A0A foreground
+                                        COLORREF(0x0066_6666), // #666666 muted icon
+                                        COLORREF(0x0017_1717), // #171717 focus border
+                                        COLORREF(0x00F5_F5F5), // #F5F5F5 keycap bg
+                                        COLORREF(0x0066_6666), // #666666 keycap text
+                                        COLORREF(0x0017_1717), // #171717 focused keycap bg
+                                        COLORREF(0x00FA_FAFA), // #FAFAFA focused keycap text
                                     )
                                 };
 
@@ -921,10 +864,10 @@ impl NativeActionBar {
                                         let _ = DeleteObject(hp.into());
                                     }
 
-                                    let item_color = if idx == 2 || is_focused {
-                                        accent_col
-                                    } else {
+                                    let icon_color = if is_hovered || is_pressed || is_focused {
                                         txt_col
+                                    } else {
+                                        icon_muted_col
                                     };
                                     let icon_cx =
                                         l + st.scale(if st.keyboard_nav { 14 } else { 15 });
@@ -935,10 +878,10 @@ impl NativeActionBar {
                                         icon_cx,
                                         icon_cy,
                                         &|px| st.scale(px),
-                                        item_color,
+                                        icon_color,
                                     );
 
-                                    SetTextColor(mem_dc, item_color);
+                                    SetTextColor(mem_dc, txt_col);
                                     let mut label: Vec<u16> =
                                         action.label_zh().encode_utf16().collect();
                                     let mut rc = RECT {

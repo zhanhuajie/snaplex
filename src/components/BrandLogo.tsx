@@ -1,10 +1,19 @@
-import React from "react";
+import React, { useId } from "react";
 
 interface BrandLogoProps {
   className?: string;
 }
 
+const STAR_PATH =
+  "M32 19 Q34.9 29.1 45 32 Q34.9 34.9 32 45 Q29.1 34.9 19 32 Q29.1 29.1 32 19 Z";
+
 export const BrandLogo: React.FC<BrandLogoProps> = ({ className = "h-7 w-7" }) => {
+  const uid = useId().replace(/:/g, "");
+  const bracketGradId = `snaplex-bracket-${uid}`;
+  const prismUlGradId = `snaplex-prism-ul-${uid}`;
+  const prismLrGradId = `snaplex-prism-lr-${uid}`;
+  const prismClipId = `snaplex-prism-clip-${uid}`;
+
   return (
     <svg
       viewBox="0 0 64 64"
@@ -14,65 +23,67 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({ className = "h-7 w-7" }) =
       aria-hidden="true"
     >
       <defs>
-        <linearGradient id="snaplex-bg" x1="4" y1="4" x2="60" y2="60" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#0C1324" />
-          <stop offset="55%" stopColor="#162952" />
-          <stop offset="100%" stopColor="#0F172A" />
-        </linearGradient>
-        <linearGradient id="snaplex-bracket" x1="12" y1="52" x2="52" y2="12" gradientUnits="userSpaceOnUse">
+        <linearGradient
+          id={bracketGradId}
+          x1="5"
+          y1="5"
+          x2="59"
+          y2="59"
+          gradientUnits="userSpaceOnUse"
+        >
           <stop offset="0%" stopColor="#0EA5E9" />
-          <stop offset="100%" stopColor="#7DD3FC" />
+          <stop offset="50%" stopColor="#0284C7" />
+          <stop offset="100%" stopColor="#2563EB" />
         </linearGradient>
-        <radialGradient id="snaplex-glow" cx="32" cy="32" r="18" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#38BDF8" stopOpacity="0.45" />
-          <stop offset="100%" stopColor="#38BDF8" stopOpacity="0" />
-        </radialGradient>
+        <linearGradient
+          id={prismUlGradId}
+          x1="19"
+          y1="19"
+          x2="45"
+          y2="45"
+          gradientUnits="userSpaceOnUse"
+        >
+          <stop offset="0%" stopColor="#14B8F5" />
+          <stop offset="100%" stopColor="#0284C7" />
+        </linearGradient>
+        <linearGradient
+          id={prismLrGradId}
+          x1="19"
+          y1="19"
+          x2="45"
+          y2="45"
+          gradientUnits="userSpaceOnUse"
+        >
+          <stop offset="0%" stopColor="#1D6FE8" />
+          <stop offset="100%" stopColor="#2563EB" />
+        </linearGradient>
+        <clipPath id={prismClipId}>
+          <polygon points="0,0 64,0 0,64" />
+        </clipPath>
       </defs>
-      <rect
-        x="3"
-        y="3"
-        width="58"
-        height="58"
-        rx="14"
-        fill="url(#snaplex-bg)"
-        stroke="#38BDF8"
-        strokeOpacity="0.35"
-        strokeWidth="1.5"
-      />
-      <circle cx="32" cy="32" r="18" fill="url(#snaplex-glow)" />
-      {/* Four viewfinder corner brackets */}
+
+      {/* Two 180-degree symmetric interlocking rounded-elbow viewfinder brackets */}
       <path
-        d="M14 23V16C14 14.8954 14.8954 14 16 14H23"
-        stroke="url(#snaplex-bracket)"
-        strokeWidth="4.2"
+        d="M 9.5 35.5 V 17 A 7.5 7.5 0 0 1 17 9.5 H 35.5"
+        stroke={`url(#${bracketGradId})`}
+        strokeWidth="9"
         strokeLinecap="round"
         strokeLinejoin="round"
       />
       <path
-        d="M41 14H48C49.1046 14 50 14.8954 50 16V23"
-        stroke="url(#snaplex-bracket)"
-        strokeWidth="4.2"
+        d="M 54.5 28.5 V 47 A 7.5 7.5 0 0 1 47 54.5 H 28.5"
+        stroke={`url(#${bracketGradId})`}
+        strokeWidth="9"
         strokeLinecap="round"
         strokeLinejoin="round"
       />
+
+      {/* Central faceted 4-point AI prism star (clipped half for zero-seam crease) */}
+      <path d={STAR_PATH} fill={`url(#${prismLrGradId})`} />
       <path
-        d="M14 41V48C14 49.1046 14.8954 50 16 50H23"
-        stroke="url(#snaplex-bracket)"
-        strokeWidth="4.2"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-      <path
-        d="M50 41V48C50 49.1046 49.1046 50 48 50H41"
-        stroke="url(#snaplex-bracket)"
-        strokeWidth="4.2"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-      {/* Center 4-point AI prism star */}
-      <path
-        d="M32 18.5C33.4 26.8 37.2 30.6 45.5 32C37.2 33.4 33.4 37.2 32 45.5C30.6 37.2 26.8 33.4 18.5 32C26.8 30.6 30.6 26.8 32 18.5Z"
-        fill="#FFFFFF"
+        d={STAR_PATH}
+        fill={`url(#${prismUlGradId})`}
+        clipPath={`url(#${prismClipId})`}
       />
     </svg>
   );

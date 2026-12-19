@@ -57,7 +57,7 @@ pub fn compute_toast_bounds(
     work_area: (i32, i32, i32, i32),
 ) -> (i32, i32, i32, i32) {
     let scale = (dpi.max(96) as f32) / 96.0;
-    let pad_left = (20.0 * scale).round() as i32; // accent bar + gap
+    let pad_left = (34.0 * scale).round() as i32; // status icon + gap
     let pad_right = (16.0 * scale).round() as i32;
     let min_w = (200.0 * scale).round() as i32;
     let max_w = (540.0 * scale).round() as i32;
@@ -256,9 +256,9 @@ impl NativeToast {
 
                                 let dark = st.dark_mode.load(Ordering::Acquire);
                                 let border_color = if dark {
-                                    COLORREF(0x004A_3F3A) // subtle slate border
+                                    COLORREF(0x0026_2626) // #262626
                                 } else {
-                                    COLORREF(0x00E1_D5CB) // #CBD5E1
+                                    COLORREF(0x00E5_E5E5) // #E5E5E5
                                 };
                                 let _ = DwmSetWindowAttribute(
                                     hwnd,
@@ -319,43 +319,64 @@ impl NativeToast {
                                 let old_bmp = SelectObject(mem_dc, mem_bmp.into());
 
                                 let dark = st.dark_mode.load(Ordering::Acquire);
-                                let (bg_col, txt_col) = if dark {
-                                    // #13161F -> BGR 0x001F1613, text #F4F6FA -> BGR 0x00FAF6F4
-                                    (COLORREF(0x001F_1613), COLORREF(0x00FA_F6F4))
+                                let (bg_col, txt_col, muted_col) = if dark {
+                                    // #141414 bg, #FAFAFA text, #A3A3A3 muted icon
+                                    (
+                                        COLORREF(0x0014_1414),
+                                        COLORREF(0x00FA_FAFA),
+                                        COLORREF(0x00A3_A3A3),
+                                    )
                                 } else {
-                                    // #FFFFFF -> BGR 0x00FFFFFF, text #0F172A -> BGR 0x002A170F
-                                    (COLORREF(0x00FF_FFFF), COLORREF(0x002A_170F))
-                                };
-                                let accent_col = match st.current_kind {
-                                    ToastKind::Success => COLORREF(0x0081_B910), // #10B981
-                                    ToastKind::Warning => COLORREF(0x000B_9EF5), // #F59E0B
-                                    ToastKind::Error => COLORREF(0x0044_44EF),   // #EF4444
-                                    ToastKind::Info => COLORREF(0x00E9_A50E),    // #0EA5E9
+                                    // #FFFFFF bg, #0A0A0A text, #666666 muted icon
+                                    (
+                                        COLORREF(0x00FF_FFFF),
+                                        COLORREF(0x000A_0A0A),
+                                        COLORREF(0x0066_6666),
+                                    )
                                 };
 
                                 let bg_brush = CreateSolidBrush(bg_col);
                                 FillRect(mem_dc, &rc, bg_brush);
                                 let _ = DeleteObject(bg_brush.into());
 
-                                // Crisp left semantic accent strip
+                                // Crisp monochrome Lucide-style status icon (matching shadcn Toast.tsx)
                                 let scale = (st.dpi.max(96) as f32) / 96.0;
-                                let bar_w = (4.0 * scale).round().max(3.0) as i32;
-                                let accent_rc = RECT {
-                                    left: 0,
-                                    top: 0,
-                                    right: bar_w,
-                                    bottom: h,
+                                let (icon, icon_col) = match st.current_kind {
+                                    ToastKind::Success => (
+                                        crate::action_bar::icons::UiIcon::CheckCircle,
+                                        txt_col,
+                                    ),
+                                    ToastKind::Warning => (
+                                        crate::action_bar::icons::UiIcon::AlertTriangle,
+                                        txt_col,
+                                    ),
+                                    ToastKind::Error => (
+                                        crate::action_bar::icons::UiIcon::AlertCircle,
+                                        txt_col,
+                                    ),
+                                    ToastKind::Info => (
+                                        crate::action_bar::icons::UiIcon::Info,
+                                        muted_col,
+                                    ),
                                 };
-                                let accent_brush = CreateSolidBrush(accent_col);
-                                FillRect(mem_dc, &accent_rc, accent_brush);
-                                let _ = DeleteObject(accent_brush.into());
+                                let icon_cx = (18.0 * scale).round() as i32;
+                                let icon_cy = h / 2;
+                                let icon_sz = (14.0 * scale).round().max(12.0) as i32;
+                                crate::action_bar::icons::draw_ui_icon(
+                                    mem_dc,
+                                    icon,
+                                    icon_cx,
+                                    icon_cy,
+                                    icon_sz,
+                                    icon_col,
+                                );
 
                                 let font = create_toast_font(st.dpi);
                                 let old_font = SelectObject(mem_dc, font.into());
                                 SetBkMode(mem_dc, TRANSPARENT);
                                 SetTextColor(mem_dc, txt_col);
 
-                                let pad_left = (16.0 * scale).round() as i32;
+                                let pad_left = (32.0 * scale).round() as i32;
                                 let pad_right = (14.0 * scale).round() as i32;
                                 let mut text_rc = RECT {
                                     left: pad_left,

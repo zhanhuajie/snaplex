@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { AlertCircle, Copy, Languages, Loader2, ScanText, X } from "lucide-react";
+import { useTheme } from "@/hooks/useTheme";
 import {
   computeOverlayToolbarAndBadge,
   resizeOverlayRect,
@@ -55,6 +56,7 @@ function findScaleAtPhysicalPoint(
 }
 
 export const OverlayWindow: React.FC<{ frameId: string }> = ({ frameId }) => {
+  useTheme();
   const overlayMode = useMemo<OverlayMode>(() => {
     const m = new URLSearchParams(window.location.search).get("mode");
     if (m === "silent_ocr" || m === "translate") return m;
@@ -531,7 +533,7 @@ export const OverlayWindow: React.FC<{ frameId: string }> = ({ frameId }) => {
 
             {/* Interior drag-to-move zone */}
             <div
-              className="absolute cursor-move ring-1.5 ring-white/90"
+              className="absolute cursor-move border-[1.5px] border-dashed border-neutral-400"
               style={{ left: rect.x, top: rect.y, width: rect.w, height: rect.h }}
               onMouseDown={(e) => beginHandle("move", e)}
             />
@@ -588,7 +590,7 @@ export const OverlayWindow: React.FC<{ frameId: string }> = ({ frameId }) => {
             {/* Dimension & local-monitor DPI badge */}
             {physicalRect && (
               <div
-                className="pointer-events-none absolute z-20 rounded-md border border-white/15 bg-neutral-950/90 px-2.5 py-0.5 font-mono text-xs font-medium text-neutral-100 shadow-lg backdrop-blur-sm"
+                className="pointer-events-none absolute z-20 rounded-md border border-border bg-popover/95 px-2.5 py-0.5 font-mono text-xs font-medium text-popover-foreground shadow-lg backdrop-blur-sm"
                 style={{ left: badgePos.left, top: badgePos.top }}
               >
                 {physicalRect.width} × {physicalRect.height} px
@@ -601,7 +603,7 @@ export const OverlayWindow: React.FC<{ frameId: string }> = ({ frameId }) => {
               <div
                 role="toolbar"
                 aria-label="截图选区操作"
-                className="absolute z-30 flex items-center gap-1 rounded-lg border border-white/15 bg-neutral-950/90 p-1 text-xs text-neutral-100 shadow-2xl backdrop-blur-md"
+                className="absolute z-30 flex items-center gap-1 rounded-lg border border-border bg-popover/95 p-1 text-xs text-popover-foreground shadow-2xl backdrop-blur-md"
                 style={{ left: toolbarPos.left, top: toolbarPos.top }}
                 onMouseDown={(e) => e.stopPropagation()}
                 onDoubleClick={(e) => e.stopPropagation()}
@@ -611,7 +613,7 @@ export const OverlayWindow: React.FC<{ frameId: string }> = ({ frameId }) => {
                   disabled={Boolean(busy)}
                   onClick={() => void runCopyImage(physicalRect)}
                   title="复制图像到剪贴板 (Enter / Ctrl+C)"
-                  className="inline-flex items-center gap-1.5 rounded-md bg-white px-3 py-1.5 font-medium text-neutral-950 transition-colors hover:bg-neutral-200 disabled:opacity-50 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-50 cursor-pointer"
                 >
                   <Copy className="h-3.5 w-3.5" />
                   <span>复制</span>
@@ -622,7 +624,7 @@ export const OverlayWindow: React.FC<{ frameId: string }> = ({ frameId }) => {
                   disabled={Boolean(busy)}
                   onClick={() => void runOcrCopy(physicalRect)}
                   title="识别文字并直接复制到剪贴板"
-                  className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 font-medium text-neutral-200 transition-colors hover:bg-white/10 hover:text-white disabled:opacity-50 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground disabled:opacity-50 cursor-pointer"
                 >
                   <ScanText className="h-3.5 w-3.5" />
                   <span>识别文本</span>
@@ -632,19 +634,19 @@ export const OverlayWindow: React.FC<{ frameId: string }> = ({ frameId }) => {
                   disabled={Boolean(busy)}
                   onClick={() => void runTranslateCrop(physicalRect)}
                   title="识别并翻译选区内容"
-                  className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 font-medium text-neutral-200 transition-colors hover:bg-white/10 hover:text-white disabled:opacity-50 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground disabled:opacity-50 cursor-pointer"
                 >
                   <Languages className="h-3.5 w-3.5" />
                   <span>翻译</span>
                 </button>
-                <div className="mx-0.5 h-4 w-px bg-white/15" />
+                <div className="mx-0.5 h-4 w-px bg-border" />
                 <button
                   type="button"
                   disabled={Boolean(busy)}
                   onClick={handleCancel}
                   aria-label="取消截图"
                   title="取消截图 (Esc)"
-                  className="inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-neutral-300 transition-colors hover:bg-white/10 hover:text-white disabled:opacity-50 cursor-pointer"
+                  className="inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground disabled:opacity-50 cursor-pointer"
                 >
                   <X className="h-3.5 w-3.5" />
                   <span>取消</span>
@@ -658,15 +660,17 @@ export const OverlayWindow: React.FC<{ frameId: string }> = ({ frameId }) => {
       {/* Live 4x Magnifier (hidden until first cursor movement) */}
       {showMagnifier && (
         <div
-          className="pointer-events-none fixed z-30 overflow-hidden rounded-lg border border-white/20 bg-neutral-950/95 shadow-2xl"
+          className="pointer-events-none fixed z-30 overflow-hidden rounded-lg border border-border bg-popover/95 shadow-2xl"
           style={{ left: magLeft, top: magTop, width: 116 }}
         >
           <div className="relative h-28 w-28">
             <canvas ref={magCanvasRef} width={112} height={112} className="h-full w-full" />
-            <div className="pointer-events-none absolute inset-y-0 left-1/2 w-px bg-white/75" />
-            <div className="pointer-events-none absolute inset-x-0 top-1/2 h-px bg-white/75" />
+            <div className="pointer-events-none absolute inset-y-0 left-1/2 w-[3px] -translate-x-1/2 bg-black/75" />
+            <div className="pointer-events-none absolute inset-x-0 top-1/2 h-[3px] -translate-y-1/2 bg-black/75" />
+            <div className="pointer-events-none absolute inset-y-0 left-1/2 w-px -translate-x-1/2 bg-white" />
+            <div className="pointer-events-none absolute inset-x-0 top-1/2 h-px -translate-y-1/2 bg-white" />
           </div>
-          <div className="border-t border-white/15 px-1.5 py-1 text-center font-mono text-xs text-neutral-200">
+          <div className="border-t border-border px-1.5 py-1 text-center font-mono text-xs text-popover-foreground">
             {physicalRect && hasSelection
               ? `${physicalRect.width}×${physicalRect.height}`
               : `${physicalCursor.x}, ${physicalCursor.y}`}
@@ -676,12 +680,12 @@ export const OverlayWindow: React.FC<{ frameId: string }> = ({ frameId }) => {
 
       {/* Clean Top-Center Mode Capsule (auto-fades while dragging or when selection is active) */}
       <div
-        className={`pointer-events-none fixed left-1/2 top-4 z-30 -translate-x-1/2 rounded-full border border-white/15 bg-neutral-950/85 px-4 py-1.5 text-xs font-medium text-neutral-100 shadow-xl backdrop-blur-md transition-opacity duration-150 ${
+        className={`pointer-events-none fixed left-1/2 top-4 z-30 -translate-x-1/2 rounded-full border border-border bg-popover/90 px-4 py-1.5 text-xs font-medium text-popover-foreground shadow-xl backdrop-blur-md transition-opacity duration-150 ${
           busy || !hasSelection ? "opacity-100" : "opacity-0"
         }`}
       >
         {busy ? (
-          <span className="inline-flex items-center gap-2 text-neutral-100">
+          <span className="inline-flex items-center gap-2 text-popover-foreground">
             <Loader2 className="h-3.5 w-3.5 animate-spin" />
             <span>{busy}</span>
           </span>
