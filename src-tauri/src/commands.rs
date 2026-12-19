@@ -6,13 +6,16 @@ use crate::state::{
     HotkeyConflict, ResultCardInitPayload, ResultCardKind, SaveConfigResult, StreamScope,
 };
 use snaplex_core::ai::{
-    build_ask_ai_messages, build_intensive_messages, build_quick_translate_messages,
+    build_ask_ai_messages_with_search, build_intensive_messages, build_quick_translate_messages,
     build_vlm_ocr_messages, build_vlm_translate_messages, builtin_provider_presets,
-    encode_bgra_for_vlm, fetch_provider_models as core_fetch_provider_models, merge_capabilities,
-    open_url_in_default_browser, refresh_models_dev_catalog, resolve_intensive_mode,
-    stream_chat_completion, test_provider_connection as core_test_provider, AiError, AiErrorKind,
-    AskAiTurn, ConnectionTestResult, FetchModelsResult, IntensiveMode, ModelCapabilities,
-    ProviderPreset, StreamChunk, StreamCompletionResult,
+    deepseek_native_search_tools, encode_bgra_for_vlm, execute_read_url, execute_web_search,
+    fetch_provider_models as core_fetch_provider_models, format_fetch_result_for_tool,
+    format_search_results_for_tool, is_deepseek_official_url, merge_capabilities,
+    open_url_in_default_browser, openai_web_search_tools, refresh_models_dev_catalog,
+    resolve_intensive_mode, stream_chat_completion, test_provider_connection as core_test_provider,
+    AiError, AiErrorKind, AskAiTurn, ChatMessage, ConnectionTestResult, FetchModelsResult,
+    IntensiveMode, ModelCapabilities, ProviderPreset, StreamChunk, StreamCompletionResult,
+    WebSearchSource,
 };
 use std::collections::HashMap;
 use snaplex_core::capture::clipboard::{write_clipboard_unicode_text, write_image_dual_format};
@@ -645,8 +648,44 @@ fn send_stream_chunk(channel: &Channel<AiStreamEvent>, request_id: &str, chunk: 
             request_id: request_id.to_string(),
             delta: delta.to_string(),
         },
+        StreamChunk::ServerToolStatus(msg) => AiStreamEvent::ToolStatus {
+            request_id: request_id.to_string(),
+            message: msg.to_string(),
+        },
     };
     let _ = channel.send(ev);
+}
+
+fn push_unique_source(list: &mut Vec<WebSearchSource>, src: WebSearchSource) {
+    let key = src.url.trim().to_ascii_lowercase();
+    if key.is_empty() || list.len() >= 8 {
+        return;
+    }
+    if list
+        .iter()
+        .any(|existing| existing.url.trim().eq_ignore_ascii_case(&key))
+    {
+        return;
+    }
+    list.push(src);
+}
+
+fn display_host_or_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(after_scheme) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+    {
+        let host = after_scheme
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !host.is_empty() {
+            return host.to_string();
+        }
+    }
+    trimmed.chars().take(60).collect()
 }
 
 #[tauri::command]
@@ -715,6 +754,7 @@ pub async fn start_translate_stream(
                     elapsed_ms: t0.elapsed().as_millis() as u64,
                     from_cache: false,
                     finish_reason: out.finish_reason,
+                    sources: Vec::new(),
                 });
             }
         }
@@ -764,6 +804,7 @@ pub async fn start_intensive_stream(
                 elapsed_ms: t0.elapsed().as_millis() as u64,
                 from_cache: true,
                 finish_reason: None,
+                sources: Vec::new(),
             });
             return Ok(());
         }
@@ -835,6 +876,7 @@ pub async fn start_intensive_stream(
                     elapsed_ms: t0.elapsed().as_millis() as u64,
                     from_cache: false,
                     finish_reason: out.finish_reason,
+                    sources: Vec::new(),
                 });
             }
         }
@@ -914,6 +956,7 @@ pub async fn start_vlm_translate_stream(
                     elapsed_ms: t0.elapsed().as_millis() as u64,
                     from_cache: false,
                     finish_reason: out.finish_reason,
+                    sources: Vec::new(),
                 });
             }
         }
@@ -956,7 +999,9 @@ pub async fn start_ask_ai_stream(
             .map(|s| format!("snaplex-ask-{s}"))
             .unwrap_or_else(|| format!("snaplex-ask-{request_id}")),
     );
-    let msgs = build_ask_ai_messages(selected_text.as_deref(), &history, &question);
+    let search_backend = state.resolve_web_search_backend();
+    let mut msgs =
+        build_ask_ai_messages_with_search(selected_text.as_deref(), &history, &question, true);
     let cancel_token = state.register_stream(&request_id, StreamScope::AskAi);
 
     let _ = channel.send(AiStreamEvent::Started {
@@ -966,51 +1011,288 @@ pub async fn start_ask_ai_stream(
         from_cache: false,
     });
 
-    let req_id_delta = request_id.clone();
-    let ch_delta = channel.clone();
-    let res = stream_chat_completion(&endpoint, &msgs, cancel_token, move |chunk| {
-        send_stream_chunk(&ch_delta, &req_id_delta, chunk);
-    })
-    .await;
+    // Path A: Active Ask AI provider is DeepSeek official API -> try native server-side web search first.
+    if is_deepseek_official_url(&endpoint.base_url) {
+        endpoint.tools = Some(deepseek_native_search_tools());
+        let req_id_delta = request_id.clone();
+        let ch_delta = channel.clone();
+        let res = stream_chat_completion(&endpoint, &msgs, cancel_token.clone(), move |chunk| {
+            send_stream_chunk(&ch_delta, &req_id_delta, chunk);
+        })
+        .await;
 
-    state.finish_stream(&request_id);
-    match res {
-        Ok(out) => {
-            if out.content.trim().is_empty() {
-                tracing::warn!(
-                    model = %endpoint.model,
-                    finish_reason = ?out.finish_reason,
-                    reasoning_chars = out.reasoning.chars().count(),
-                    "ask ai stream completed with empty content"
-                );
-                let _ = channel.send(AiStreamEvent::Error {
-                    request_id,
-                    error: empty_response_error(&out),
-                });
-            } else {
-                if out.finish_reason.as_deref() == Some("length") {
+        match res {
+            Ok(out) => {
+                state.finish_stream(&request_id);
+                if out.content.trim().is_empty() {
                     tracing::warn!(
                         model = %endpoint.model,
-                        content_chars = out.content.chars().count(),
-                        "ask ai stream truncated by length limit"
+                        finish_reason = ?out.finish_reason,
+                        reasoning_chars = out.reasoning.chars().count(),
+                        "ask ai native search stream completed with empty content"
                     );
+                    let _ = channel.send(AiStreamEvent::Error {
+                        request_id,
+                        error: empty_response_error(&out),
+                    });
+                } else {
+                    if out.finish_reason.as_deref() == Some("length") {
+                        tracing::warn!(
+                            model = %endpoint.model,
+                            content_chars = out.content.chars().count(),
+                            "ask ai stream truncated by length limit"
+                        );
+                    }
+                    let _ = channel.send(AiStreamEvent::Done {
+                        request_id,
+                        full_text: out.content,
+                        elapsed_ms: t0.elapsed().as_millis() as u64,
+                        from_cache: false,
+                        finish_reason: out.finish_reason,
+                        sources: out.citations,
+                    });
                 }
-                let _ = channel.send(AiStreamEvent::Done {
+                return Ok(());
+            }
+            Err(err) if matches!(err.status_code, Some(400) | Some(422)) => {
+                tracing::warn!(
+                    model = %endpoint.model,
+                    status = ?err.status_code,
+                    error = %err.message,
+                    "DeepSeek native web search rejected; falling back to function tool calling"
+                );
+            }
+            Err(err) => {
+                state.finish_stream(&request_id);
+                let _ = channel.send(AiStreamEvent::Error {
                     request_id,
-                    full_text: out.content,
-                    elapsed_ms: t0.elapsed().as_millis() as u64,
-                    from_cache: false,
-                    finish_reason: out.finish_reason,
+                    error: err,
                 });
+                return Ok(());
             }
         }
-        Err(err) => {
+    }
+
+    // Path B: OpenAI-compatible function tool loop backed by DeepSeek Search API (or keyless fallback).
+    const MAX_TOOL_ROUNDS: usize = 4;
+    let mut collected_sources: Vec<WebSearchSource> = Vec::new();
+    let mut tools_enabled = true;
+
+    for round in 0..=MAX_TOOL_ROUNDS {
+        if cancel_token.is_cancelled() {
+            state.finish_stream(&request_id);
             let _ = channel.send(AiStreamEvent::Error {
                 request_id,
-                error: err,
+                error: AiError::new(AiErrorKind::Cancelled, "已停止生成"),
+            });
+            return Ok(());
+        }
+
+        let allow_tools = tools_enabled && round < MAX_TOOL_ROUNDS;
+        endpoint.tools = allow_tools.then(openai_web_search_tools);
+
+        let req_id_delta = request_id.clone();
+        let ch_delta = channel.clone();
+        let res = stream_chat_completion(&endpoint, &msgs, cancel_token.clone(), move |chunk| {
+            send_stream_chunk(&ch_delta, &req_id_delta, chunk);
+        })
+        .await;
+
+        let out = match res {
+            Ok(out) => out,
+            Err(err) if allow_tools && round == 0 && matches!(err.status_code, Some(400) | Some(422)) => {
+                tracing::warn!(
+                    model = %endpoint.model,
+                    status = ?err.status_code,
+                    error = %err.message,
+                    "model/gateway rejected function tools; retrying without web search tools"
+                );
+                tools_enabled = false;
+                continue;
+            }
+            Err(err) => {
+                state.finish_stream(&request_id);
+                let _ = channel.send(AiStreamEvent::Error {
+                    request_id,
+                    error: err,
+                });
+                return Ok(());
+            }
+        };
+
+        for cite in out.citations.iter().cloned() {
+            push_unique_source(&mut collected_sources, cite);
+        }
+
+        if allow_tools && !out.tool_calls.is_empty() {
+            let reasoning_opt = (!out.reasoning.is_empty()).then_some(out.reasoning);
+            msgs.push(ChatMessage::assistant_tool_calls(
+                out.content,
+                reasoning_opt,
+                out.tool_calls.clone(),
+            ));
+
+            for tc in &out.tool_calls {
+                if cancel_token.is_cancelled() {
+                    state.finish_stream(&request_id);
+                    let _ = channel.send(AiStreamEvent::Error {
+                        request_id,
+                        error: AiError::new(AiErrorKind::Cancelled, "已停止生成"),
+                    });
+                    return Ok(());
+                }
+
+                let args: serde_json::Value =
+                    serde_json::from_str(&tc.function.arguments).unwrap_or_default();
+                match tc.function.name.as_str() {
+                    "web_search" => {
+                        let query = args
+                            .get("query")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        let count = args
+                            .get("count")
+                            .and_then(|v| v.as_u64())
+                            .map(|n| n as usize)
+                            .unwrap_or(6);
+                        let status_msg = if query.is_empty() {
+                            "正在联网搜索...".to_string()
+                        } else {
+                            format!("正在联网搜索：{query}")
+                        };
+                        let _ = channel.send(AiStreamEvent::ToolStatus {
+                            request_id: request_id.clone(),
+                            message: status_msg,
+                        });
+                        let tool_text = match execute_web_search(
+                            &search_backend,
+                            &endpoint.proxy,
+                            cancel_token.clone(),
+                            &query,
+                            Some(&question),
+                            count,
+                        )
+                        .await
+                        {
+                            Ok(items) => {
+                                for item in &items {
+                                    push_unique_source(
+                                        &mut collected_sources,
+                                        WebSearchSource {
+                                            title: item.title.clone(),
+                                            url: item.url.clone(),
+                                            snippet: (!item.snippet.is_empty())
+                                                .then(|| item.snippet.clone()),
+                                        },
+                                    );
+                                }
+                                format_search_results_for_tool(&query, &items)
+                            }
+                            Err(err) if err == "cancelled" => {
+                                state.finish_stream(&request_id);
+                                let _ = channel.send(AiStreamEvent::Error {
+                                    request_id,
+                                    error: AiError::new(AiErrorKind::Cancelled, "已停止生成"),
+                                });
+                                return Ok(());
+                            }
+                            Err(err) => format!("Web search error: {err}"),
+                        };
+                        msgs.push(ChatMessage::tool_result(&tc.id, "web_search", tool_text));
+                    }
+                    "read_url" => {
+                        let url = args
+                            .get("url")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        let _ = channel.send(AiStreamEvent::ToolStatus {
+                            request_id: request_id.clone(),
+                            message: format!("正在阅读网页：{}", display_host_or_url(&url)),
+                        });
+                        let tool_text = match execute_read_url(
+                            &search_backend,
+                            &endpoint.proxy,
+                            cancel_token.clone(),
+                            &url,
+                        )
+                        .await
+                        {
+                            Ok(fetched) => {
+                                push_unique_source(
+                                    &mut collected_sources,
+                                    WebSearchSource {
+                                        title: if fetched.title.trim().is_empty() {
+                                            display_host_or_url(&fetched.url)
+                                        } else {
+                                            fetched.title.clone()
+                                        },
+                                        url: fetched.url.clone(),
+                                        snippet: None,
+                                    },
+                                );
+                                format_fetch_result_for_tool(&fetched)
+                            }
+                            Err(err) if err == "cancelled" => {
+                                state.finish_stream(&request_id);
+                                let _ = channel.send(AiStreamEvent::Error {
+                                    request_id,
+                                    error: AiError::new(AiErrorKind::Cancelled, "已停止生成"),
+                                });
+                                return Ok(());
+                            }
+                            Err(err) => format!("Failed to read URL: {err}"),
+                        };
+                        msgs.push(ChatMessage::tool_result(&tc.id, "read_url", tool_text));
+                    }
+                    other => {
+                        msgs.push(ChatMessage::tool_result(
+                            &tc.id,
+                            other,
+                            format!("Unsupported tool: {other}"),
+                        ));
+                    }
+                }
+            }
+            continue;
+        }
+
+        state.finish_stream(&request_id);
+        if out.content.trim().is_empty() {
+            tracing::warn!(
+                model = %endpoint.model,
+                finish_reason = ?out.finish_reason,
+                reasoning_chars = out.reasoning.chars().count(),
+                "ask ai stream completed with empty content"
+            );
+            let _ = channel.send(AiStreamEvent::Error {
+                request_id,
+                error: empty_response_error(&out),
+            });
+        } else {
+            if out.finish_reason.as_deref() == Some("length") {
+                tracing::warn!(
+                    model = %endpoint.model,
+                    content_chars = out.content.chars().count(),
+                    "ask ai stream truncated by length limit"
+                );
+            }
+            let _ = channel.send(AiStreamEvent::Done {
+                request_id,
+                full_text: out.content,
+                elapsed_ms: t0.elapsed().as_millis() as u64,
+                from_cache: false,
+                finish_reason: out.finish_reason,
+                sources: collected_sources,
             });
         }
+        return Ok(());
     }
+
+    state.finish_stream(&request_id);
     Ok(())
 }
 

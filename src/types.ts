@@ -265,6 +265,12 @@ export interface AiError {
   statusCode?: number;
 }
 
+export interface WebSearchSource {
+  title: string;
+  url: string;
+  snippet?: string;
+}
+
 export type AiStreamEvent =
   | {
       event: "started";
@@ -284,12 +290,18 @@ export type AiStreamEvent =
       delta: string;
     }
   | {
+      event: "tool_status";
+      requestId: string;
+      message: string;
+    }
+  | {
       event: "done";
       requestId: string;
       fullText: string;
       elapsedMs: number;
       fromCache: boolean;
       finishReason?: string | null;
+      sources?: WebSearchSource[];
     }
   | {
       event: "error";
@@ -300,6 +312,7 @@ export type AiStreamEvent =
 export interface AskAiTurn {
   role: "user" | "assistant";
   content: string;
+  sources?: WebSearchSource[];
 }
 
 export interface AskAiSessionState {

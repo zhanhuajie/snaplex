@@ -2,6 +2,7 @@ pub mod catalog;
 pub mod gateway;
 pub mod prompts;
 pub mod search;
+pub mod web_search;
 
 pub use catalog::{
     merge_capabilities, parse_models_dev_json, refresh_models_dev_catalog, ModelCapabilities,
@@ -16,10 +17,17 @@ pub use gateway::{
     StreamChunk, StreamCompletionResult,
 };
 pub use prompts::{
-    build_ask_ai_messages, build_intensive_messages, build_quick_translate_messages,
-    build_vlm_ocr_messages, build_vlm_translate_messages, detect_intensive_mode,
-    resolve_intensive_mode, AskAiTurn, ChatContent, ChatMessage, ContentPart, ImageUrlRef,
-    IntensiveMode, ResolvedIntensiveMode,
+    build_ask_ai_messages, build_ask_ai_messages_with_search, build_intensive_messages,
+    build_quick_translate_messages, build_vlm_ocr_messages, build_vlm_translate_messages,
+    current_utc_date_ymd, detect_intensive_mode, resolve_intensive_mode, AskAiTurn, ChatContent,
+    ChatMessage, ContentPart, ImageUrlRef, IntensiveMode, ResolvedIntensiveMode, ToolCall,
+    ToolCallFunction,
+};
+pub use web_search::{
+    deepseek_native_search_tools, deepseek_tools_fetch_url, deepseek_tools_search_url,
+    execute_read_url, execute_web_search, format_fetch_result_for_tool,
+    format_search_results_for_tool, is_deepseek_official_url, openai_web_search_tools,
+    WebFetchResult, WebSearchBackend, WebSearchResultItem, WebSearchSource,
 };
 pub use search::{
     build_search_url, clean_search_query, open_url_in_default_browser, percent_encode_query,

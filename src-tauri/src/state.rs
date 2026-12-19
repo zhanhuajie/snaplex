@@ -9,8 +9,9 @@ use snaplex_core::action_bar::reveal_overlay_window;
 #[cfg(windows)]
 use snaplex_core::capture::{NativeOverlay, OverlayMode};
 use snaplex_core::ai::{
-    resolve_reasoning_param, resolve_temperature, AiEndpointConfig, AiError, AiErrorKind,
-    AskAiTurn, AutoParamScenario, IntensiveMode, ModelCatalog, ResolvedIntensiveMode,
+    is_deepseek_official_url, resolve_reasoning_param, resolve_temperature, AiEndpointConfig,
+    AiError, AiErrorKind, AskAiTurn, AutoParamScenario, IntensiveMode, ModelCatalog,
+    ResolvedIntensiveMode, WebSearchBackend, WebSearchSource,
 };
 use snaplex_core::capture::{
     release_capture_gpu_resources, release_capture_gpu_resources_if_idle, FrameStore,
@@ -103,12 +104,16 @@ pub enum AiStreamEvent {
     #[serde(rename_all = "camelCase")]
     ReasoningDelta { request_id: String, delta: String },
     #[serde(rename_all = "camelCase")]
+    ToolStatus { request_id: String, message: String },
+    #[serde(rename_all = "camelCase")]
     Done {
         request_id: String,
         full_text: String,
         elapsed_ms: u64,
         from_cache: bool,
         finish_reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sources: Vec<WebSearchSource>,
     },
     #[serde(rename_all = "camelCase")]
     Error { request_id: String, error: AiError },
@@ -481,9 +486,50 @@ impl AppState {
             temperature,
             max_tokens: None,
             reasoning_param,
+            tools: None,
             proxy: cfg.proxy,
             session_id: None,
         })
+    }
+
+    /// Resolve the best available web search backend automatically without requiring a settings toggle:
+    /// prefers any configured DeepSeek official API key (enabled first), falling back to keyless search.
+    pub fn resolve_web_search_backend(&self) -> WebSearchBackend {
+        let cfg = self.config.lock().clone();
+        let vault = self.vault.lock();
+
+        let pick = |only_enabled: bool| -> Option<WebSearchBackend> {
+            for p in &cfg.providers {
+                if only_enabled && !p.enabled {
+                    continue;
+                }
+                let is_ds = is_deepseek_official_url(&p.base_url)
+                    || (p.id.to_ascii_lowercase().starts_with("deepseek")
+                        && p.base_url.trim().is_empty());
+                if !is_ds {
+                    continue;
+                }
+                if let Ok(Some(key)) = vault.get_secret(&p.key_ref) {
+                    let trimmed = key.trim();
+                    if !trimmed.is_empty() {
+                        let base = if p.base_url.trim().is_empty() {
+                            "https://api.deepseek.com/v1".to_string()
+                        } else {
+                            p.base_url.clone()
+                        };
+                        return Some(WebSearchBackend::DeepSeekApi {
+                            base_url: base,
+                            api_key: trimmed.to_string(),
+                        });
+                    }
+                }
+            }
+            None
+        };
+
+        pick(true)
+            .or_else(|| pick(false))
+            .unwrap_or(WebSearchBackend::KeylessFallback)
     }
 
     pub fn register_stream(&self, request_id: &str, scope: StreamScope) -> CancellationToken {

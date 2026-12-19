@@ -10,6 +10,8 @@ import {
   ChevronRight,
   Copy,
   Edit3,
+  ExternalLink,
+  Globe,
   History,
   Loader2,
   Pin,
@@ -82,6 +84,7 @@ export const AskAiWindow: React.FC = () => {
   const [streamDraft, setStreamDraft] = useState("");
   const [reasoningDraft, setReasoningDraft] = useState("");
   const [reasoningOpen, setReasoningOpen] = useState(false);
+  const [toolStatus, setToolStatus] = useState<string | null>(null);
   const [modelId, setModelId] = useState<string | null>(null);
   const [error, setError] = useState<AiError | null>(null);
   const [quoteOpen, setQuoteOpen] = useState(false);
@@ -134,6 +137,7 @@ export const AskAiWindow: React.FC = () => {
       setStreamDraft("");
       setReasoningDraft("");
       setReasoningOpen(false);
+      setToolStatus(null);
       setStreaming(false);
       if (activeRequestIdRef.current === reqId) {
         activeRequestIdRef.current = null;
@@ -161,6 +165,7 @@ export const AskAiWindow: React.FC = () => {
         setStreamDraft("");
         setReasoningDraft("");
         setReasoningOpen(false);
+        setToolStatus(null);
         setStreaming(false);
         await invoke("cancel_ai_stream", { requestId: reqId }).catch(() => {});
         return;
@@ -216,6 +221,7 @@ export const AskAiWindow: React.FC = () => {
       setStreamDraft("");
       setReasoningDraft("");
       setReasoningOpen(false);
+      setToolStatus(null);
       setError(null);
       setQuoteOpen(false);
       setEditingQuote(false);
@@ -300,6 +306,7 @@ export const AskAiWindow: React.FC = () => {
       setStreamDraft("");
       setReasoningDraft("");
       setReasoningOpen(false);
+      setToolStatus(null);
       setStreaming(true);
       isNearBottomRef.current = true;
 
@@ -325,7 +332,15 @@ export const AskAiWindow: React.FC = () => {
           case "reasoning_delta":
             setReasoningDraft((prev) => prev + ev.delta);
             break;
+          case "tool_status":
+            setToolStatus(ev.message);
+            if (meta.acc.length > 0) {
+              meta.acc = "";
+              setStreamDraft("");
+            }
+            break;
           case "delta":
+            setToolStatus(null);
             meta.acc += ev.delta;
             setStreamDraft(meta.acc);
             break;
@@ -335,7 +350,11 @@ export const AskAiWindow: React.FC = () => {
             const finalText = ev.fullText || meta.acc;
             const nextTurns: AskAiTurn[] = [
               ...withUser,
-              { role: "assistant", content: finalText },
+              {
+                role: "assistant",
+                content: finalText,
+                sources: ev.sources && ev.sources.length > 0 ? ev.sources : undefined,
+              },
             ];
             const cur = sessionRef.current;
             if (cur.sessionId === meta.sessionId) {
@@ -347,6 +366,7 @@ export const AskAiWindow: React.FC = () => {
             setStreamDraft("");
             setReasoningDraft("");
             setReasoningOpen(false);
+            setToolStatus(null);
             setStreaming(false);
             activeRequestIdRef.current = null;
             streamMetaRef.current = null;
@@ -364,6 +384,7 @@ export const AskAiWindow: React.FC = () => {
               setStreamDraft("");
               setReasoningDraft("");
               setReasoningOpen(false);
+              setToolStatus(null);
               activeRequestIdRef.current = null;
               streamMetaRef.current = null;
               setError(ev.error);
@@ -388,6 +409,7 @@ export const AskAiWindow: React.FC = () => {
           setStreamDraft("");
           setReasoningDraft("");
           setReasoningOpen(false);
+          setToolStatus(null);
           activeRequestIdRef.current = null;
           streamMetaRef.current = null;
           setError({ kind: "network", message: String(e) });
@@ -430,6 +452,7 @@ export const AskAiWindow: React.FC = () => {
     setStreamDraft("");
     setReasoningDraft("");
     setReasoningOpen(false);
+    setToolStatus(null);
     setError(null);
     if (prevTurns.length > 0) {
       setClearedBackup(prevTurns);
@@ -461,6 +484,7 @@ export const AskAiWindow: React.FC = () => {
       setStreamDraft("");
       setReasoningDraft("");
       setReasoningOpen(false);
+      setToolStatus(null);
       setError(null);
       setQuoteOpen(false);
       setEditingQuote(false);
@@ -785,7 +809,42 @@ export const AskAiWindow: React.FC = () => {
               {turn.role === "user" ? (
                 <div className="whitespace-pre-wrap select-text">{turn.content}</div>
               ) : (
-                <MarkdownView content={turn.content} />
+                <>
+                  <MarkdownView content={turn.content} />
+                  {turn.sources && turn.sources.length > 0 && (
+                    <div className="mt-2.5 border-t border-border/70 pt-2">
+                      <div className="mb-1.5 flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
+                        <Globe className="size-3" />
+                        <span>参考来源</span>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {turn.sources.map((src, sIdx) => {
+                          let label = src.title?.trim() || src.url;
+                          try {
+                            const host = new URL(src.url).hostname.replace(/^www\./, "");
+                            if (!src.title?.trim()) label = host;
+                          } catch {
+                            // keep raw label
+                          }
+                          return (
+                            <button
+                              key={`${src.url}-${sIdx}`}
+                              type="button"
+                              title={src.url}
+                              onClick={() =>
+                                void invoke("open_external_url", { url: src.url }).catch(() => {})
+                              }
+                              className="inline-flex max-w-[220px] cursor-pointer items-center gap-1 rounded-md border border-border bg-muted/40 px-2 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground"
+                            >
+                              <span className="truncate">{label}</span>
+                              <ExternalLink className="size-2.5 shrink-0 opacity-70" />
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </>
               )}
             </div>
           ))}
@@ -793,8 +852,17 @@ export const AskAiWindow: React.FC = () => {
           {streaming && (
             <div className="mr-3 rounded-lg border border-border bg-card p-3.5">
               <div className="mb-1.5 flex items-center gap-2 text-xs font-medium text-muted-foreground">
-                <Loader2 className="size-3.5 animate-spin" />
-                <span>{!streamDraft && reasoningDraft ? "AI 正在思考..." : "AI 正在回复..."}</span>
+                {toolStatus && !streamDraft ? (
+                  <>
+                    <Globe className="size-3.5 shrink-0 animate-pulse" />
+                    <span className="truncate">{toolStatus}</span>
+                  </>
+                ) : (
+                  <>
+                    <Loader2 className="size-3.5 shrink-0 animate-spin" />
+                    <span>{!streamDraft && reasoningDraft ? "AI 正在思考..." : "AI 正在回复..."}</span>
+                  </>
+                )}
               </div>
               {reasoningDraft.trim().length > 0 && (
                 <Collapsible

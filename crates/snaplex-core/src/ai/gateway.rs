@@ -2,7 +2,8 @@
 //! cancellation support, and classified error handling (PRD §2.C1 & §3.2).
 
 use crate::ai::catalog::ModelCapabilities;
-use crate::ai::prompts::ChatMessage;
+use crate::ai::prompts::{ChatMessage, ToolCall, ToolCallFunction};
+use crate::ai::web_search::WebSearchSource;
 use crate::models::{Result, SnaplexError};
 use crate::storage::config::{ProviderConfig, ProxyConfig, ProxyMode, ReasoningEffort};
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -219,6 +220,7 @@ pub struct AiEndpointConfig {
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
     pub reasoning_param: Option<ReasoningRequestParam>,
+    pub tools: Option<Vec<Value>>,
     pub proxy: ProxyConfig,
     pub session_id: Option<String>,
 }
@@ -347,6 +349,15 @@ pub fn encode_bgra_for_vlm(
 pub enum SseParsedEvent {
     Delta(String),
     ReasoningDelta(String),
+    ToolCallDelta {
+        index: usize,
+        id: Option<String>,
+        call_type: Option<String>,
+        name: Option<String>,
+        arguments: Option<String>,
+    },
+    Citation(WebSearchSource),
+    ServerToolHint(String),
     FinishReason(String),
     Done,
 }
@@ -355,6 +366,7 @@ pub enum SseParsedEvent {
 pub enum StreamChunk<'a> {
     Content(&'a str),
     Reasoning(&'a str),
+    ServerToolStatus(&'a str),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -362,6 +374,8 @@ pub struct StreamCompletionResult {
     pub content: String,
     pub reasoning: String,
     pub finish_reason: Option<String>,
+    pub tool_calls: Vec<ToolCall>,
+    pub citations: Vec<WebSearchSource>,
 }
 
 /// Incremental byte-buffered OpenAI SSE parser that safely handles UTF-8 sequences
@@ -491,6 +505,132 @@ fn extract_choice_events(val: &Value) -> Vec<SseParsedEvent> {
         events.push(SseParsedEvent::Delta(content.to_string()));
     }
 
+    if let Some(tcs) = choice
+        .get("delta")
+        .and_then(|d| d.get("tool_calls"))
+        .and_then(Value::as_array)
+        .or_else(|| {
+            choice
+                .get("message")
+                .and_then(|m| m.get("tool_calls"))
+                .and_then(Value::as_array)
+        })
+    {
+        for (pos, tc) in tcs.iter().enumerate() {
+            let index = tc
+                .get("index")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(pos);
+            let id = tc
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let call_type = tc
+                .get("type")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let func = tc.get("function");
+            let name = func
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let arguments = func
+                .and_then(|f| f.get("arguments"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if id.is_some() || call_type.is_some() || name.is_some() || arguments.is_some() {
+                events.push(SseParsedEvent::ToolCallDelta {
+                    index,
+                    id,
+                    call_type,
+                    name,
+                    arguments,
+                });
+            }
+        }
+    }
+
+    if let Some(anns) = choice
+        .get("delta")
+        .and_then(|d| d.get("annotations"))
+        .and_then(Value::as_array)
+        .or_else(|| {
+            choice
+                .get("message")
+                .and_then(|m| m.get("annotations"))
+                .and_then(Value::as_array)
+        })
+    {
+        for ann in anns {
+            let cite_obj = ann.get("url_citation").unwrap_or(ann);
+            if let Some(url) = cite_obj
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let title = cite_obj
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(url)
+                    .to_string();
+                let snippet = cite_obj
+                    .get("snippet")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                events.push(SseParsedEvent::Citation(WebSearchSource {
+                    title,
+                    url: url.to_string(),
+                    snippet,
+                }));
+            }
+        }
+    }
+
+    if let Some(stcs) = choice
+        .get("delta")
+        .and_then(|d| d.get("server_tool_calls"))
+        .and_then(Value::as_array)
+    {
+        for stc in stcs {
+            let name = stc.get("name").and_then(Value::as_str).unwrap_or("");
+            let query = stc
+                .get("input")
+                .and_then(|i| i.get("query").or_else(|| i.get("url")))
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    stc.get("arguments")
+                        .and_then(|a| a.get("query").or_else(|| a.get("url")))
+                        .and_then(Value::as_str)
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(q) = query {
+                let label = if name.contains("read_url") || name.contains("fetch") {
+                    format!("正在阅读网页：{q}")
+                } else {
+                    format!("正在联网搜索：{q}")
+                };
+                events.push(SseParsedEvent::ServerToolHint(label));
+            } else if name.contains("web_search") {
+                events.push(SseParsedEvent::ServerToolHint("正在联网搜索...".into()));
+            } else if name.contains("read_url") || name.contains("fetch") {
+                events.push(SseParsedEvent::ServerToolHint("正在阅读网页...".into()));
+            }
+        }
+    }
+
     if let Some(reason) = choice
         .get("finish_reason")
         .and_then(Value::as_str)
@@ -503,14 +643,95 @@ fn extract_choice_events(val: &Value) -> Vec<SseParsedEvent> {
     events
 }
 
+#[derive(Default)]
+struct ToolCallAccumulator {
+    items: std::collections::BTreeMap<usize, (String, String, String, String)>,
+}
+
+impl ToolCallAccumulator {
+    fn apply(
+        &mut self,
+        index: usize,
+        id: Option<String>,
+        call_type: Option<String>,
+        name: Option<String>,
+        arguments: Option<String>,
+    ) {
+        let entry = self
+            .items
+            .entry(index)
+            .or_insert_with(|| (String::new(), "function".to_string(), String::new(), String::new()));
+        if let Some(v) = id {
+            entry.0 = v;
+        }
+        if let Some(v) = call_type {
+            entry.1 = v;
+        }
+        if let Some(v) = name {
+            entry.2.push_str(&v);
+        }
+        if let Some(v) = arguments {
+            entry.3.push_str(&v);
+        }
+    }
+
+    fn finish(self) -> Vec<ToolCall> {
+        self.items
+            .into_iter()
+            .filter_map(|(idx, (id, call_type, name, arguments))| {
+                let name = name.trim().to_string();
+                if name.is_empty() {
+                    return None;
+                }
+                let final_id = if id.trim().is_empty() {
+                    format!("call_{idx}_{}", uuid::Uuid::new_v4().simple())
+                } else {
+                    id
+                };
+                Some(ToolCall {
+                    id: final_id,
+                    call_type: if call_type.trim().is_empty() {
+                        "function".into()
+                    } else {
+                        call_type
+                    },
+                    function: ToolCallFunction { name, arguments },
+                })
+            })
+            .collect()
+    }
+}
+
+fn push_unique_citation(list: &mut Vec<WebSearchSource>, src: WebSearchSource) {
+    let key = src.url.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return;
+    }
+    if list.iter().any(|existing| existing.url.trim().eq_ignore_ascii_case(&key)) {
+        return;
+    }
+    list.push(src);
+}
+
 fn extract_completion_from_json(val: &Value) -> StreamCompletionResult {
     let mut content = String::new();
     let mut reasoning = String::new();
     let mut finish_reason = None;
+    let mut tc_acc = ToolCallAccumulator::default();
+    let mut citations = Vec::new();
     for ev in extract_choice_events(val) {
         match ev {
             SseParsedEvent::Delta(s) => content.push_str(&s),
             SseParsedEvent::ReasoningDelta(s) => reasoning.push_str(&s),
+            SseParsedEvent::ToolCallDelta {
+                index,
+                id,
+                call_type,
+                name,
+                arguments,
+            } => tc_acc.apply(index, id, call_type, name, arguments),
+            SseParsedEvent::Citation(src) => push_unique_citation(&mut citations, src),
+            SseParsedEvent::ServerToolHint(_) => {}
             SseParsedEvent::FinishReason(r) => finish_reason = Some(r),
             SseParsedEvent::Done => {}
         }
@@ -519,6 +740,8 @@ fn extract_completion_from_json(val: &Value) -> StreamCompletionResult {
         content,
         reasoning,
         finish_reason,
+        tool_calls: tc_acc.finish(),
+        citations,
     }
 }
 
@@ -823,6 +1046,11 @@ where
             }
         }
     }
+    if let Some(ref tools) = cfg.tools {
+        if !tools.is_empty() {
+            body["tools"] = json!(tools);
+        }
+    }
 
     let mut req = client.post(&url).json(&body);
     if let Some(key) = cfg.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -899,6 +1127,8 @@ where
     let mut full_text = String::new();
     let mut full_reasoning = String::new();
     let mut finish_reason: Option<String> = None;
+    let mut tc_acc = ToolCallAccumulator::default();
+    let mut citations = Vec::new();
     let mut stream = resp.bytes_stream();
 
     loop {
@@ -930,6 +1160,17 @@ where
                         on_chunk(StreamChunk::Reasoning(&delta));
                         full_reasoning.push_str(&delta);
                     }
+                    SseParsedEvent::ToolCallDelta {
+                        index,
+                        id,
+                        call_type,
+                        name,
+                        arguments,
+                    } => tc_acc.apply(index, id, call_type, name, arguments),
+                    SseParsedEvent::Citation(src) => push_unique_citation(&mut citations, src),
+                    SseParsedEvent::ServerToolHint(hint) => {
+                        on_chunk(StreamChunk::ServerToolStatus(&hint));
+                    }
                     SseParsedEvent::FinishReason(reason) => {
                         finish_reason = Some(reason);
                     }
@@ -952,6 +1193,17 @@ where
                     on_chunk(StreamChunk::Reasoning(&delta));
                     full_reasoning.push_str(&delta);
                 }
+                SseParsedEvent::ToolCallDelta {
+                    index,
+                    id,
+                    call_type,
+                    name,
+                    arguments,
+                } => tc_acc.apply(index, id, call_type, name, arguments),
+                SseParsedEvent::Citation(src) => push_unique_citation(&mut citations, src),
+                SseParsedEvent::ServerToolHint(hint) => {
+                    on_chunk(StreamChunk::ServerToolStatus(&hint));
+                }
                 SseParsedEvent::FinishReason(reason) => {
                     finish_reason = Some(reason);
                 }
@@ -969,6 +1221,8 @@ where
         content: full_text,
         reasoning: full_reasoning,
         finish_reason,
+        tool_calls: tc_acc.finish(),
+        citations,
     })
 }
 
@@ -1236,6 +1490,7 @@ mod tests {
             temperature: Some(0.2),
             max_tokens: None,
             reasoning_param: None,
+            tools: None,
             proxy: ProxyConfig {
                 mode: ProxyMode::None,
                 url: String::new(),
@@ -1376,6 +1631,7 @@ mod tests {
             temperature: Some(0.0),
             max_tokens: None,
             reasoning_param: None,
+            tools: None,
             proxy: ProxyConfig {
                 mode: ProxyMode::None,
                 url: String::new(),
@@ -1802,6 +2058,7 @@ mod tests {
                 |ch| match ch {
                     StreamChunk::Content(s) => got_content.push_str(s),
                     StreamChunk::Reasoning(s) => got_reasoning.push_str(s),
+                    StreamChunk::ServerToolStatus(_) => {}
                 },
             )
             .await
@@ -1823,6 +2080,7 @@ mod tests {
             temperature: Some(0.3),
             max_tokens: None,
             reasoning_param: Some(ReasoningRequestParam::Effort("low".into())),
+            tools: None,
             proxy: proxy.clone(),
             session_id: None,
         })
@@ -1838,6 +2096,7 @@ mod tests {
             temperature: Some(0.3),
             max_tokens: None,
             reasoning_param: Some(ReasoningRequestParam::ThinkingDisabled),
+            tools: None,
             proxy,
             session_id: None,
         })
@@ -1848,5 +2107,64 @@ mod tests {
             v2.get("thinking").and_then(|t| t.get("type")).and_then(Value::as_str),
             Some("disabled")
         );
+    }
+
+    #[tokio::test]
+    async fn sse_assembles_incremental_tool_calls_and_citations() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            let sse = concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_abc\",\"type\":\"function\",\"function\":{\"name\":\"web_search\",\"arguments\":\"{\\\"query\\\":\\\"ru\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"st 2026\\\"}\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"annotations\":[{\"type\":\"url_citation\",\"url_citation\":{\"url\":\"https://rust-lang.org\",\"title\":\"Rust\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            req_text
+        });
+
+        let cfg = AiEndpointConfig {
+            base_url: format!("http://{addr}/v1"),
+            api_key: None,
+            model: "deepseek-v4.1-flash".into(),
+            temperature: Some(0.5),
+            max_tokens: None,
+            reasoning_param: None,
+            tools: Some(crate::ai::web_search::openai_web_search_tools()),
+            proxy: ProxyConfig {
+                mode: ProxyMode::None,
+                url: String::new(),
+            },
+            session_id: None,
+        };
+        let out = stream_chat_completion(
+            &cfg,
+            &[ChatMessage::user("search rust 2026")],
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .expect("stream ok");
+        let full_req = server.await.unwrap();
+        let req_body = full_req.split("\r\n\r\n").nth(1).unwrap_or("");
+        assert!(req_body.contains("\"tools\""), "request body must include tools");
+        assert_eq!(out.finish_reason.as_deref(), Some("tool_calls"));
+        assert_eq!(out.tool_calls.len(), 1);
+        assert_eq!(out.tool_calls[0].id, "call_abc");
+        assert_eq!(out.tool_calls[0].function.name, "web_search");
+        assert_eq!(out.tool_calls[0].function.arguments, "{\"query\":\"rust 2026\"}");
+        assert_eq!(out.citations.len(), 1);
+        assert_eq!(out.citations[0].url, "https://rust-lang.org");
+        assert_eq!(out.citations[0].title, "Rust");
     }
 }

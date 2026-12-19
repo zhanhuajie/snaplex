@@ -921,6 +921,7 @@ mod tests {
             turns: vec![snaplex_core::ai::AskAiTurn {
                 role: "user".into(),
                 content: "explain".into(),
+                sources: Vec::new(),
             }],
             pinned: false,
         });
@@ -955,6 +956,7 @@ mod tests {
             turns: vec![snaplex_core::ai::AskAiTurn {
                 role: "user".into(),
                 content: "question A".into(),
+                sources: Vec::new(),
             }],
             pinned: true,
         };
@@ -965,6 +967,7 @@ mod tests {
             turns: vec![snaplex_core::ai::AskAiTurn {
                 role: "user".into(),
                 content: "question B".into(),
+                sources: Vec::new(),
             }],
             pinned: false,
         };
@@ -993,6 +996,7 @@ mod tests {
         stale_a.turns.push(snaplex_core::ai::AskAiTurn {
             role: "assistant".into(),
             content: "partial reply\n\n*(已中断)*".into(),
+            sources: Vec::new(),
         });
         state.save_ask_ai_session_state(stale_a);
         assert_eq!(
