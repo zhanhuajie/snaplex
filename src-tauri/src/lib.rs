@@ -144,7 +144,7 @@ pub(crate) fn handle_action_bar_click(app: &AppHandle, action: ActionBarAction) 
                 emit_toast(
                     app,
                     format!(
-                        "文本过长（{} 字），已截取前 {} 字发起 Google 搜索",
+                        "文本过长（{} 字），已截取前 {} 字发起网页搜索",
                         built.query.original_len, DEFAULT_SEARCH_MAX_CHARS
                     ),
                 );

@@ -9,7 +9,7 @@ use crate::models::{
     DisplayInfo, FrameMetadata, PhysicalRect, Result, SnaplexError, VirtualDesktopBounds,
 };
 use parking_lot::RwLock;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 use uuid::Uuid;
@@ -80,19 +80,23 @@ impl CapturedFrame {
     }
 }
 
+#[derive(Default)]
+struct FrameStoreInner {
+    frames: HashMap<String, Arc<CapturedFrame>>,
+    order: VecDeque<String>,
+}
+
 /// Thread-safe store holding recently captured frames for zero-copy `snap://` serving.
 #[derive(Default)]
 pub struct FrameStore {
-    frames: RwLock<HashMap<String, Arc<CapturedFrame>>>,
-    order: RwLock<Vec<String>>,
+    inner: RwLock<FrameStoreInner>,
     max_frames: usize,
 }
 
 impl FrameStore {
     pub fn new(max_frames: usize) -> Self {
         Self {
-            frames: RwLock::new(HashMap::new()),
-            order: RwLock::new(Vec::new()),
+            inner: RwLock::new(FrameStoreInner::default()),
             max_frames: max_frames.max(1),
         }
     }
@@ -101,32 +105,35 @@ impl FrameStore {
         let id = frame.id.clone();
         let arc = Arc::new(frame);
         {
-            let mut map = self.frames.write();
-            let mut order = self.order.write();
-            map.insert(id.clone(), arc.clone());
-            order.push(id);
-            while order.len() > self.max_frames {
-                let oldest = order.remove(0);
-                map.remove(&oldest);
+            let mut inner = self.inner.write();
+            if inner.frames.contains_key(&id) {
+                inner.order.retain(|x| x != &id);
+            }
+            inner.frames.insert(id.clone(), arc.clone());
+            inner.order.push_back(id);
+            while inner.order.len() > self.max_frames {
+                if let Some(oldest) = inner.order.pop_front() {
+                    inner.frames.remove(&oldest);
+                }
             }
         }
         arc
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<CapturedFrame>> {
-        self.frames.read().get(id).cloned()
+        self.inner.read().frames.get(id).cloned()
     }
 
     pub fn remove(&self, id: &str) -> Option<Arc<CapturedFrame>> {
-        let mut map = self.frames.write();
-        let mut order = self.order.write();
-        order.retain(|x| x != id);
-        map.remove(id)
+        let mut inner = self.inner.write();
+        inner.order.retain(|x| x != id);
+        inner.frames.remove(id)
     }
 
     pub fn clear(&self) {
-        self.frames.write().clear();
-        self.order.write().clear();
+        let mut inner = self.inner.write();
+        inner.frames.clear();
+        inner.order.clear();
     }
 }
 
@@ -1310,5 +1317,39 @@ mod tests {
         assert!(!should_accept_dxgi_frame(0));
         assert!(should_accept_dxgi_frame(1));
         assert!(should_accept_dxgi_frame(123_456_789));
+    }
+
+    #[test]
+    fn frame_store_evicts_oldest_and_deduplicates_reinserted_id() {
+        let mk = |id: &str| CapturedFrame {
+            id: id.into(),
+            bounds: VirtualDesktopBounds {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+            width: 1,
+            height: 1,
+            primary_scale: 1.0,
+            bgra: vec![0; 4],
+            capture_backend: "test".into(),
+            capture_ms: 0,
+            displays: Vec::new(),
+        };
+
+        let store = FrameStore::new(2);
+        store.insert(mk("f1"));
+        store.insert(mk("f2"));
+        // Re-inserting f1 refreshes its recency so f2 becomes oldest
+        store.insert(mk("f1"));
+        store.insert(mk("f3"));
+        assert!(store.get("f1").is_some());
+        assert!(store.get("f3").is_some());
+        assert!(store.get("f2").is_none());
+
+        store.clear();
+        assert!(store.get("f1").is_none());
+        assert!(store.get("f3").is_none());
     }
 }

@@ -1,5 +1,5 @@
 use crate::models::{Result, SnaplexError};
-use image::codecs::png::PngEncoder;
+use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::{ColorType, ImageEncoder};
 
 #[derive(Debug, Clone)]
@@ -31,18 +31,21 @@ pub fn encode_png_with_dpi(width: u32, height: u32, bgra: &[u8], dpi_scale: f32)
         )));
     }
 
-    let mut rgba = Vec::with_capacity(expected);
+    let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
     for px in bgra[..expected].chunks_exact(4) {
-        rgba.push(px[2]); // R
-        rgba.push(px[1]); // G
-        rgba.push(px[0]); // B
-        rgba.push(255); // Force opaque alpha for screenshot images
+        rgb.push(px[2]); // R
+        rgb.push(px[1]); // G
+        rgb.push(px[0]); // B
     }
 
     let mut raw_png = Vec::new();
-    let encoder = PngEncoder::new(&mut raw_png);
+    let encoder = PngEncoder::new_with_quality(
+        &mut raw_png,
+        CompressionType::Fast,
+        PngFilterType::Sub,
+    );
     encoder
-        .write_image(&rgba, width, height, ColorType::Rgba8.into())
+        .write_image(&rgb, width, height, ColorType::Rgb8.into())
         .map_err(|e| SnaplexError::Capture(format!("png encode failed: {e}")))?;
 
     let scale = if dpi_scale.is_finite() && dpi_scale > 0.1 {
@@ -424,7 +427,9 @@ mod tests {
 
     #[test]
     fn png_phys_chunk_roundtrip() {
-        let bgra = vec![255u8; 4 * 4 * 4];
+        let mut bgra = vec![255u8; 4 * 4 * 4];
+        // Verify BGRA -> RGB channel order on pixel (0, 0): B=10, G=20, R=30, A=0 (opaque output)
+        bgra[0..4].copy_from_slice(&[10, 20, 30, 0]);
         let png = encode_png_with_dpi(4, 4, &bgra, 1.5).expect("encode png");
         let (x_ppm, y_ppm) = parse_png_phys_chunk(&png).expect("pHYs present");
         // 96 * 1.5 / 0.0254 = 5669.29 -> 5669
@@ -433,6 +438,8 @@ mod tests {
         let decoded = image::load_from_memory(&png).expect("valid png");
         assert_eq!(decoded.width(), 4);
         assert_eq!(decoded.height(), 4);
+        let rgb = decoded.to_rgb8();
+        assert_eq!(rgb.get_pixel(0, 0).0, [30, 20, 10]);
     }
 
     #[test]

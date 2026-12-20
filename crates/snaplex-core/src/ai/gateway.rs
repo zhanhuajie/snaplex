@@ -11,7 +11,7 @@ use base64::Engine;
 use futures_util::StreamExt;
 use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::imageops::FilterType;
-use image::{ColorType, ImageEncoder, RgbaImage};
+use image::{ColorType, ImageEncoder, RgbImage};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -382,16 +382,15 @@ pub fn encode_bgra_to_png_bytes(
         return Err(SnaplexError::Ai("invalid BGRA crop dimensions".into()));
     }
 
-    let mut rgba = Vec::with_capacity(expected);
+    let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
     for px in bgra[..expected].chunks_exact(4) {
-        rgba.push(px[2]);
-        rgba.push(px[1]);
-        rgba.push(px[0]);
-        rgba.push(255);
+        rgb.push(px[2]);
+        rgb.push(px[1]);
+        rgb.push(px[0]);
     }
 
-    let mut img = RgbaImage::from_raw(width, height, rgba)
-        .ok_or_else(|| SnaplexError::Ai("failed to construct RGBA image".into()))?;
+    let mut img = RgbImage::from_raw(width, height, rgb)
+        .ok_or_else(|| SnaplexError::Ai("failed to construct RGB image".into()))?;
 
     let longest = width.max(height);
     if max_edge > 0 && longest > max_edge {
@@ -408,7 +407,7 @@ pub fn encode_bgra_to_png_bytes(
         PngFilterType::Sub,
     );
     encoder
-        .write_image(img.as_raw(), img.width(), img.height(), ColorType::Rgba8.into())
+        .write_image(img.as_raw(), img.width(), img.height(), ColorType::Rgb8.into())
         .map_err(|e| SnaplexError::Ai(format!("encode VLM png: {e}")))?;
 
     Ok(png_bytes)
@@ -891,8 +890,11 @@ fn classify_http_error(status: u16, body: &str) -> AiError {
         .ok()
         .and_then(|v| {
             v.get("error")
-                .and_then(|e| e.get("message"))
-                .and_then(|m| m.as_str())
+                .and_then(|e| e.get("message").and_then(Value::as_str).or_else(|| e.as_str()))
+                .or_else(|| v.get("message").and_then(Value::as_str))
+                .or_else(|| v.get("detail").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(|s| s.to_string())
         })
         .unwrap_or_else(|| snippet.clone());
@@ -1137,7 +1139,7 @@ fn extract_provider_model_capabilities(
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_NON_STREAM_JSON_BYTES: usize = 8 * 1024 * 1024;
 
-async fn read_body_capped(
+pub(crate) async fn read_body_capped(
     resp: reqwest::Response,
     cancel_token: &CancellationToken,
     timeout: Duration,
@@ -1354,6 +1356,7 @@ where
 
     loop {
         let next_item = tokio::select! {
+            biased;
             _ = cancel_token.cancelled() => {
                 return Err(AiError::new(AiErrorKind::Cancelled, "已停止生成"));
             }
@@ -1496,17 +1499,25 @@ pub async fn test_provider_connection(
         .send()
         .await
         .map_err(|e| classify_reqwest_error(e, proxy))?;
+    let no_cancel = CancellationToken::new();
     let status = resp.status();
     if !status.is_success() {
         let code = status.as_u16();
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_error_body_capped(resp, &no_cancel, Duration::from_secs(10))
+            .await
+            .unwrap_or_default();
         return Err(classify_http_error(code, &body));
     }
 
-    let raw = resp
-        .text()
-        .await
-        .map_err(|e| classify_reqwest_error(e, proxy))?;
+    let raw = read_body_capped(
+        resp,
+        &no_cancel,
+        Duration::from_secs(15),
+        MAX_NON_STREAM_JSON_BYTES,
+        true,
+        Some(proxy),
+    )
+    .await?;
     let val: Value = serde_json::from_str(&raw).map_err(|e| {
         AiError::new(
             AiErrorKind::InvalidResponse,
@@ -1586,7 +1597,9 @@ pub async fn test_provider_connection(
             }
             Ok(vr) => {
                 let code = vr.status().as_u16();
-                let body = vr.text().await.unwrap_or_default();
+                let body = read_error_body_capped(vr, &no_cancel, Duration::from_secs(10))
+                    .await
+                    .unwrap_or_default();
                 let snippet: String = body.chars().take(120).collect();
                 vision_ok = Some(false);
                 vision_note = Some(format!("视觉测试返回 HTTP {code}: {snippet}"));
@@ -1666,16 +1679,24 @@ pub async fn fetch_provider_models(
         }
     }
 
+    let no_cancel = CancellationToken::new();
     if !status.is_success() {
         let code = status.as_u16();
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_error_body_capped(resp, &no_cancel, Duration::from_secs(10))
+            .await
+            .unwrap_or_default();
         return Err(classify_http_error(code, &body));
     }
 
-    let raw = resp
-        .text()
-        .await
-        .map_err(|e| classify_reqwest_error(e, proxy))?;
+    let raw = read_body_capped(
+        resp,
+        &no_cancel,
+        Duration::from_secs(15),
+        MAX_NON_STREAM_JSON_BYTES,
+        true,
+        Some(proxy),
+    )
+    .await?;
     let models = parse_models_response(&raw, is_google)?;
     let latency_ms = t0.elapsed().as_millis() as u64;
 
@@ -2705,5 +2726,25 @@ mod tests {
             .push_bytes(&big_chunk)
             .expect_err("oversized SSE buffer must fail");
         assert_eq!(sse_err.kind, AiErrorKind::InvalidResponse);
+
+        // 6. classify_http_error extracts string error / message / detail shapes cleanly
+        let err_str = classify_http_error(400, r#"{"error":"bad request string"}"#);
+        assert!(err_str.message.contains("bad request string"));
+        assert!(!err_str.message.contains("{\"error\""));
+        let err_detail = classify_http_error(422, r#"{"detail":"invalid field"}"#);
+        assert!(err_detail.message.contains("invalid field"));
+        assert!(!err_detail.message.contains("{\"detail\""));
+        let err_msg = classify_http_error(500, r#"{"message":"gateway overloaded"}"#);
+        assert!(err_msg.message.contains("gateway overloaded"));
+        assert!(!err_msg.message.contains("{\"message\""));
+
+        // 7. encode_bgra_to_png_bytes preserves RGB channels and downscales accurately
+        let mut bgra_sample = vec![0u8; 4 * 2 * 4];
+        bgra_sample[0..4].copy_from_slice(&[11, 22, 33, 0]); // B=11, G=22, R=33
+        let png = encode_bgra_to_png_bytes(4, 2, &bgra_sample, 2048).expect("encode rgb png");
+        let decoded = image::load_from_memory(&png).expect("decode rgb png");
+        assert_eq!(decoded.width(), 4);
+        assert_eq!(decoded.height(), 2);
+        assert_eq!(decoded.to_rgb8().get_pixel(0, 0).0, [33, 22, 11]);
     }
 }

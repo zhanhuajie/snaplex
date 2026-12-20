@@ -344,6 +344,8 @@ impl AppConfig {
         }
         if self.screenshot.ocr_idle_unload_secs == 0 {
             self.screenshot.ocr_idle_unload_secs = 60;
+        } else {
+            self.screenshot.ocr_idle_unload_secs = self.screenshot.ocr_idle_unload_secs.clamp(10, 600);
         }
     }
 
@@ -647,5 +649,21 @@ mod tests {
         assert!(!cfg.migrate_v1_if_needed(&vault));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_defaults_clamps_ocr_idle_unload_secs() {
+        let mut cfg = AppConfig::default();
+        cfg.screenshot.ocr_idle_unload_secs = 0;
+        cfg.ensure_defaults();
+        assert_eq!(cfg.screenshot.ocr_idle_unload_secs, 60);
+
+        cfg.screenshot.ocr_idle_unload_secs = 3;
+        cfg.ensure_defaults();
+        assert_eq!(cfg.screenshot.ocr_idle_unload_secs, 10);
+
+        cfg.screenshot.ocr_idle_unload_secs = 9999;
+        cfg.ensure_defaults();
+        assert_eq!(cfg.screenshot.ocr_idle_unload_secs, 600);
     }
 }

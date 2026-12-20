@@ -100,15 +100,19 @@ export const ResultCardWindow: React.FC = () => {
   const [handingOff, setHandingOff] = useState(false);
 
   const activeRequestIdRef = useRef<string | null>(null);
+  const streamEpochRef = useRef(0);
   const lastLoadedTaskIdRef = useRef<string | null>(null);
   const copiedTimerRef = useRef<number | null>(null);
 
-  const cancelActiveStream = useCallback(async () => {
+  const cancelActiveStream = useCallback(async (invalidatePending = true) => {
+    if (invalidatePending) {
+      streamEpochRef.current += 1;
+    }
     const reqId = activeRequestIdRef.current;
     if (reqId) {
       activeRequestIdRef.current = null;
-      await invoke("cancel_ai_stream", { requestId: reqId }).catch(() => {});
       setStreaming(false);
+      await invoke("cancel_ai_stream", { requestId: reqId }).catch(() => {});
     }
   }, []);
 
@@ -121,7 +125,9 @@ export const ResultCardWindow: React.FC = () => {
       allowLongText = false,
       targetLangOverride?: string
     ) => {
-      await cancelActiveStream();
+      const epoch = ++streamEpochRef.current;
+      await cancelActiveStream(false);
+      if (streamEpochRef.current !== epoch) return;
 
       if (
         currentTask.kind === "screenshot_ocr_empty" ||
@@ -382,21 +388,29 @@ export const ResultCardWindow: React.FC = () => {
           task?.kind === "screenshot_vlm_translate"
         ? "已复制译文"
         : "已复制结果";
-    void copyTextReliable(displayBody).then(() => {
-      setCopied(true);
-      showToast(toastMsg, "success");
-      if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
-      copiedTimerRef.current = window.setTimeout(() => {
-        setCopied(false);
-        copiedTimerRef.current = null;
-      }, 1600);
-    });
+    void copyTextReliable(displayBody)
+      .then(() => {
+        setCopied(true);
+        showToast(toastMsg, "success");
+        if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = window.setTimeout(() => {
+          setCopied(false);
+          copiedTimerRef.current = null;
+        }, 1600);
+      })
+      .catch((e) => {
+        showToast(`复制失败：${String(e)}`, "error");
+      });
   };
 
   const handleCopySource = (text: string) => {
-    void copyTextReliable(text).then(() => {
-      showToast("已复制原文", "success");
-    });
+    void copyTextReliable(text)
+      .then(() => {
+        showToast("已复制原文", "success");
+      })
+      .catch((e) => {
+        showToast(`复制失败：${String(e)}`, "error");
+      });
   };
 
   const handleTogglePin = async () => {

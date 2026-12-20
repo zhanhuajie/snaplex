@@ -192,16 +192,27 @@ async fn run_ocr_on_crop(
     let frame_id_clone = frame_id.to_string();
 
     tokio::task::spawn_blocking(move || -> Result<OcrOutput, String> {
+        struct TempFileGuard(std::path::PathBuf);
+        impl Drop for TempFileGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
         let cfg = RapidOcrModelConfig::from_dir(&model_dir);
         if cfg.validate_files().is_ok() {
             let rgb = snaplex_core::ocr::bgra_to_rgb_image(cw, ch, &cropped)
                 .map_err(|e| e.to_string())?;
-            let tmp_path = std::env::temp_dir().join(format!("snaplex_ocr_{frame_id_clone}.bmp"));
+            let tmp_path = std::env::temp_dir().join(format!(
+                "snaplex_ocr_{frame_id_clone}_{}.bmp",
+                uuid::Uuid::new_v4().simple()
+            ));
+            let _cleanup = TempFileGuard(tmp_path.clone());
             rgb.save_with_format(&tmp_path, image::ImageFormat::Bmp)
                 .map_err(|e| e.to_string())?;
-            let res = ocr_worker.recognize_file(tmp_path.clone(), cfg);
-            let _ = std::fs::remove_file(&tmp_path);
-            res.map_err(|e| e.to_string())
+            ocr_worker
+                .recognize_file(tmp_path, cfg)
+                .map_err(|e| e.to_string())
         } else {
             tracing::warn!(
                 dir = %model_dir.display(),

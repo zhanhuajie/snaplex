@@ -34,14 +34,16 @@ const CodeBlock: React.FC<{ language?: string; code: string }> = React.memo(({ l
   const tokens = useMemo(() => tokenizeCode(code, language), [code, language]);
 
   const handleCopy = () => {
-    void copyTextReliable(code).then(() => {
-      setCopied(true);
-      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
-      timerRef.current = window.setTimeout(() => {
-        setCopied(false);
-        timerRef.current = null;
-      }, 1600);
-    });
+    void copyTextReliable(code)
+      .then(() => {
+        setCopied(true);
+        if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+        timerRef.current = window.setTimeout(() => {
+          setCopied(false);
+          timerRef.current = null;
+        }, 1600);
+      })
+      .catch(() => {});
   };
 
   return (

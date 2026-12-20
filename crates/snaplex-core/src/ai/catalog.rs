@@ -1,16 +1,18 @@
 //! Local model capability catalog backed by `models.dev/api.json` with atomic disk caching
 //! and built-in offline fallbacks for common LLM families.
 
-use crate::ai::gateway::{build_http_client, AiError, AiErrorKind};
+use crate::ai::gateway::{build_http_client, read_body_capped, AiError, AiErrorKind};
 use crate::storage::config::ProxyConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio_util::sync::CancellationToken;
 
 pub const MODELS_DEV_API_URL: &str = "https://models.dev/api.json";
 pub const CATALOG_TTL_SECS: i64 = 86_400; // 24 hours
+const MAX_CATALOG_BODY_BYTES: usize = 16 * 1024 * 1024; // 16 MiB cap for models.dev/api.json
 
 const PRIMARY_PROVIDER_KEYS: &[&str] = &[
     "opencode-go",
@@ -301,10 +303,16 @@ pub async fn refresh_models_dev_catalog(
         ));
     }
 
-    let raw = resp
-        .text()
-        .await
-        .map_err(|e| AiError::new(AiErrorKind::Network, format!("读取 models.dev 响应失败: {e}")))?;
+    let no_cancel = CancellationToken::new();
+    let raw = read_body_capped(
+        resp,
+        &no_cancel,
+        Duration::from_secs(15),
+        MAX_CATALOG_BODY_BYTES,
+        true,
+        Some(proxy),
+    )
+    .await?;
     parse_models_dev_json(&raw)
 }
 

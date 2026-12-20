@@ -206,6 +206,7 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
 
   const activeRequestIdRef = useRef<string | null>(null);
   const streamMetaRef = useRef<ActiveStreamMeta | null>(null);
+  const sessionOpEpochRef = useRef(0);
   const sessionRef = useRef<AskAiSessionState>(session);
   sessionRef.current = session;
   const pendingImagesRef = useRef<string[]>(pendingImages);
@@ -509,6 +510,7 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
       const fnSession = await listen<AskAiSessionState>(updateEventName, (ev) => {
         if (cancelled) return;
         receivedLiveSessionUpdate = true;
+        sessionOpEpochRef.current += 1;
         const incoming = normalizeSession(ev.payload, sessionRef.current.pinned);
         if (incoming.sessionId && incoming.sessionId === sessionRef.current.sessionId) {
           setSession((prev) => {
@@ -707,10 +709,13 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
 
   const handleNewSession = useCallback(async () => {
     if (!isFormal) return;
+    const opEpoch = ++sessionOpEpochRef.current;
     await flushPendingQuotePersist();
     await cancelActiveStream(true);
+    if (sessionOpEpochRef.current !== opEpoch) return;
     try {
       const created = await invoke<AskAiSessionState>("create_new_ask_ai_session");
+      if (sessionOpEpochRef.current !== opEpoch) return;
       const next = normalizeSession(created, false);
       sessionRef.current = next;
       setSession(next);
@@ -719,7 +724,9 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
       refreshHistory();
       window.setTimeout(() => inputRef.current?.focus(), 40);
     } catch (e) {
-      showToast(`新建会话失败：${String(e)}`, "error");
+      if (sessionOpEpochRef.current === opEpoch) {
+        showToast(`新建会话失败：${String(e)}`, "error");
+      }
     }
   }, [
     cancelActiveStream,
@@ -735,12 +742,15 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
       if (!targetSessionId || targetSessionId === sessionRef.current.sessionId) {
         return;
       }
+      const opEpoch = ++sessionOpEpochRef.current;
       await flushPendingQuotePersist();
       await cancelActiveStream(true);
+      if (sessionOpEpochRef.current !== opEpoch) return;
       try {
         const nextRaw = await invoke<AskAiSessionState>("switch_ask_ai_session", {
           sessionId: targetSessionId,
         });
+        if (sessionOpEpochRef.current !== opEpoch) return;
         const next = normalizeSession(nextRaw, false);
         sessionRef.current = next;
         setSession(next);
@@ -748,7 +758,9 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
         refreshHistory();
         window.setTimeout(() => inputRef.current?.focus(), 40);
       } catch (e) {
-        showToast(`切换会话失败：${String(e)}`, "error");
+        if (sessionOpEpochRef.current === opEpoch) {
+          showToast(`切换会话失败：${String(e)}`, "error");
+        }
       }
     },
     [cancelActiveStream, clearDraftState, flushPendingQuotePersist, refreshHistory, showToast]
@@ -756,6 +768,7 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
 
   const handleDeleteSession = useCallback(
     async (targetSessionId: string) => {
+      const opEpoch = ++sessionOpEpochRef.current;
       const queue = getPersistQueue();
       const deletingActive = targetSessionId === sessionRef.current.sessionId;
       if (deletingActive) {
@@ -766,10 +779,12 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
         queue.clearPending((s) => s.sessionId === targetSessionId);
       }
       await queue.drain();
+      if (sessionOpEpochRef.current !== opEpoch) return;
       try {
         const nextRaw = await invoke<AskAiSessionState>("delete_ask_ai_session", {
           sessionId: targetSessionId,
         });
+        if (sessionOpEpochRef.current !== opEpoch) return;
         const next = normalizeSession(nextRaw, false);
         if (deletingActive || !sessionRef.current.sessionId) {
           sessionRef.current = next;
@@ -780,7 +795,9 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
         refreshHistory();
         showToast("已删除会话", "success");
       } catch (e) {
-        showToast(`删除会话失败：${String(e)}`, "error");
+        if (sessionOpEpochRef.current === opEpoch) {
+          showToast(`删除会话失败：${String(e)}`, "error");
+        }
       }
     },
     [cancelActiveStream, cancelPendingQuotePersist, clearDraftState, getPersistQueue, refreshHistory, showToast]
@@ -1050,15 +1067,19 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
   };
 
   const handleCopyMessage = (content: string, idx: number) => {
-    void copyTextReliable(content).then(() => {
-      setCopiedIdx(idx);
-      showToast("已复制消息", "success");
-      if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
-      copiedTimerRef.current = window.setTimeout(() => {
-        setCopiedIdx(null);
-        copiedTimerRef.current = null;
-      }, 1600);
-    });
+    void copyTextReliable(content)
+      .then(() => {
+        setCopiedIdx(idx);
+        showToast("已复制消息", "success");
+        if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = window.setTimeout(() => {
+          setCopiedIdx(null);
+          copiedTimerRef.current = null;
+        }, 1600);
+      })
+      .catch((e) => {
+        showToast(`复制失败：${String(e)}`, "error");
+      });
   };
 
   const sidebarSessions = useMemo<AskAiSessionSummary[]>(() => {
@@ -1554,30 +1575,48 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
                     <span className="font-medium">
                       {turn.role === "user" ? "你" : "AI 助手"}
                     </span>
-                    {!(turn.role === "user" && !turn.content.trim()) && (
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => handleCopyMessage(turn.content, idx)}
-                        aria-label="复制此条消息"
-                        className="h-6 gap-1 px-2 text-xs font-normal text-muted-foreground hover:text-foreground"
-                      >
-                        {copiedIdx === idx ? (
-                          <>
-                            <Check className="size-3 text-emerald-600 dark:text-emerald-400" />
-                            <span className="text-emerald-600 dark:text-emerald-400">
-                              已复制
-                            </span>
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="size-3" />
-                            <span>复制</span>
-                          </>
+                    <div className="flex items-center gap-0.5">
+                      {turn.role === "assistant" &&
+                        idx === session.turns.length - 1 &&
+                        !streaming && (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            onClick={handleRegenerateLast}
+                            aria-label="重新生成此条回复"
+                            title="重新生成"
+                            className="h-6 gap-1 px-2 text-xs font-normal text-muted-foreground hover:text-foreground"
+                          >
+                            <RefreshCw className="size-3" />
+                            <span>重新生成</span>
+                          </Button>
                         )}
-                      </Button>
-                    )}
+                      {!(turn.role === "user" && !turn.content.trim()) && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => handleCopyMessage(turn.content, idx)}
+                          aria-label="复制此条消息"
+                          className="h-6 gap-1 px-2 text-xs font-normal text-muted-foreground hover:text-foreground"
+                        >
+                          {copiedIdx === idx ? (
+                            <>
+                              <Check className="size-3 text-emerald-600 dark:text-emerald-400" />
+                              <span className="text-emerald-600 dark:text-emerald-400">
+                                已复制
+                              </span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="size-3" />
+                              <span>复制</span>
+                            </>
+                          )}
+                        </Button>
+                      )}
+                    </div>
                   </div>
                   {turn.role === "user" ? (
                     <div className="space-y-2">

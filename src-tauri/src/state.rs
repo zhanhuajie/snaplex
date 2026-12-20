@@ -2344,7 +2344,7 @@ pub fn spawn_idle_watchdog(
                 }
                 drop(stopped);
                 if ocr_worker.shutdown_if_idle() {
-                    tracing::info!("RapidOCR worker auto-exited after 60s idle");
+                    tracing::info!("RapidOCR worker auto-exited after idle timeout");
                 }
                 if release_capture_gpu_resources_if_idle(Duration::from_secs(60)) {
                     trim_process_working_set();

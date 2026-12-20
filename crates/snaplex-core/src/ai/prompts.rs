@@ -279,24 +279,25 @@ pub fn resolve_intensive_mode(
 }
 
 fn target_language_label(target_lang: &str) -> &str {
-    match target_lang.trim() {
-        "" | "zh-CN" | "zh" | "zh_CN" | "简体中文" => "简体中文",
-        "zh-TW" | "zh-HK" | "zh_TW" | "繁體中文" | "繁体中文" => "繁體中文",
-        "en" | "en-US" | "en-GB" | "English" => "English",
-        "ja" | "ja-JP" | "日本語" => "日本語",
-        "ko" | "ko-KR" | "한국어" => "한국어",
-        "fr" | "fr-FR" | "Français" => "Français",
-        "de" | "de-DE" | "Deutsch" => "Deutsch",
-        "es" | "es-ES" | "Español" => "Español",
-        "ru" | "ru-RU" | "Русский" => "Русский",
-        other => other,
+    let trimmed = target_lang.trim();
+    match trimmed.to_lowercase().as_str() {
+        "" | "zh-cn" | "zh" | "zh_cn" | "简体中文" => "简体中文",
+        "zh-tw" | "zh-hk" | "zh_tw" | "zh_hk" | "繁體中文" | "繁体中文" => "繁體中文",
+        "en" | "en-us" | "en_us" | "en-gb" | "en_gb" | "english" => "English",
+        "ja" | "ja-jp" | "ja_jp" | "日本語" | "日语" => "日本語",
+        "ko" | "ko-kr" | "ko_kr" | "한국어" | "韩语" => "한국어",
+        "fr" | "fr-fr" | "fr_fr" | "français" | "法语" => "Français",
+        "de" | "de-de" | "de_de" | "deutsch" | "德语" => "Deutsch",
+        "es" | "es-es" | "es_es" | "español" | "西班牙语" => "Español",
+        "ru" | "ru-ru" | "ru_ru" | "русский" | "俄语" => "Русский",
+        _ => trimmed,
     }
 }
 
 fn is_default_simplified_chinese(target_lang: &str) -> bool {
     matches!(
-        target_lang.trim(),
-        "" | "zh-CN" | "zh" | "zh_CN" | "简体中文"
+        target_lang.trim().to_lowercase().as_str(),
+        "" | "zh-cn" | "zh" | "zh_cn" | "简体中文"
     )
 }
 
@@ -1035,20 +1036,34 @@ mod tests {
 
     #[test]
     fn quick_translate_prompt_preserves_bilingual_default_and_strictly_targets_other_languages() {
-        let zh_msgs = build_quick_translate_messages("Hello", "zh-CN");
-        match &zh_msgs[0].content {
-            ChatContent::Text(sys) => {
-                assert!(sys.contains("若输入主要为简体中文，则翻译为自然地道的英文"));
-                assert!(sys.contains("否则默认翻译为简体中文"));
+        for zh_alias in ["zh-CN", "zh-cn", "ZH_CN", "zh", "简体中文", ""] {
+            let zh_msgs = build_quick_translate_messages("Hello", zh_alias);
+            match &zh_msgs[0].content {
+                ChatContent::Text(sys) => {
+                    assert!(
+                        sys.contains("若输入主要为简体中文，则翻译为自然地道的英文"),
+                        "expected bilingual default for {zh_alias:?}, got: {sys}"
+                    );
+                    assert!(sys.contains("否则默认翻译为简体中文"));
+                }
+                _ => panic!("expected text system prompt"),
             }
-            _ => panic!("expected text system prompt"),
         }
 
         for (code, expected_label) in [
             ("ja", "日本語"),
+            ("JA-JP", "日本語"),
+            ("日语", "日本語"),
             ("zh-TW", "繁體中文"),
+            ("zh_hk", "繁體中文"),
             ("ko", "한국어"),
+            ("韩语", "한국어"),
             ("en", "English"),
+            ("EN-US", "English"),
+            ("法语", "Français"),
+            ("德语", "Deutsch"),
+            ("西班牙语", "Español"),
+            ("俄语", "Русский"),
         ] {
             let msgs = build_quick_translate_messages("你好，世界", code);
             match &msgs[0].content {

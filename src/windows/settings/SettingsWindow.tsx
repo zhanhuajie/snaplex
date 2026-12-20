@@ -373,6 +373,9 @@ export const SettingsWindow: React.FC = () => {
       if (debounceTimerRef.current !== null) {
         window.clearTimeout(debounceTimerRef.current);
         debounceTimerRef.current = null;
+        if (latestConfigRef.current) {
+          void invoke("save_app_config", { config: latestConfigRef.current }).catch(() => {});
+        }
       }
       void unlistenSel.then((fn) => fn());
       void unlistenTrace.then((fn) => fn());
