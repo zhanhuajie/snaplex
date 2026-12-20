@@ -1,3 +1,4 @@
+import { getTargetLanguageLabel } from "./targetLanguages.ts";
 import type {
   AskAiTurn,
   ResolvedIntensiveMode,
@@ -68,7 +69,7 @@ export function buildResultCardAskAiHandoff(params: {
     trimmedBody &&
     trimmedSource
   ) {
-    const lang = task.targetLang?.trim() || "目标语言";
+    const lang = getTargetLanguageLabel(task.targetLang);
     const userLines = [`翻译为${lang}：${clipSnippet(trimmedSource, 36)}`];
     if (hasDistinctSurrounding) {
       userLines.push(`所在句语境：${surrounding}`);
@@ -78,7 +79,7 @@ export function buildResultCardAskAiHandoff(params: {
       { role: "assistant", content: trimmedBody },
     ];
   } else if (task?.kind === "screenshot_vlm_translate" && trimmedBody) {
-    const lang = task.targetLang?.trim() || "目标语言";
+    const lang = getTargetLanguageLabel(task.targetLang);
     initialTurns = [
       { role: "user", content: `截图翻译（${lang}）` },
       { role: "assistant", content: trimmedBody },

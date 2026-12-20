@@ -8,6 +8,7 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  Languages,
   Loader2,
   MessageSquare,
   Pin,
@@ -30,6 +31,13 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { useTheme } from "@/hooks/useTheme";
@@ -37,6 +45,11 @@ import { useToast } from "@/hooks/useToast";
 import { formatAiError } from "@/utils/aiError";
 import { copyTextReliable } from "@/utils/clipboard";
 import { buildResultCardAskAiHandoff } from "@/utils/resultCardHandoff";
+import {
+  DEFAULT_TARGET_LANGUAGE,
+  getTargetLanguageOptions,
+  normalizeTargetLanguageCode,
+} from "@/utils/targetLanguages";
 import { parseVlmTags } from "@/utils/vlmParser";
 import type {
   AiError,
@@ -72,6 +85,8 @@ export const ResultCardWindow: React.FC = () => {
   const [streaming, setStreaming] = useState(false);
   const [modelId, setModelId] = useState<string | null>(null);
   const [resolvedMode, setResolvedMode] = useState<ResolvedIntensiveMode>("sentence");
+  const [selectedTargetLang, setSelectedTargetLang] = useState<string>(DEFAULT_TARGET_LANGUAGE);
+  const [langSelectOpen, setLangSelectOpen] = useState(false);
   const [fromCache, setFromCache] = useState(false);
   const [elapsedMs, setElapsedMs] = useState<number | null>(null);
   const [error, setError] = useState<AiError | null>(null);
@@ -103,7 +118,8 @@ export const ResultCardWindow: React.FC = () => {
       overrideMode?: IntensiveMode,
       bypassCache = false,
       textOverride?: string,
-      allowLongText = false
+      allowLongText = false,
+      targetLangOverride?: string
     ) => {
       await cancelActiveStream();
 
@@ -197,6 +213,9 @@ export const ResultCardWindow: React.FC = () => {
       };
 
       try {
+        const effectiveTargetLang = normalizeTargetLanguageCode(
+          targetLangOverride ?? currentTask.targetLang
+        );
         if (
           (currentTask.kind === "translate" || currentTask.kind === "screenshot_translate") &&
           payload
@@ -204,7 +223,7 @@ export const ResultCardWindow: React.FC = () => {
           await invoke("start_translate_stream", {
             requestId: reqId,
             payload,
-            targetLang: currentTask.targetLang,
+            targetLang: effectiveTargetLang,
             channel,
           });
         } else if (currentTask.kind === "intensive" && payload) {
@@ -222,7 +241,7 @@ export const ResultCardWindow: React.FC = () => {
           await invoke("start_vlm_translate_stream", {
             requestId: reqId,
             imageDataUrl: currentTask.imageDataUrl,
-            targetLang: currentTask.targetLang,
+            targetLang: effectiveTargetLang,
             channel,
           });
         }
@@ -243,7 +262,14 @@ export const ResultCardWindow: React.FC = () => {
         return;
       }
       lastLoadedTaskIdRef.current = nextTask.taskId || null;
-      setTask(nextTask);
+      const initialTargetLang = normalizeTargetLanguageCode(nextTask.targetLang);
+      const normalizedTask: ResultCardInitPayload = {
+        ...nextTask,
+        targetLang: initialTargetLang,
+      };
+      setTask(normalizedTask);
+      setSelectedTargetLang(initialTargetLang);
+      setLangSelectOpen(false);
       setResolvedMode(nextTask.requestedMode === "auto" ? "sentence" : nextTask.requestedMode);
       setLongTextAccepted(false);
       setActiveTextOverride(null);
@@ -251,7 +277,14 @@ export const ResultCardWindow: React.FC = () => {
       setRetryingVlm(false);
       setFollowUpInput("");
       setHandingOff(false);
-      void runTaskStream(nextTask, nextTask.requestedMode, false, undefined, false);
+      void runTaskStream(
+        normalizedTask,
+        normalizedTask.requestedMode,
+        false,
+        undefined,
+        false,
+        initialTargetLang
+      );
     },
     [runTaskStream]
   );
@@ -301,6 +334,7 @@ export const ResultCardWindow: React.FC = () => {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (e.defaultPrevented || langSelectOpen) return;
         if (streaming) {
           void cancelActiveStream();
         } else {
@@ -310,7 +344,7 @@ export const ResultCardWindow: React.FC = () => {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [streaming, cancelActiveStream]);
+  }, [streaming, langSelectOpen, cancelActiveStream]);
 
   const parsedVlm = useMemo(() => {
     if (task?.kind === "screenshot_ocr_result") {
@@ -399,7 +433,7 @@ export const ResultCardWindow: React.FC = () => {
         sourceApp: task.payload?.sourceApp ?? "屏幕截图",
         sourceType: task.payload?.sourceType ?? "screenshot_ocr",
       },
-      targetLang: task.targetLang,
+      targetLang: selectedTargetLang,
       requestedMode: "auto",
     };
     loadTask(nextTask);
@@ -411,10 +445,29 @@ export const ResultCardWindow: React.FC = () => {
       taskId: crypto.randomUUID(),
       kind: "translate",
       payload: task.payload,
-      targetLang: task.targetLang,
+      targetLang: selectedTargetLang,
       requestedMode: "auto",
     };
     loadTask(nextTask);
+  };
+
+  const handleTargetLangChange = (nextLang: string) => {
+    const normalized = normalizeTargetLanguageCode(nextLang);
+    if (!task || normalized === selectedTargetLang) return;
+    const updatedTask: ResultCardInitPayload = {
+      ...task,
+      targetLang: normalized,
+    };
+    setSelectedTargetLang(normalized);
+    setTask((prev) => (prev ? { ...prev, targetLang: normalized } : prev));
+    void runTaskStream(
+      updatedTask,
+      resolvedMode,
+      false,
+      activeTextOverride ?? undefined,
+      longTextAccepted,
+      normalized
+    );
   };
 
   const handoffToAskAi = async (opts: {
@@ -480,6 +533,14 @@ export const ResultCardWindow: React.FC = () => {
   const friendlyError = error ? formatAiError(error) : null;
   const intensiveAnchorText =
     task?.kind === "intensive" && !isLongIntensiveBlocked ? sourceText?.trim() || null : null;
+  const isTranslateTask =
+    task?.kind === "translate" ||
+    task?.kind === "screenshot_translate" ||
+    task?.kind === "screenshot_vlm_translate";
+  const targetLanguageOptions = useMemo(
+    () => getTargetLanguageOptions(selectedTargetLang),
+    [selectedTargetLang]
+  );
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden border border-border bg-background text-foreground">
@@ -493,7 +554,37 @@ export const ResultCardWindow: React.FC = () => {
           <span className="pointer-events-none shrink-0 text-[13px] font-semibold text-foreground">
             {titleLabel}
           </span>
-          {modelId && (
+          {isTranslateTask && (
+            <div className="ml-1 flex shrink-0 items-center gap-1.5">
+              <Languages className="size-3.5 shrink-0 text-muted-foreground" />
+              <span className="hidden shrink-0 text-xs text-muted-foreground min-[440px]:inline">
+                目标语言
+              </span>
+              <Select
+                open={langSelectOpen}
+                onOpenChange={setLangSelectOpen}
+                value={selectedTargetLang}
+                onValueChange={handleTargetLangChange}
+              >
+                <SelectTrigger
+                  size="sm"
+                  aria-label="切换目标语言"
+                  title="切换目标语言"
+                  className="h-7 w-auto min-w-[100px] gap-1.5 px-2 text-xs"
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {targetLanguageOptions.map((lang) => (
+                    <SelectItem key={lang.code} value={lang.code} className="text-xs">
+                      {lang.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          )}
+          {!isTranslateTask && modelId && (
             <Badge
               variant="secondary"
               className="pointer-events-none truncate px-1.5 py-0 font-mono text-[11px] font-normal text-muted-foreground"
@@ -509,7 +600,7 @@ export const ResultCardWindow: React.FC = () => {
               缓存 0 Token
             </Badge>
           )}
-          {elapsedMs !== null && !streaming && (
+          {!isTranslateTask && elapsedMs !== null && !streaming && (
             <span className="pointer-events-none shrink-0 font-mono text-xs text-muted-foreground">
               {elapsedMs} ms
             </span>
@@ -547,7 +638,8 @@ export const ResultCardWindow: React.FC = () => {
                     resolvedMode,
                     true,
                     activeTextOverride ?? undefined,
-                    longTextAccepted
+                    longTextAccepted,
+                    selectedTargetLang
                   )
                 }
                 aria-label="重新生成"
@@ -850,7 +942,8 @@ export const ResultCardWindow: React.FC = () => {
                         resolvedMode,
                         true,
                         activeTextOverride ?? undefined,
-                        longTextAccepted
+                        longTextAccepted,
+                        selectedTargetLang
                       )
                     }
                   >
@@ -935,7 +1028,8 @@ export const ResultCardWindow: React.FC = () => {
                               resolvedMode,
                               true,
                               activeTextOverride ?? undefined,
-                              longTextAccepted
+                              longTextAccepted,
+                              selectedTargetLang
                             )
                           }
                         >

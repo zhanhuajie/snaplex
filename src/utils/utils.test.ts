@@ -37,6 +37,11 @@ import {
 } from "./imagePaste.ts";
 import { createSerialLatestQueue } from "./serialQueue.ts";
 import { buildResultCardAskAiHandoff } from "./resultCardHandoff.ts";
+import {
+  getTargetLanguageLabel,
+  getTargetLanguageOptions,
+  normalizeTargetLanguageCode,
+} from "./targetLanguages.ts";
 import type {
   AiErrorKind,
   AskAiSessionState,
@@ -852,5 +857,78 @@ describe("buildResultCardAskAiHandoff", () => {
     assert.deepEqual(handoff.initialTurns, []);
     assert.equal(handoff.payload?.text, "Detected OCR text");
     assert.equal(handoff.imageDataUrl, null);
+  });
+
+  it("formats language codes into display labels for Ask AI handoff turns", () => {
+    const textHandoff = buildResultCardAskAiHandoff({
+      task: {
+        taskId: "t6",
+        kind: "translate",
+        payload: {
+          text: "你好，世界",
+          sourceApp: "Notepad",
+          sourceType: "selection",
+        },
+        targetLang: "ja",
+        requestedMode: "auto",
+      },
+      sourceText: "你好，世界",
+      displayBody: "こんにちは、世界",
+      resolvedMode: "sentence",
+    });
+    assert.ok(textHandoff);
+    assert.deepEqual(textHandoff.initialTurns, [
+      { role: "user", content: "翻译为日本語：你好，世界" },
+      { role: "assistant", content: "こんにちは、世界" },
+    ]);
+
+    const vlmHandoff = buildResultCardAskAiHandoff({
+      task: {
+        taskId: "t7",
+        kind: "screenshot_vlm_translate",
+        imageDataUrl: "data:image/png;base64,BBBB",
+        targetLang: "ja",
+        requestedMode: "auto",
+      },
+      sourceText: null,
+      displayBody: "接続タイムアウト",
+      resolvedMode: "sentence",
+    });
+    assert.ok(vlmHandoff);
+    assert.deepEqual(vlmHandoff.initialTurns, [
+      { role: "user", content: "截图翻译（日本語）" },
+      { role: "assistant", content: "接続タイムアウト" },
+    ]);
+  });
+});
+
+describe("targetLanguages", () => {
+  it("normalizes common aliases and preserves custom language codes", () => {
+    assert.equal(normalizeTargetLanguageCode("zh-CN"), "zh-CN");
+    assert.equal(normalizeTargetLanguageCode("zh"), "zh-CN");
+    assert.equal(normalizeTargetLanguageCode("简体中文"), "zh-CN");
+    assert.equal(normalizeTargetLanguageCode("zh_tw"), "zh-TW");
+    assert.equal(normalizeTargetLanguageCode("繁体中文"), "zh-TW");
+    assert.equal(normalizeTargetLanguageCode("en-US"), "en");
+    assert.equal(normalizeTargetLanguageCode("  "), "zh-CN");
+    assert.equal(normalizeTargetLanguageCode("pt-BR"), "pt-BR");
+  });
+
+  it("resolves human-readable labels with safe fallbacks", () => {
+    assert.equal(getTargetLanguageLabel("ja"), "日本語");
+    assert.equal(getTargetLanguageLabel("zh-TW"), "繁體中文");
+    assert.equal(getTargetLanguageLabel(""), "目标语言");
+    assert.equal(getTargetLanguageLabel("pt-BR"), "pt-BR");
+  });
+
+  it("appends custom language codes without duplicating built-in options", () => {
+    const builtin = getTargetLanguageOptions("ja");
+    assert.equal(
+      builtin.filter((o) => o.code === "ja").length,
+      1
+    );
+    const custom = getTargetLanguageOptions("pt-BR");
+    assert.equal(custom.length, builtin.length + 1);
+    assert.deepEqual(custom[custom.length - 1], { code: "pt-BR", label: "pt-BR" });
   });
 });

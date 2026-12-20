@@ -74,6 +74,10 @@ import {
   normalizeReasoningEffort,
 } from "@/utils/modelCapabilities";
 import { createSerialLatestQueue, type SerialLatestQueue } from "@/utils/serialQueue";
+import {
+  getTargetLanguageOptions,
+  normalizeTargetLanguageCode,
+} from "@/utils/targetLanguages";
 import { HotkeyRecorder } from "./components/HotkeyRecorder";
 import { NumericInput } from "./components/NumericInput";
 import { ProviderConfigModal } from "./components/ProviderConfigModal";
@@ -1760,7 +1764,7 @@ export const SettingsWindow: React.FC = () => {
                     description="划词翻译与截图翻译共用"
                   >
                     <Select
-                      value={config.screenshot.targetLanguage}
+                      value={normalizeTargetLanguageCode(config.screenshot.targetLanguage)}
                       onValueChange={(val) =>
                         void updateConfig({
                           ...config,
@@ -1776,15 +1780,11 @@ export const SettingsWindow: React.FC = () => {
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
-                        <SelectItem value="zh-CN" className="text-xs">
-                          简体中文
-                        </SelectItem>
-                        <SelectItem value="en" className="text-xs">
-                          English
-                        </SelectItem>
-                        <SelectItem value="ja" className="text-xs">
-                          日本語
-                        </SelectItem>
+                        {getTargetLanguageOptions(config.screenshot.targetLanguage).map((lang) => (
+                          <SelectItem key={lang.code} value={lang.code} className="text-xs">
+                            {lang.label}
+                          </SelectItem>
+                        ))}
                       </SelectContent>
                     </Select>
                   </SettingRow>
