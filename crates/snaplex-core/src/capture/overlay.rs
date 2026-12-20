@@ -1958,12 +1958,9 @@ mod tests {
     }
 
     #[cfg(windows)]
-    static OVERLAY_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-
-    #[cfg(windows)]
     #[test]
     fn native_overlay_live_show_hide_drop_no_hang() {
-        let _test_guard = OVERLAY_TEST_LOCK.lock();
+        let _test_guard = crate::WIN32_FOCUS_TEST_LOCK.lock();
         use crate::models::VirtualDesktopBounds;
         use std::time::{Duration, Instant};
 
@@ -2006,7 +2003,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn native_overlay_toolbar_click_and_silent_mode_commit_actions() {
-        let _test_guard = OVERLAY_TEST_LOCK.lock();
+        let _test_guard = crate::WIN32_FOCUS_TEST_LOCK.lock();
         use crate::models::VirtualDesktopBounds;
         use std::sync::mpsc;
         use std::time::{Duration, Instant};

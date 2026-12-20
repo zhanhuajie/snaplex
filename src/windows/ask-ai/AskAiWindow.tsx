@@ -46,10 +46,14 @@ import { useTheme } from "@/hooks/useTheme";
 import { useToast } from "@/hooks/useToast";
 import { formatAiError } from "@/utils/aiError";
 import {
+  canRegenerateAssistantTurn,
   deriveSessionTitle,
   deriveSummaryTitle,
   mergeSameSessionUpdate,
   normalizeSessionSummary,
+  resolveQuestionImages,
+  resolveRegenerateLastAction,
+  resolveRetryFailedAction,
   sessionHasContent,
   summarizeAskAiSession,
 } from "@/utils/askAiSession";
@@ -207,6 +211,7 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
   const activeRequestIdRef = useRef<string | null>(null);
   const streamMetaRef = useRef<ActiveStreamMeta | null>(null);
   const sessionOpEpochRef = useRef(0);
+  const pendingSwitchTargetRef = useRef<string | null>(null);
   const sessionRef = useRef<AskAiSessionState>(session);
   sessionRef.current = session;
   const pendingImagesRef = useRef<string[]>(pendingImages);
@@ -332,6 +337,7 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
         );
       }
 
+      const startSessionId = sessionRef.current.sessionId;
       setAttachingImages(true);
       try {
         const added: string[] = [];
@@ -342,13 +348,15 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
               added.push(dataUrl);
             }
           } catch (err) {
-            showToast(
-              `添加图片失败：${err instanceof Error ? err.message : String(err)}`,
-              "error"
-            );
+            if (sessionRef.current.sessionId === startSessionId) {
+              showToast(
+                `添加图片失败：${err instanceof Error ? err.message : String(err)}`,
+                "error"
+              );
+            }
           }
         }
-        if (added.length > 0) {
+        if (added.length > 0 && sessionRef.current.sessionId === startSessionId) {
           setPendingImages((prev) => {
             const merged = [...prev];
             for (const url of added) {
@@ -710,6 +718,7 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
   const handleNewSession = useCallback(async () => {
     if (!isFormal) return;
     const opEpoch = ++sessionOpEpochRef.current;
+    pendingSwitchTargetRef.current = null;
     await flushPendingQuotePersist();
     await cancelActiveStream(true);
     if (sessionOpEpochRef.current !== opEpoch) return;
@@ -743,6 +752,7 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
         return;
       }
       const opEpoch = ++sessionOpEpochRef.current;
+      pendingSwitchTargetRef.current = targetSessionId;
       await flushPendingQuotePersist();
       await cancelActiveStream(true);
       if (sessionOpEpochRef.current !== opEpoch) return;
@@ -761,6 +771,13 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
         if (sessionOpEpochRef.current === opEpoch) {
           showToast(`切换会话失败：${String(e)}`, "error");
         }
+      } finally {
+        if (
+          sessionOpEpochRef.current === opEpoch &&
+          pendingSwitchTargetRef.current === targetSessionId
+        ) {
+          pendingSwitchTargetRef.current = null;
+        }
       }
     },
     [cancelActiveStream, clearDraftState, flushPendingQuotePersist, refreshHistory, showToast]
@@ -768,9 +785,16 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
 
   const handleDeleteSession = useCallback(
     async (targetSessionId: string) => {
-      const opEpoch = ++sessionOpEpochRef.current;
       const queue = getPersistQueue();
       const deletingActive = targetSessionId === sessionRef.current.sessionId;
+      const deletingPendingSwitch = targetSessionId === pendingSwitchTargetRef.current;
+      let opEpoch: number | null = null;
+      if (deletingActive || deletingPendingSwitch) {
+        opEpoch = ++sessionOpEpochRef.current;
+        if (deletingPendingSwitch) {
+          pendingSwitchTargetRef.current = null;
+        }
+      }
       if (deletingActive) {
         cancelPendingQuotePersist();
         queue.clearPending((s) => s.sessionId === targetSessionId);
@@ -779,14 +803,17 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
         queue.clearPending((s) => s.sessionId === targetSessionId);
       }
       await queue.drain();
-      if (sessionOpEpochRef.current !== opEpoch) return;
+      if (opEpoch !== null && sessionOpEpochRef.current !== opEpoch) return;
       try {
         const nextRaw = await invoke<AskAiSessionState>("delete_ask_ai_session", {
           sessionId: targetSessionId,
         });
-        if (sessionOpEpochRef.current !== opEpoch) return;
         const next = normalizeSession(nextRaw, false);
-        if (deletingActive || !sessionRef.current.sessionId) {
+        const shouldReplaceActive =
+          ((deletingActive || !sessionRef.current.sessionId) &&
+            (opEpoch === null || sessionOpEpochRef.current === opEpoch)) ||
+          sessionRef.current.sessionId === targetSessionId;
+        if (shouldReplaceActive) {
           sessionRef.current = next;
           setSession(next);
           clearDraftState();
@@ -795,7 +822,7 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
         refreshHistory();
         showToast("已删除会话", "success");
       } catch (e) {
-        if (sessionOpEpochRef.current === opEpoch) {
+        if (opEpoch === null || sessionOpEpochRef.current === opEpoch) {
           showToast(`删除会话失败：${String(e)}`, "error");
         }
       }
@@ -860,11 +887,14 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
   ]);
 
   const sendQuestion = useCallback(
-    async (questionText: string, baseTurns?: AskAiTurn[], imagesOverride?: string[]) => {
+    async (
+      questionText: string,
+      baseTurns?: AskAiTurn[],
+      imagesOverride?: string[],
+      options?: { preserveComposer?: boolean }
+    ) => {
       const q = questionText.trim();
-      const imgs = (imagesOverride ?? pendingImagesRef.current).filter(
-        (u) => typeof u === "string" && u.trim().length > 0
-      );
+      const imgs = resolveQuestionImages(imagesOverride, pendingImagesRef.current);
       if ((!q && imgs.length === 0) || streaming || attachingImages) return;
 
       const currentSession = sessionRef.current;
@@ -883,9 +913,11 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
       sessionRef.current = nextSession;
       setSession(nextSession);
       void persistSession(nextSession).then(refreshHistory);
-      setInput("");
-      pendingImagesRef.current = [];
-      setPendingImages([]);
+      if (!options?.preserveComposer) {
+        setInput("");
+        pendingImagesRef.current = [];
+        setPendingImages([]);
+      }
       setError(null);
       setStreamDraft("");
       setReasoningDraft("");
@@ -1026,30 +1058,21 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
     if (streaming || attachingImages) return;
     const question = pendingAutoQuestion.question;
     setPendingAutoQuestion(null);
-    void sendQuestion(question);
+    void sendQuestion(question, undefined, [], { preserveComposer: true });
   }, [pendingAutoQuestion, session.sessionId, streaming, attachingImages, sendQuestion]);
 
   const handleRegenerateLast = () => {
-    if (streaming || session.turns.length === 0) return;
-    const turns = [...session.turns];
-    if (turns[turns.length - 1].role === "assistant") {
-      turns.pop();
-    }
-    const lastUser = turns.pop();
-    if (!lastUser || lastUser.role !== "user") return;
-    void sendQuestion(lastUser.content, turns, lastUser.images);
+    if (streaming || attachingImages) return;
+    const plan = resolveRegenerateLastAction(sessionRef.current.turns);
+    if (!plan) return;
+    void sendQuestion(plan.question, plan.baseTurns, plan.images, { preserveComposer: true });
   };
 
   const handleRetryFailed = () => {
-    if (streaming || session.turns.length === 0) return;
-    const turns = [...session.turns];
-    const last = turns[turns.length - 1];
-    if (last?.role === "user") {
-      turns.pop();
-      void sendQuestion(last.content, turns, last.images);
-    } else {
-      handleRegenerateLast();
-    }
+    if (streaming || attachingImages) return;
+    const plan = resolveRetryFailedAction(sessionRef.current.turns);
+    if (!plan) return;
+    void sendQuestion(plan.question, plan.baseTurns, plan.images, { preserveComposer: true });
   };
 
   const handleTogglePin = async () => {
@@ -1576,22 +1599,21 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
                       {turn.role === "user" ? "你" : "AI 助手"}
                     </span>
                     <div className="flex items-center gap-0.5">
-                      {turn.role === "assistant" &&
-                        idx === session.turns.length - 1 &&
-                        !streaming && (
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="sm"
-                            onClick={handleRegenerateLast}
-                            aria-label="重新生成此条回复"
-                            title="重新生成"
-                            className="h-6 gap-1 px-2 text-xs font-normal text-muted-foreground hover:text-foreground"
-                          >
-                            <RefreshCw className="size-3" />
-                            <span>重新生成</span>
-                          </Button>
-                        )}
+                      {canRegenerateAssistantTurn(session.turns, idx) && !streaming && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          disabled={attachingImages}
+                          onClick={handleRegenerateLast}
+                          aria-label="重新生成此条回复"
+                          title="重新生成"
+                          className="h-6 gap-1 px-2 text-xs font-normal text-muted-foreground hover:text-foreground"
+                        >
+                          <RefreshCw className="size-3" />
+                          <span>重新生成</span>
+                        </Button>
+                      )}
                       {!(turn.role === "user" && !turn.content.trim()) && (
                         <Button
                           type="button"

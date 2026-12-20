@@ -205,6 +205,7 @@ export const SettingsWindow: React.FC = () => {
   const saveQueueRef = useRef<SerialLatestQueue<AppConfig> | null>(null);
   const debounceTimerRef = useRef<number | null>(null);
   const lastSavedHotkeysRef = useRef<string>("");
+  const unmountedRef = useRef(false);
 
   const { toast, showToast } = useToast(3000);
   const showToastRef = useRef(showToast);
@@ -272,6 +273,7 @@ export const SettingsWindow: React.FC = () => {
           const res = await invoke<SaveConfigResult>("save_app_config", { config: target });
           const hotkeysChanged = JSON.stringify(target.hotkeys) !== lastSavedHotkeysRef.current;
           lastSavedHotkeysRef.current = JSON.stringify(res.config.hotkeys);
+          if (unmountedRef.current) return true;
           setHotkeyConflicts(res.hotkeyConflicts);
           applyThemePreference(res.config.general.theme, true);
           if (latestConfigRef.current === target) {
@@ -283,7 +285,9 @@ export const SettingsWindow: React.FC = () => {
           }
           return true;
         } catch (e) {
-          showToastRef.current(`保存失败：${String(e)}`, "error");
+          if (!unmountedRef.current) {
+            showToastRef.current(`保存失败：${String(e)}`, "error");
+          }
           return false;
         }
       });
@@ -332,6 +336,7 @@ export const SettingsWindow: React.FC = () => {
   );
 
   useEffect(() => {
+    unmountedRef.current = false;
     void loadAll();
 
     const unlistenSel = listen<SelectionEvent>("selection-detected", (ev) => {
@@ -370,11 +375,12 @@ export const SettingsWindow: React.FC = () => {
     });
 
     return () => {
+      unmountedRef.current = true;
       if (debounceTimerRef.current !== null) {
         window.clearTimeout(debounceTimerRef.current);
         debounceTimerRef.current = null;
         if (latestConfigRef.current) {
-          void invoke("save_app_config", { config: latestConfigRef.current }).catch(() => {});
+          void getSaveQueue().enqueue(latestConfigRef.current);
         }
       }
       void unlistenSel.then((fn) => fn());
@@ -385,7 +391,7 @@ export const SettingsWindow: React.FC = () => {
       void unlistenConflicts.then((fn) => fn());
       void unlistenClose.then((fn) => fn());
     };
-  }, [loadAll, showToast, drainPendingConfigSaves]);
+  }, [loadAll, showToast, drainPendingConfigSaves, getSaveQueue]);
 
   // Only poll diagnostics when expanded
   useEffect(() => {

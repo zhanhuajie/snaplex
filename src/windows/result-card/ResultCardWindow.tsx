@@ -173,6 +173,16 @@ export const ResultCardWindow: React.FC = () => {
         return;
       }
 
+      const canStream =
+        ((currentTask.kind === "translate" || currentTask.kind === "screenshot_translate") &&
+          Boolean(payload)) ||
+        (currentTask.kind === "intensive" && Boolean(payload)) ||
+        (currentTask.kind === "screenshot_vlm_translate" && Boolean(currentTask.imageDataUrl));
+      if (!canStream) {
+        setStreaming(false);
+        return;
+      }
+
       const reqId = crypto.randomUUID();
       activeRequestIdRef.current = reqId;
       setMarkdown("");

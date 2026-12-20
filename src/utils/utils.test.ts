@@ -23,10 +23,14 @@ import {
   normalizeReasoningEffort,
 } from "./modelCapabilities.ts";
 import {
+  canRegenerateAssistantTurn,
   deriveSessionTitle,
   deriveSummaryTitle,
   mergeSameSessionUpdate,
   normalizeSessionSummary,
+  resolveQuestionImages,
+  resolveRegenerateLastAction,
+  resolveRetryFailedAction,
   sessionHasContent,
   summarizeAskAiSession,
 } from "./askAiSession.ts";
@@ -930,5 +934,87 @@ describe("targetLanguages", () => {
     const custom = getTargetLanguageOptions("pt-BR");
     assert.equal(custom.length, builtin.length + 1);
     assert.deepEqual(custom[custom.length - 1], { code: "pt-BR", label: "pt-BR" });
+  });
+});
+
+describe("askAiSession regenerate & retry helpers", () => {
+  it("never pulls composer pendingImages when imagesOverride is an explicit empty array", () => {
+    const pending = ["data:image/png;base64,DRAFT"];
+    assert.deepEqual(resolveQuestionImages([], pending), []);
+    assert.deepEqual(resolveQuestionImages(undefined, pending), pending);
+    assert.deepEqual(resolveQuestionImages(["data:image/png;base64,ORIG", "  "], pending), [
+      "data:image/png;base64,ORIG",
+    ]);
+  });
+
+  it("only enables assistant regenerate button when preceded by a user turn", () => {
+    assert.equal(canRegenerateAssistantTurn([{ role: "assistant", content: "orphan" }], 0), false);
+    assert.equal(
+      canRegenerateAssistantTurn(
+        [
+          { role: "user", content: "q1" },
+          { role: "assistant", content: "a1" },
+          { role: "user", content: "q2" },
+          { role: "assistant", content: "a2" },
+        ],
+        1
+      ),
+      false
+    );
+    assert.equal(
+      canRegenerateAssistantTurn(
+        [
+          { role: "user", content: "q1" },
+          { role: "assistant", content: "a1" },
+        ],
+        1
+      ),
+      true
+    );
+  });
+
+  it("resolves regenerate & retry plans with explicit images array so text-only turns never hijack draft images", () => {
+    const textOnlyPlan = resolveRegenerateLastAction([
+      { role: "user", content: "Explain Rust ownership" },
+      { role: "assistant", content: "Ownership is..." },
+    ]);
+    assert.deepEqual(textOnlyPlan, {
+      baseTurns: [],
+      question: "Explain Rust ownership",
+      images: [],
+    });
+    assert.deepEqual(
+      resolveQuestionImages(textOnlyPlan.images, ["data:image/png;base64,UNRELATED_DRAFT"]),
+      []
+    );
+
+    const imageTurnPlan = resolveRegenerateLastAction([
+      { role: "user", content: "first" },
+      { role: "assistant", content: "reply 1" },
+      { role: "user", content: "", images: ["data:image/png;base64,IMG1"] },
+      { role: "assistant", content: "reply 2" },
+    ]);
+    assert.deepEqual(imageTurnPlan, {
+      baseTurns: [
+        { role: "user", content: "first" },
+        { role: "assistant", content: "reply 1" },
+      ],
+      question: "",
+      images: ["data:image/png;base64,IMG1"],
+    });
+
+    assert.equal(
+      resolveRegenerateLastAction([{ role: "assistant", content: "no preceding user" }]),
+      null
+    );
+
+    const retryTrailingUser = resolveRetryFailedAction([
+      { role: "user", content: "failed question" },
+    ]);
+    assert.deepEqual(retryTrailingUser, {
+      baseTurns: [],
+      question: "failed question",
+      images: [],
+    });
   });
 });

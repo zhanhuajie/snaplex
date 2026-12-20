@@ -2006,6 +2006,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn outside_deactivate_guard_ignores_child_focus_and_fires_on_external_window() {
+        let _focus_guard = crate::WIN32_FOCUS_TEST_LOCK.lock();
         use std::sync::atomic::AtomicUsize;
         use windows::core::w;
         use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -2136,6 +2137,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn cloaked_overlay_window_cloaks_clickthrough_then_reveals_cleanly() {
+        let _focus_guard = crate::WIN32_FOCUS_TEST_LOCK.lock();
         use std::mem::size_of;
         use windows::core::w;
         use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};

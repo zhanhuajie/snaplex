@@ -1,4 +1,4 @@
-import type { AskAiSessionState, AskAiSessionSummary } from "../types.ts";
+import type { AskAiSessionState, AskAiSessionSummary, AskAiTurn } from "../types.ts";
 
 export interface MergeSameSessionOptions {
   isQuick: boolean;
@@ -164,4 +164,72 @@ export function mergeSameSessionUpdate(
     title: incoming.title ?? prev.title,
     pinned: opts.isQuick ? incoming.pinned : false,
   };
+}
+
+export interface RegenerateTurnPlan {
+  baseTurns: AskAiTurn[];
+  question: string;
+  images: string[];
+}
+
+/**
+ * Resolve effective image attachments for a submitted question.
+ * When `imagesOverride` is explicitly passed (including an empty array `[]` for regenerating a
+ * text-only turn), composer `pendingImages` are NEVER pulled in.
+ */
+export function resolveQuestionImages(
+  imagesOverride: readonly string[] | undefined,
+  pendingImages: readonly string[]
+): string[] {
+  const source = imagesOverride !== undefined ? imagesOverride : pendingImages;
+  return source.filter((u) => typeof u === "string" && u.trim().length > 0);
+}
+
+/** True only when `turns[idx]` is the final assistant reply preceded by a user turn. */
+export function canRegenerateAssistantTurn(
+  turns: readonly AskAiTurn[],
+  idx: number
+): boolean {
+  return (
+    idx > 0 &&
+    idx === turns.length - 1 &&
+    turns[idx]?.role === "assistant" &&
+    turns[idx - 1]?.role === "user"
+  );
+}
+
+/** Build the replay plan for regenerating the last assistant reply without hijacking composer state. */
+export function resolveRegenerateLastAction(
+  turns: readonly AskAiTurn[]
+): RegenerateTurnPlan | null {
+  if (turns.length === 0) return null;
+  const copy = [...turns];
+  if (copy[copy.length - 1]?.role === "assistant") {
+    copy.pop();
+  }
+  const lastUser = copy.pop();
+  if (!lastUser || lastUser.role !== "user") return null;
+  return {
+    baseTurns: copy,
+    question: lastUser.content,
+    images: Array.isArray(lastUser.images) ? [...lastUser.images] : [],
+  };
+}
+
+/** Build the replay plan for retrying a failed turn (trailing user turn or assistant turn). */
+export function resolveRetryFailedAction(
+  turns: readonly AskAiTurn[]
+): RegenerateTurnPlan | null {
+  if (turns.length === 0) return null;
+  const copy = [...turns];
+  const last = copy[copy.length - 1];
+  if (last?.role === "user") {
+    copy.pop();
+    return {
+      baseTurns: copy,
+      question: last.content,
+      images: Array.isArray(last.images) ? [...last.images] : [],
+    };
+  }
+  return resolveRegenerateLastAction(turns);
 }

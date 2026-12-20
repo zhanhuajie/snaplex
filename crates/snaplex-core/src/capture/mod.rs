@@ -87,10 +87,15 @@ struct FrameStoreInner {
 }
 
 /// Thread-safe store holding recently captured frames for zero-copy `snap://` serving.
-#[derive(Default)]
 pub struct FrameStore {
     inner: RwLock<FrameStoreInner>,
     max_frames: usize,
+}
+
+impl Default for FrameStore {
+    fn default() -> Self {
+        Self::new(2)
+    }
 }
 
 impl FrameStore {
@@ -1351,5 +1356,10 @@ mod tests {
         store.clear();
         assert!(store.get("f1").is_none());
         assert!(store.get("f3").is_none());
+
+        // FrameStore::default() must retain inserted frames (max_frames >= 1, not 0)
+        let default_store = FrameStore::default();
+        default_store.insert(mk("d1"));
+        assert!(default_store.get("d1").is_some());
     }
 }

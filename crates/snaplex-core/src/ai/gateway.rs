@@ -1193,6 +1193,9 @@ pub(crate) async fn read_body_capped(
                 break;
             }
         };
+        if chunk.is_empty() {
+            continue;
+        }
         let remaining_bytes = max_bytes.saturating_sub(out.len());
         if remaining_bytes == 0 || chunk.len() > remaining_bytes {
             if fail_on_truncation {
@@ -1285,6 +1288,7 @@ where
     req = attach_provider_headers(req, &url, cfg.session_id.as_deref());
 
     let resp = tokio::select! {
+        biased;
         _ = cancel_token.cancelled() => {
             return Err(AiError::new(AiErrorKind::Cancelled, "已停止生成"));
         }
@@ -2746,5 +2750,70 @@ mod tests {
         assert_eq!(decoded.width(), 4);
         assert_eq!(decoded.height(), 2);
         assert_eq!(decoded.to_rgb8().get_pixel(0, 0).0, [33, 22, 11]);
+
+        // 8. Pre-cancelled stream_chat_completion returns Cancelled immediately before HTTP I/O
+        let pre_cancel = CancellationToken::new();
+        pre_cancel.cancel();
+        let pre_cfg = AiEndpointConfig {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            api_key: None,
+            model: "m".into(),
+            proxy: ProxyConfig {
+                mode: ProxyMode::None,
+                url: String::new(),
+            },
+            max_tokens: None,
+            temperature: None,
+            reasoning_param: None,
+            tools: None,
+            tool_choice: None,
+            session_id: None,
+        };
+        let pre_err = stream_chat_completion(
+            &pre_cfg,
+            &[ChatMessage::user("hi")],
+            pre_cancel,
+            |_| {},
+        )
+        .await
+        .expect_err("pre-cancelled stream must fail immediately");
+        assert_eq!(pre_err.kind, AiErrorKind::Cancelled);
+
+        // 9. read_body_capped accepts exact max_bytes and rejects max_bytes + 1
+        let listener_cap = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_cap = listener_cap.local_addr().unwrap();
+        let server_cap = tokio::spawn(async move {
+            for body in ["12345", "123456"] {
+                let (mut sock, _) = listener_cap.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let http = build_http_client(
+            &ProxyConfig {
+                mode: ProxyMode::None,
+                url: String::new(),
+            },
+            Some(Duration::from_secs(5)),
+        )
+        .unwrap();
+        let no_cancel = CancellationToken::new();
+        let r_exact = http.get(format!("http://{addr_cap}/exact")).send().await.unwrap();
+        let ok_body = read_body_capped(r_exact, &no_cancel, Duration::from_secs(5), 5, true, None)
+            .await
+            .expect("exact max_bytes body should succeed");
+        assert_eq!(ok_body, "12345");
+        let r_over = http.get(format!("http://{addr_cap}/over")).send().await.unwrap();
+        let over_err = read_body_capped(r_over, &no_cancel, Duration::from_secs(5), 5, true, None)
+            .await
+            .expect_err("body exceeding max_bytes must fail");
+        assert_eq!(over_err.kind, AiErrorKind::InvalidResponse);
+        let _ = server_cap.await;
     }
 }
