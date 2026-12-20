@@ -438,7 +438,9 @@ impl OverlayWindowState {
     fn toolbar_layout(&self) -> Option<ToolbarLayout> {
         let frame = self.frame.as_ref()?;
         let sel = self.selection?;
-        if self.mode != OverlayMode::Normal || self.drag != DragKind::None {
+        if self.mode != OverlayMode::Normal
+            || !matches!(self.drag, DragKind::None | DragKind::Toolbar { .. })
+        {
             return None;
         }
         let cx = sel.x.saturating_add((sel.width / 2) as i32);
@@ -1176,46 +1178,62 @@ unsafe fn apply_cursor_for_hit(hit: OverlayHit, drag: DragKind) {
 #[cfg(windows)]
 unsafe fn hide_overlay_internal(
     hwnd: windows::Win32::Foundation::HWND,
-    st: &mut OverlayWindowState,
+    ptr: *mut OverlayWindowState,
 ) {
     use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
     use windows::Win32::UI::WindowsAndMessaging::{KillTimer, ShowWindow, SW_HIDE};
 
+    // Clear state before Win32 calls that synchronously re-enter `wndproc` (`ReleaseCapture`,
+    // `ShowWindow`) so no `&mut OverlayWindowState` reference is ever held across re-entrancy.
+    {
+        let st = &mut *ptr;
+        st.visible.store(false, Ordering::SeqCst);
+        st.drag = DragKind::None;
+        st.hovered_btn = None;
+        st.pressed_btn = None;
+        st.selection = None;
+    }
     let _ = ReleaseCapture();
     let _ = KillTimer(Some(hwnd), OVERLAY_ESC_TIMER_ID);
-    st.visible.store(false, Ordering::SeqCst);
     let _ = ShowWindow(hwnd, SW_HIDE);
-    st.drag = DragKind::None;
-    st.hovered_btn = None;
-    st.pressed_btn = None;
-    st.selection = None;
-    st.release_gdi_buffers();
-    st.frame = None;
+    {
+        let st = &mut *ptr;
+        st.release_gdi_buffers();
+        st.frame = None;
+    }
 }
 
 #[cfg(windows)]
 unsafe fn commit_event(
     hwnd: windows::Win32::Foundation::HWND,
-    st: &mut OverlayWindowState,
+    ptr: *mut OverlayWindowState,
     action: Option<OverlayAction>,
 ) {
-    let Some(frame) = st.frame.as_ref() else {
-        hide_overlay_internal(hwnd, st);
+    let pending = {
+        let st = &*ptr;
+        st.frame.as_ref().map(|frame| {
+            let frame_id = frame.id.clone();
+            let sel = st.selection;
+            let on_event = st.on_event.clone();
+            let ev = match (action, sel) {
+                (Some(act), Some(rect)) if rect.width >= 4 && rect.height >= 4 => {
+                    OverlayEvent::Action {
+                        frame_id,
+                        action: act,
+                        rect,
+                    }
+                }
+                _ => OverlayEvent::Cancel { frame_id },
+            };
+            (ev, on_event)
+        })
+    };
+    let Some((ev, on_event)) = pending else {
+        hide_overlay_internal(hwnd, ptr);
         return;
     };
-    let frame_id = frame.id.clone();
-    let sel = st.selection;
-    let on_event = st.on_event.clone();
-    let ev = match (action, sel) {
-        (Some(act), Some(rect)) if rect.width >= 4 && rect.height >= 4 => OverlayEvent::Action {
-            frame_id,
-            action: act,
-            rect,
-        },
-        _ => OverlayEvent::Cancel { frame_id },
-    };
     // Always hide and release GDI buffers BEFORE notifying caller so the desktop unfreezes instantly.
-    hide_overlay_internal(hwnd, st);
+    hide_overlay_internal(hwnd, ptr);
     on_event(ev);
 }
 
@@ -1286,7 +1304,7 @@ impl NativeOverlay {
                                 let ptr =
                                     GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut OverlayWindowState;
                                 if !ptr.is_null() {
-                                    commit_event(hwnd, &mut *ptr, None);
+                                    commit_event(hwnd, ptr, None);
                                 }
                             }
                             LRESULT(0)
@@ -1296,30 +1314,42 @@ impl NativeOverlay {
                             let ptr =
                                 GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut OverlayWindowState;
                             if !ptr.is_null() {
-                                let st = &mut *ptr;
-                                let next = st.pending.lock().take();
+                                let next = {
+                                    let st = &*ptr;
+                                    st.pending.lock().take()
+                                };
                                 if let Some((frame, mode)) = next {
-                                    if !st.load_frame_gdi_buffers(&frame) {
-                                        let fid = frame.id.clone();
-                                        let cb = st.on_event.clone();
-                                        hide_overlay_internal(hwnd, st);
+                                    let loaded_ok = {
+                                        let st = &mut *ptr;
+                                        st.load_frame_gdi_buffers(&frame)
+                                    };
+                                    if !loaded_ok {
+                                        let (fid, cb) = {
+                                            let st = &*ptr;
+                                            (frame.id.clone(), st.on_event.clone())
+                                        };
+                                        hide_overlay_internal(hwnd, ptr);
                                         cb(OverlayEvent::Cancel { frame_id: fid });
                                         return LRESULT(0);
                                     }
                                     let bounds = frame.bounds;
                                     let mut pt = POINT::default();
                                     let _ = GetCursorPos(&mut pt);
-                                    st.cursor_local = (pt.x - bounds.x, pt.y - bounds.y);
-                                    st.has_mouse_moved = false;
-                                    st.selection = None;
-                                    st.drag = DragKind::None;
-                                    st.hovered_btn = None;
-                                    st.pressed_btn = None;
-                                    st.mode = mode;
-                                    st.prev_esc_down =
-                                        (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0;
-                                    st.frame = Some(frame);
-                                    st.visible.store(true, Ordering::SeqCst);
+                                    {
+                                        let st = &mut *ptr;
+                                        st.cursor_local = (pt.x - bounds.x, pt.y - bounds.y);
+                                        st.has_mouse_moved = false;
+                                        st.selection = None;
+                                        st.drag = DragKind::None;
+                                        st.hovered_btn = None;
+                                        st.pressed_btn = None;
+                                        st.mode = mode;
+                                        st.prev_esc_down =
+                                            (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000)
+                                                != 0;
+                                        st.frame = Some(frame);
+                                        st.visible.store(true, Ordering::SeqCst);
+                                    }
 
                                     let _ = SetWindowPos(
                                         hwnd,
@@ -1343,7 +1373,7 @@ impl NativeOverlay {
                             let ptr =
                                 GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut OverlayWindowState;
                             if !ptr.is_null() {
-                                hide_overlay_internal(hwnd, &mut *ptr);
+                                hide_overlay_internal(hwnd, ptr);
                             }
                             LRESULT(0)
                         }
@@ -1352,16 +1382,22 @@ impl NativeOverlay {
                                 let ptr =
                                     GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut OverlayWindowState;
                                 if !ptr.is_null() {
-                                    let st = &mut *ptr;
-                                    if st.visible.load(Ordering::Acquire) {
-                                        let esc_down =
-                                            (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000)
-                                                != 0;
-                                        let edge = esc_down && !st.prev_esc_down;
-                                        st.prev_esc_down = esc_down;
-                                        if edge {
-                                            commit_event(hwnd, st, None);
+                                    let should_cancel = {
+                                        let st = &mut *ptr;
+                                        if st.visible.load(Ordering::Acquire) {
+                                            let esc_down =
+                                                (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16
+                                                    & 0x8000)
+                                                    != 0;
+                                            let edge = esc_down && !st.prev_esc_down;
+                                            st.prev_esc_down = esc_down;
+                                            edge
+                                        } else {
+                                            false
                                         }
+                                    };
+                                    if should_cancel {
+                                        commit_event(hwnd, ptr, None);
                                     }
                                 }
                             }
@@ -1382,12 +1418,14 @@ impl NativeOverlay {
                             let ptr =
                                 GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut OverlayWindowState;
                             if !ptr.is_null() {
+                                // Call SetCapture BEFORE borrowing `&mut *ptr` so any synchronous
+                                // `WM_CAPTURECHANGED` cannot alias or clear the new drag state.
+                                let _ = SetCapture(hwnd);
                                 let st = &mut *ptr;
                                 let (x, y) = decode_mouse_xy(lparam);
                                 st.cursor_local = (x, y);
                                 st.has_mouse_moved = true;
                                 let hit = st.hit_test_point(x, y);
-                                let _ = SetCapture(hwnd);
                                 match hit {
                                     OverlayHit::Toolbar(idx) => {
                                         st.pressed_btn = Some(idx);
@@ -1507,20 +1545,27 @@ impl NativeOverlay {
                             let ptr =
                                 GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut OverlayWindowState;
                             if !ptr.is_null() {
-                                let st = &mut *ptr;
                                 let (x, y) = decode_mouse_xy(lparam);
-                                st.cursor_local = (x, y);
+                                // Snapshot and clear drag state BEFORE calling `ReleaseCapture()`,
+                                // because `ReleaseCapture()` synchronously dispatches
+                                // `WM_CAPTURECHANGED` which resets `st.drag` to `DragKind::None`.
+                                let prev_drag = {
+                                    let st = &mut *ptr;
+                                    st.cursor_local = (x, y);
+                                    let d = st.drag;
+                                    st.drag = DragKind::None;
+                                    st.pressed_btn = None;
+                                    d
+                                };
                                 let _ = ReleaseCapture();
-                                let prev_drag = st.drag;
-                                st.drag = DragKind::None;
-                                st.pressed_btn = None;
 
                                 match prev_drag {
                                     DragKind::Toolbar { btn_idx } => {
-                                        if matches!(
-                                            st.hit_test_point(x, y),
+                                        let matched = matches!(
+                                            (&*ptr).hit_test_point(x, y),
                                             OverlayHit::Toolbar(i) if i == btn_idx
-                                        ) {
+                                        );
+                                        if matched {
                                             let act = match btn_idx {
                                                 0 => Some(OverlayAction::Copy),
                                                 1 => Some(OverlayAction::OcrCopy),
@@ -1529,20 +1574,23 @@ impl NativeOverlay {
                                                 4 => Some(OverlayAction::ImageSearch),
                                                 _ => None,
                                             };
-                                            commit_event(hwnd, st, act);
+                                            commit_event(hwnd, ptr, act);
                                             return LRESULT(0);
                                         }
                                     }
                                     DragKind::Create { .. } => {
-                                        let valid = st
-                                            .selection
-                                            .map(|s| s.width >= 4 && s.height >= 4)
-                                            .unwrap_or(false);
+                                        let (valid, mode) = {
+                                            let st = &*ptr;
+                                            let valid = st
+                                                .selection
+                                                .map(|s| s.width >= 4 && s.height >= 4)
+                                                .unwrap_or(false);
+                                            (valid, st.mode)
+                                        };
                                         if !valid {
-                                            st.selection = None;
-                                        } else if st.mode != OverlayMode::Normal {
-                                            let act = st.mode.primary_action();
-                                            commit_event(hwnd, st, Some(act));
+                                            (&mut *ptr).selection = None;
+                                        } else if mode != OverlayMode::Normal {
+                                            commit_event(hwnd, ptr, Some(mode.primary_action()));
                                             return LRESULT(0);
                                         }
                                     }
@@ -1556,13 +1604,19 @@ impl NativeOverlay {
                             let ptr =
                                 GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut OverlayWindowState;
                             if !ptr.is_null() {
-                                let st = &mut *ptr;
                                 let (x, y) = decode_mouse_xy(lparam);
-                                if st.selection.is_some()
-                                    && matches!(st.hit_test_point(x, y), OverlayHit::Interior)
-                                {
-                                    let act = st.mode.primary_action();
-                                    commit_event(hwnd, st, Some(act));
+                                let act_opt = {
+                                    let st = &*ptr;
+                                    if st.selection.is_some()
+                                        && matches!(st.hit_test_point(x, y), OverlayHit::Interior)
+                                    {
+                                        Some(st.mode.primary_action())
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some(act) = act_opt {
+                                    commit_event(hwnd, ptr, Some(act));
                                     return LRESULT(0);
                                 }
                             }
@@ -1572,16 +1626,20 @@ impl NativeOverlay {
                             let ptr =
                                 GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut OverlayWindowState;
                             if !ptr.is_null() {
-                                let st = &mut *ptr;
-                                let _ = ReleaseCapture();
-                                if st.selection.is_some() {
+                                let has_selection = {
+                                    let st = &mut *ptr;
                                     st.drag = DragKind::None;
+                                    st.pressed_btn = None;
+                                    st.selection.is_some()
+                                };
+                                let _ = ReleaseCapture();
+                                if has_selection {
+                                    let st = &mut *ptr;
                                     st.selection = None;
                                     st.hovered_btn = None;
-                                    st.pressed_btn = None;
                                     let _ = InvalidateRect(Some(hwnd), None, false);
                                 } else {
-                                    commit_event(hwnd, st, None);
+                                    commit_event(hwnd, ptr, None);
                                 }
                             }
                             LRESULT(0)
@@ -1590,22 +1648,24 @@ impl NativeOverlay {
                             let ptr =
                                 GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut OverlayWindowState;
                             if !ptr.is_null() {
-                                let st = &mut *ptr;
                                 let vk = wparam.0 as u16;
-                                if vk == VK_ESCAPE.0 {
-                                    commit_event(hwnd, st, None);
-                                    return LRESULT(0);
-                                }
-                                if vk == VK_RETURN.0 && st.selection.is_some() {
-                                    let act = st.mode.primary_action();
-                                    commit_event(hwnd, st, Some(act));
-                                    return LRESULT(0);
-                                }
-                                if vk == b'C' as u16
-                                    && (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0
-                                    && st.selection.is_some()
-                                {
-                                    commit_event(hwnd, st, Some(OverlayAction::Copy));
+                                let pending_action = {
+                                    let st = &*ptr;
+                                    if vk == VK_ESCAPE.0 {
+                                        Some(None)
+                                    } else if vk == VK_RETURN.0 && st.selection.is_some() {
+                                        Some(Some(st.mode.primary_action()))
+                                    } else if vk == b'C' as u16
+                                        && (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0
+                                        && st.selection.is_some()
+                                    {
+                                        Some(Some(OverlayAction::Copy))
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some(act) = pending_action {
+                                    commit_event(hwnd, ptr, act);
                                     return LRESULT(0);
                                 }
                             }
@@ -1898,8 +1958,12 @@ mod tests {
     }
 
     #[cfg(windows)]
+    static OVERLAY_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+    #[cfg(windows)]
     #[test]
     fn native_overlay_live_show_hide_drop_no_hang() {
+        let _test_guard = OVERLAY_TEST_LOCK.lock();
         use crate::models::VirtualDesktopBounds;
         use std::time::{Duration, Instant};
 
@@ -1936,6 +2000,129 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(!ov.is_visible(), "NativeOverlay failed to hide within 500ms");
+        drop(ov);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_overlay_toolbar_click_and_silent_mode_commit_actions() {
+        let _test_guard = OVERLAY_TEST_LOCK.lock();
+        use crate::models::VirtualDesktopBounds;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SendMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        };
+
+        fn pack_lparam(x: i32, y: i32) -> LPARAM {
+            LPARAM(((((y as u16) as u32) << 16) | ((x as u16) as u32)) as isize)
+        }
+
+        let (tx, rx) = mpsc::channel::<OverlayEvent>();
+        let ov = NativeOverlay::spawn(move |ev| {
+            let _ = tx.send(ev);
+        })
+        .expect("spawn NativeOverlay");
+
+        let w = 640u32;
+        let h = 480u32;
+        let frame = Arc::new(CapturedFrame {
+            id: "test-overlay-click".into(),
+            bounds: VirtualDesktopBounds {
+                x: 0,
+                y: 0,
+                width: w,
+                height: h,
+            },
+            width: w,
+            height: h,
+            primary_scale: 1.0,
+            bgra: vec![120u8; (w * h * 4) as usize],
+            capture_backend: "synthetic".into(),
+            capture_ms: 0,
+            displays: Vec::new(),
+        });
+        let hwnd = HWND(ov.hwnd_raw as *mut _);
+
+        // 1. Normal mode: drag a selection, then click toolbar button 0 (Copy)
+        ov.show(frame.clone(), OverlayMode::Normal);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while !ov.is_visible() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ov.is_visible());
+
+        unsafe {
+            let _ = SendMessageW(hwnd, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(pack_lparam(60, 60)));
+            let _ = SendMessageW(hwnd, WM_MOUSEMOVE, Some(WPARAM(1)), Some(pack_lparam(460, 260)));
+            let _ = SendMessageW(hwnd, WM_LBUTTONUP, Some(WPARAM(0)), Some(pack_lparam(460, 260)));
+        }
+
+        let sel = PhysicalRect {
+            x: 60,
+            y: 60,
+            width: 400,
+            height: 200,
+        };
+        let bar_w = 6 * 2 + 68 + 92 + 68 + 68 + 68 + 64 + 2 * 4 + 9;
+        let bar = compute_toolbar_rect(sel, bar_w, 38, (0, 0, w as i32, h as i32), 8);
+        let copy_cx = bar.0 + 6 + 34;
+        let copy_cy = (bar.1 + bar.3) / 2;
+
+        unsafe {
+            let _ = SendMessageW(
+                hwnd,
+                WM_LBUTTONDOWN,
+                Some(WPARAM(1)),
+                Some(pack_lparam(copy_cx, copy_cy)),
+            );
+            let _ = SendMessageW(
+                hwnd,
+                WM_LBUTTONUP,
+                Some(WPARAM(0)),
+                Some(pack_lparam(copy_cx, copy_cy)),
+            );
+        }
+
+        let ev = rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("clicking Copy toolbar button must emit OverlayEvent::Action");
+        match ev {
+            OverlayEvent::Action {
+                action,
+                rect,
+                frame_id,
+            } => {
+                assert_eq!(frame_id, "test-overlay-click");
+                assert_eq!(action, OverlayAction::Copy);
+                assert_eq!(rect, sel);
+            }
+            other => panic!("expected OverlayAction::Copy, got {other:?}"),
+        }
+        assert!(!ov.is_visible());
+
+        // 2. SilentOcr mode: drag and release auto-commits OcrCopy
+        ov.show(frame, OverlayMode::SilentOcr);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while !ov.is_visible() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ov.is_visible());
+
+        unsafe {
+            let _ = SendMessageW(hwnd, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(pack_lparam(50, 50)));
+            let _ = SendMessageW(hwnd, WM_MOUSEMOVE, Some(WPARAM(1)), Some(pack_lparam(250, 180)));
+            let _ = SendMessageW(hwnd, WM_LBUTTONUP, Some(WPARAM(0)), Some(pack_lparam(250, 180)));
+        }
+
+        let ev2 = rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("SilentOcr drag-release must emit OverlayEvent::Action");
+        match ev2 {
+            OverlayEvent::Action { action, .. } => assert_eq!(action, OverlayAction::OcrCopy),
+            other => panic!("expected OverlayAction::OcrCopy, got {other:?}"),
+        }
         drop(ov);
     }
 }

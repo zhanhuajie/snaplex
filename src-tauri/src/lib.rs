@@ -725,6 +725,7 @@ pub fn run() {
             commands::delete_ask_ai_session,
             commands::promote_quick_ask_to_formal,
             commands::open_ask_ai_with_payload,
+            commands::take_pending_ask_ai_question,
             commands::restore_last_ask_ai,
             commands::get_window_pinned,
             commands::set_window_pinned,
@@ -2127,6 +2128,135 @@ mod tests {
         assert!(!bg_tok.is_cancelled());
         state.shutdown();
         assert!(bg_tok.is_cancelled());
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn contextual_ask_ai_session_seeds_intensive_turns_and_consumes_pending_question_once() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "snaplex_test_ctx_turns_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let frames = Arc::new(FrameStore::default());
+        let ocr_worker = Arc::new(OcrWorkerClient::new(
+            PathBuf::from("nonexistent-ocr-worker.exe"),
+            Vec::new(),
+            Duration::from_secs(60),
+        ));
+        let watchdog_stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let state = AppState::with_data_dir(
+            data_dir.clone(),
+            frames,
+            ocr_worker,
+            data_dir.join("models"),
+            watchdog_stop,
+        );
+
+        let payload = snaplex_core::models::TextPayload {
+            text: "take for granted".into(),
+            surrounding_sentence: Some("Never take their kindness for granted.".into()),
+            source_app: "Edge".into(),
+            source_type: snaplex_core::models::SourceType::Selection,
+        };
+        let seeded_turns = vec![
+            snaplex_core::ai::AskAiTurn {
+                role: "user".into(),
+                content: "英语精翻（短语）：take for granted\n所在句语境：Never take their kindness for granted.".into(),
+                images: Vec::new(),
+                sources: Vec::new(),
+            },
+            snaplex_core::ai::AskAiTurn {
+                role: "assistant".into(),
+                content: "认为……理所当然".into(),
+                images: Vec::new(),
+                sources: Vec::new(),
+            },
+            snaplex_core::ai::AskAiTurn {
+                role: "user".into(),
+                content: "   ".into(),
+                images: Vec::new(),
+                sources: Vec::new(),
+            },
+        ];
+
+        let sess = state.start_contextual_ask_ai_session(
+            Some(payload),
+            None,
+            seeded_turns,
+            Some("  还有哪些近义表达？  ".into()),
+            state::StreamScope::AskAi,
+            false,
+        );
+        assert_eq!(sess.selected_text.as_deref(), Some("take for granted"));
+        assert_eq!(sess.turns.len(), 2, "blank seeded turns must be filtered out");
+        assert_eq!(sess.turns[1].content, "认为……理所当然");
+
+        // Wrong session ID must not consume the pending question
+        assert_eq!(state.take_pending_ask_ai_question("wrong-id"), None);
+        // Matching session ID consumes it exactly once
+        assert_eq!(
+            state.take_pending_ask_ai_question(&sess.session_id).as_deref(),
+            Some("还有哪些近义表达？")
+        );
+        assert_eq!(state.take_pending_ask_ai_question(&sess.session_id), None);
+
+        // Deleting a session with an unconsumed pending question clears it
+        let sess2 = state.start_contextual_ask_ai_session(
+            None,
+            None,
+            Vec::new(),
+            Some("待删除会话追问".into()),
+            state::StreamScope::AskAi,
+            false,
+        );
+        let _ = state.delete_ask_ai_session_state(&sess2.session_id, false);
+        assert_eq!(state.take_pending_ask_ai_question(&sess2.session_id), None);
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn contextual_ask_ai_session_preserves_surrounding_sentence_when_no_initial_turns() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "snaplex_test_ctx_surrounding_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let frames = Arc::new(FrameStore::default());
+        let ocr_worker = Arc::new(OcrWorkerClient::new(
+            PathBuf::from("nonexistent-ocr-worker.exe"),
+            Vec::new(),
+            Duration::from_secs(60),
+        ));
+        let watchdog_stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let state = AppState::with_data_dir(
+            data_dir.clone(),
+            frames,
+            ocr_worker,
+            data_dir.join("models"),
+            watchdog_stop,
+        );
+
+        let payload = snaplex_core::models::TextPayload {
+            text: "ephemeral".into(),
+            surrounding_sentence: Some("Fame is often ephemeral.".into()),
+            source_app: "PDF".into(),
+            source_type: snaplex_core::models::SourceType::Selection,
+        };
+        let sess = state.start_contextual_ask_ai_session(
+            Some(payload),
+            None,
+            Vec::new(),
+            None,
+            state::StreamScope::QuickAskAi,
+            false,
+        );
+        assert_eq!(
+            sess.selected_text.as_deref(),
+            Some("ephemeral\n\n所在句语境：Fame is often ephemeral.")
+        );
 
         drop(state);
         let _ = std::fs::remove_dir_all(&data_dir);

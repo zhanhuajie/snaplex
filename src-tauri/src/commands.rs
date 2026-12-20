@@ -1,6 +1,7 @@
 use crate::state::{
     close_overlay_and_resume, dismiss_result_card_if_matching, emit_toast, open_ask_ai_window,
-    open_or_focus_settings_window, open_quick_ask_ai_window, open_quick_ask_ai_window_with_image,
+    open_ask_ai_window_with_context, open_or_focus_settings_window,
+    open_quick_ask_ai_window_with_context, open_quick_ask_ai_window_with_image,
     open_result_card_window, present_result_card_window, promote_quick_ask_to_formal_window,
     reveal_overlay_impl, start_screenshot_overlay_impl, sync_all_themes, sync_tray_menu_labels,
     transition_result_card_task, AiStreamEvent, AppState, AskAiSessionState, AskAiSessionSummary,
@@ -2074,12 +2075,48 @@ pub async fn promote_quick_ask_to_formal(
 pub async fn open_ask_ai_with_payload(
     app: AppHandle,
     payload: Option<TextPayload>,
+    image_data_url: Option<String>,
+    initial_turns: Option<Vec<AskAiTurn>>,
+    initial_question: Option<String>,
+    open_formal: Option<bool>,
 ) -> Result<(), String> {
-    if let Some(p) = payload {
-        open_quick_ask_ai_window(app, p, None).await
+    let turns = initial_turns.unwrap_or_default();
+    let has_context = payload.is_some()
+        || image_data_url
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        || !turns.is_empty()
+        || initial_question
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+    if open_formal.unwrap_or(false) {
+        if has_context {
+            open_ask_ai_window_with_context(app, payload, image_data_url, turns, initial_question)
+                .await
+        } else {
+            open_ask_ai_window(app, None, None).await
+        }
+    } else if has_context {
+        open_quick_ask_ai_window_with_context(
+            app,
+            payload,
+            image_data_url,
+            turns,
+            initial_question,
+            None,
+        )
+        .await
     } else {
         open_ask_ai_window(app, None, None).await
     }
+}
+
+#[tauri::command]
+pub fn take_pending_ask_ai_question(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Option<String> {
+    state.take_pending_ask_ai_question(&session_id)
 }
 
 #[tauri::command]

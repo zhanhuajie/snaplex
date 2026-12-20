@@ -36,6 +36,7 @@ import {
   isSupportedImageFile,
 } from "./imagePaste.ts";
 import { createSerialLatestQueue } from "./serialQueue.ts";
+import { buildResultCardAskAiHandoff } from "./resultCardHandoff.ts";
 import type {
   AiErrorKind,
   AskAiSessionState,
@@ -716,5 +717,140 @@ describe("createSerialLatestQueue", () => {
     assert.equal(await pReplacement!, true);
     assert.deepEqual(seen, ["active", "replacement"]);
     assert.equal(q.isBusy(), false);
+  });
+});
+
+describe("buildResultCardAskAiHandoff", () => {
+  it("seeds full intensive reading turns, surrounding sentence, and follow-up question for formal window", () => {
+    const handoff = buildResultCardAskAiHandoff({
+      task: {
+        taskId: "t1",
+        kind: "intensive",
+        payload: {
+          text: "take for granted",
+          surroundingSentence: "Never take their kindness for granted.",
+          sourceApp: "Edge",
+          sourceType: "selection",
+        },
+        targetLang: "简体中文",
+        requestedMode: "auto",
+      },
+      sourceText: "take for granted",
+      displayBody: "### 释义\n认为……理所当然",
+      resolvedMode: "phrase",
+      followUpQuestion: "还有哪些近义短语？",
+      openFormal: true,
+    });
+    assert.ok(handoff);
+    assert.equal(handoff.openFormal, true);
+    assert.equal(handoff.initialQuestion, "还有哪些近义短语？");
+    assert.equal(handoff.imageDataUrl, null);
+    assert.equal(handoff.payload?.text, "take for granted");
+    assert.equal(handoff.payload?.surroundingSentence, "Never take their kindness for granted.");
+    assert.equal(handoff.initialTurns.length, 2);
+    assert.equal(handoff.initialTurns[0].role, "user");
+    assert.ok(handoff.initialTurns[0].content.includes("英语精翻（短语）：take for granted"));
+    assert.ok(
+      handoff.initialTurns[0].content.includes("所在句语境：Never take their kindness for granted.")
+    );
+    assert.equal(handoff.initialTurns[1].role, "assistant");
+    assert.equal(handoff.initialTurns[1].content, "### 释义\n认为……理所当然");
+  });
+
+  it("omits initialTurns when intensive displayBody is empty while preserving surroundingSentence", () => {
+    const handoff = buildResultCardAskAiHandoff({
+      task: {
+        taskId: "t2",
+        kind: "intensive",
+        payload: {
+          text: "ephemeral",
+          surroundingSentence: "Fame is often ephemeral.",
+          sourceApp: "PDF",
+          sourceType: "selection",
+        },
+        targetLang: "简体中文",
+        requestedMode: "word",
+      },
+      sourceText: "ephemeral",
+      displayBody: "   ",
+      resolvedMode: "word",
+      followUpQuestion: "怎么记忆这个词？",
+      openFormal: true,
+    });
+    assert.ok(handoff);
+    assert.deepEqual(handoff.initialTurns, []);
+    assert.equal(handoff.payload?.surroundingSentence, "Fame is often ephemeral.");
+    assert.equal(handoff.initialQuestion, "怎么记忆这个词？");
+  });
+
+  it("seeds standard translate output into Ask AI handoff", () => {
+    const handoff = buildResultCardAskAiHandoff({
+      task: {
+        taskId: "t3",
+        kind: "translate",
+        payload: {
+          text: "Hello world",
+          sourceApp: "Notepad",
+          sourceType: "selection",
+        },
+        targetLang: "简体中文",
+        requestedMode: "auto",
+      },
+      sourceText: "Hello world",
+      displayBody: "你好，世界",
+      resolvedMode: "sentence",
+    });
+    assert.ok(handoff);
+    assert.equal(handoff.openFormal, false);
+    assert.equal(handoff.initialQuestion, null);
+    assert.deepEqual(handoff.initialTurns, [
+      { role: "user", content: "翻译为简体中文：Hello world" },
+      { role: "assistant", content: "你好，世界" },
+    ]);
+  });
+
+  it("preserves screenshot imageDataUrl and translated output for VLM screenshot translate", () => {
+    const handoff = buildResultCardAskAiHandoff({
+      task: {
+        taskId: "t4",
+        kind: "screenshot_vlm_translate",
+        imageDataUrl: "data:image/png;base64,AAAA",
+        targetLang: "简体中文",
+        requestedMode: "auto",
+      },
+      sourceText: null,
+      displayBody: "错误：连接超时",
+      resolvedMode: "sentence",
+    });
+    assert.ok(handoff);
+    assert.equal(handoff.payload, null);
+    assert.equal(handoff.imageDataUrl, "data:image/png;base64,AAAA");
+    assert.deepEqual(handoff.initialTurns, [
+      { role: "user", content: "截图翻译（简体中文）" },
+      { role: "assistant", content: "错误：连接超时" },
+    ]);
+  });
+
+  it("leaves initialTurns empty for OCR result card and populates payload text", () => {
+    const handoff = buildResultCardAskAiHandoff({
+      task: {
+        taskId: "t5",
+        kind: "screenshot_ocr_result",
+        payload: {
+          text: "Detected OCR text",
+          sourceApp: "屏幕截图",
+          sourceType: "screenshot_ocr",
+        },
+        targetLang: "简体中文",
+        requestedMode: "auto",
+      },
+      sourceText: "Detected OCR text",
+      displayBody: "Detected OCR text",
+      resolvedMode: "sentence",
+    });
+    assert.ok(handoff);
+    assert.deepEqual(handoff.initialTurns, []);
+    assert.equal(handoff.payload?.text, "Detected OCR text");
+    assert.equal(handoff.imageDataUrl, null);
   });
 });

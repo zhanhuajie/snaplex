@@ -199,6 +199,10 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
   const [editingQuote, setEditingQuote] = useState(false);
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const [pendingAutoQuestion, setPendingAutoQuestion] = useState<{
+    sessionId: string;
+    question: string;
+  } | null>(null);
 
   const activeRequestIdRef = useRef<string | null>(null);
   const streamMetaRef = useRef<ActiveStreamMeta | null>(null);
@@ -487,6 +491,19 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
       ? "quick-ask-ai-session-update"
       : "ask-ai-session-update";
 
+    const consumePendingAutoQuestion = (sessionId: string) => {
+      const sid = sessionId.trim();
+      if (!sid) return;
+      invoke<string | null>("take_pending_ask_ai_question", { sessionId: sid })
+        .then((q) => {
+          const trimmed = q?.trim();
+          if (!cancelled && trimmed && sessionRef.current.sessionId === sid) {
+            setPendingAutoQuestion({ sessionId: sid, question: trimmed });
+          }
+        })
+        .catch(() => {});
+    };
+
     // Register listeners BEFORE fetching initial session so rapid promote/selection updates are never missed or overwritten.
     void (async () => {
       const fnSession = await listen<AskAiSessionState>(updateEventName, (ev) => {
@@ -503,6 +520,7 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
             sessionRef.current = merged;
             return merged;
           });
+          consumePendingAutoQuestion(incoming.sessionId);
           window.setTimeout(() => inputRef.current?.focus(), 60);
           return;
         }
@@ -510,6 +528,7 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
         void cancelActiveStream(false);
         clearDraftState();
         setInput("");
+        setPendingAutoQuestion(null);
         setSession((prev) => {
           const next: AskAiSessionState = {
             ...incoming,
@@ -522,6 +541,9 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
           sessionRef.current = next;
           return next;
         });
+        if (incoming.sessionId) {
+          consumePendingAutoQuestion(incoming.sessionId);
+        }
         refreshHistory();
         window.setTimeout(() => inputRef.current?.focus(), 60);
       });
@@ -545,6 +567,9 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
             const normalized = normalizeSession(s, isPinned);
             sessionRef.current = normalized;
             setSession(normalized);
+            if (normalized.sessionId) {
+              consumePendingAutoQuestion(normalized.sessionId);
+            }
           } else {
             setSession((prev) => {
               const next = { ...prev, pinned: isPinned };
@@ -974,6 +999,18 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
     },
     [attachingImages, commitInterruptedIfNeeded, persistSession, refreshHistory, showToast, streamScope, streaming]
   );
+
+  useEffect(() => {
+    if (!pendingAutoQuestion) return;
+    if (pendingAutoQuestion.sessionId !== session.sessionId) {
+      setPendingAutoQuestion(null);
+      return;
+    }
+    if (streaming || attachingImages) return;
+    const question = pendingAutoQuestion.question;
+    setPendingAutoQuestion(null);
+    void sendQuestion(question);
+  }, [pendingAutoQuestion, session.sessionId, streaming, attachingImages, sendQuestion]);
 
   const handleRegenerateLast = () => {
     if (streaming || session.turns.length === 0) return;

@@ -702,6 +702,7 @@ pub struct AppState {
     pub ask_ai_opened_at: Mutex<Option<Instant>>,
     pub quick_ask_ai_opened_at: Mutex<Option<Instant>>,
     pub quick_ask_ai_session_id: Mutex<Option<String>>,
+    pub pending_ask_ai_question: Mutex<Option<(String, String)>>,
     pub recent_source_apps: Mutex<Vec<String>>,
     pub selection_traces: Mutex<Vec<SelectionTrace>>,
     pub last_ocr_crop_vlm_fallback: Mutex<Option<String>>,
@@ -969,6 +970,7 @@ impl AppState {
             ask_ai_opened_at: Mutex::new(None),
             quick_ask_ai_opened_at: Mutex::new(None),
             quick_ask_ai_session_id: Mutex::new(None),
+            pending_ask_ai_question: Mutex::new(None),
             recent_source_apps: Mutex::new(Vec::new()),
             selection_traces: Mutex::new(Vec::new()),
             last_ocr_crop_vlm_fallback: Mutex::new(None),
@@ -1624,20 +1626,80 @@ impl AppState {
         next
     }
 
-    /// Start a new Ask AI session from a selection / screenshot payload atomically with a single disk flush.
-    pub fn start_selection_ask_ai_session(
+    pub fn set_pending_ask_ai_question(&self, session_id: String, question: Option<String>) {
+        let cleaned = question
+            .map(|q| q.trim().to_string())
+            .filter(|q| !q.is_empty());
+        let mut guard = self.pending_ask_ai_question.lock();
+        *guard = cleaned.map(|q| (session_id, q));
+    }
+
+    pub fn take_pending_ask_ai_question(&self, session_id: &str) -> Option<String> {
+        let tid = session_id.trim();
+        if tid.is_empty() {
+            return None;
+        }
+        let mut guard = self.pending_ask_ai_question.lock();
+        if guard.as_ref().is_some_and(|(sid, _)| sid == tid) {
+            guard.take().map(|(_, q)| q)
+        } else {
+            None
+        }
+    }
+
+    /// Start a new Ask AI session with optional quoted text/surrounding context, image, seeded turns,
+    /// and a one-shot pending follow-up question, atomically with a single disk flush.
+    pub fn start_contextual_ask_ai_session(
         &self,
-        payload: TextPayload,
+        payload: Option<TextPayload>,
+        image_data_url: Option<String>,
+        initial_turns: Vec<AskAiTurn>,
+        initial_question: Option<String>,
+        target_scope: StreamScope,
         pinned: bool,
     ) -> AskAiSessionState {
-        self.cancel_streams_in_scope(StreamScope::QuickAskAi);
+        self.cancel_streams_in_scope(target_scope);
+        let cleaned_turns: Vec<AskAiTurn> = initial_turns
+            .into_iter()
+            .filter(|t| !t.content.trim().is_empty() || t.images.iter().any(|u| !u.trim().is_empty()))
+            .collect();
+        let selected_text = {
+            let raw_text = payload
+                .as_ref()
+                .map(|p| p.text.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if cleaned_turns.is_empty() {
+                let surrounding = payload
+                    .as_ref()
+                    .and_then(|p| p.surrounding_sentence.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match (raw_text, surrounding) {
+                    (Some(text), Some(ctx)) if ctx != text => {
+                        Some(format!("{text}\n\n所在句语境：{ctx}"))
+                    }
+                    (Some(text), _) => Some(text),
+                    (None, Some(ctx)) => Some(ctx.to_string()),
+                    (None, None) => None,
+                }
+            } else {
+                raw_text
+            }
+        };
+        let cleaned_image = image_data_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let source_app = payload
+            .as_ref()
+            .map(|p| p.source_app.trim().to_string())
+            .filter(|s| !s.is_empty());
         let next = AskAiSessionState {
             session_id: uuid::Uuid::new_v4().to_string(),
-            selected_text: Some(payload.text),
-            image_data_url: None,
-            source_app: Some(payload.source_app),
+            selected_text,
+            image_data_url: cleaned_image,
+            source_app,
             title: None,
-            turns: Vec::new(),
+            turns: cleaned_turns,
             pinned,
             updated_at: now_unix_secs(),
         };
@@ -1650,9 +1712,28 @@ impl AppState {
             }
             *active = Some(next.clone());
         }
-        *self.quick_ask_ai_session_id.lock() = Some(next.session_id.clone());
+        if target_scope == StreamScope::QuickAskAi {
+            *self.quick_ask_ai_session_id.lock() = Some(next.session_id.clone());
+        }
+        self.set_pending_ask_ai_question(next.session_id.clone(), initial_question);
         self.persist_ask_ai_sessions();
         next
+    }
+
+    /// Start a new Ask AI session from a selection / screenshot payload atomically with a single disk flush.
+    pub fn start_selection_ask_ai_session(
+        &self,
+        payload: TextPayload,
+        pinned: bool,
+    ) -> AskAiSessionState {
+        self.start_contextual_ask_ai_session(
+            Some(payload),
+            None,
+            Vec::new(),
+            None,
+            StreamScope::QuickAskAi,
+            pinned,
+        )
     }
 
     /// Start a new Ask AI session with an attached screenshot image atomically with a single disk flush.
@@ -1856,6 +1937,12 @@ impl AppState {
             if qid.as_deref() == Some(session_id) {
                 *qid = None;
                 cleared_quick = true;
+            }
+        }
+        {
+            let mut pending_q = self.pending_ask_ai_question.lock();
+            if pending_q.as_ref().is_some_and(|(sid, _)| sid == session_id) {
+                *pending_q = None;
             }
         }
         if !session_id.is_empty() {
@@ -2617,45 +2704,12 @@ pub async fn open_result_card_window(
 
 /// Open or focus the formal decorated Ask AI session window (`label: "ask-ai"`).
 /// Uses standard OS titlebar (min/max/close), no always-on-top, and no outside-click auto-close.
-pub async fn open_ask_ai_window(
+async fn present_formal_ask_ai_window(
     app: AppHandle,
-    new_payload: Option<TextPayload>,
-    _cursor: Option<(i32, i32)>,
+    session: AskAiSessionState,
+    dark: bool,
+    is_new_session: bool,
 ) -> Result<(), String> {
-    let is_new_session = new_payload.is_some();
-    let app_bg = app.clone();
-    let (session, dark) = tokio::task::spawn_blocking(move || {
-        let state = app_bg.state::<AppState>();
-        let sess = if let Some(p) = new_payload {
-            state.start_selection_ask_ai_session(p, false)
-        } else {
-            let mut need_persist = false;
-            let sess_val = {
-                let mut guard = state.ask_ai_session.lock();
-                if let Some(existing) = guard.as_ref() {
-                    existing.clone()
-                } else {
-                    need_persist = true;
-                    let empty = AskAiSessionState {
-                        session_id: uuid::Uuid::new_v4().to_string(),
-                        pinned: false,
-                        updated_at: now_unix_secs(),
-                        ..Default::default()
-                    };
-                    *guard = Some(empty.clone());
-                    empty
-                }
-            };
-            if need_persist {
-                state.persist_ask_ai_sessions();
-            }
-            sess_val
-        };
-        (sess, state.resolved_dark_mode())
-    })
-    .await
-    .map_err(|e| format!("open_ask_ai_window join error: {e}"))?;
-
     let build_guard = app
         .state::<AppState>()
         .window_build_lock
@@ -2669,6 +2723,7 @@ pub async fn open_ask_ai_window(
         let _ = w.set_focus();
         if is_new_session {
             let _ = w.emit("ask-ai-session-update", &session);
+            let _ = w.emit("ask-ai-history-updated", ());
         }
         return Ok(());
     }
@@ -2702,6 +2757,81 @@ pub async fn open_ask_ai_window(
     let _ = win.show();
     let _ = win.set_focus();
     Ok(())
+}
+
+pub async fn open_ask_ai_window_with_context(
+    app: AppHandle,
+    payload: Option<TextPayload>,
+    image_data_url: Option<String>,
+    initial_turns: Vec<AskAiTurn>,
+    initial_question: Option<String>,
+) -> Result<(), String> {
+    let app_bg = app.clone();
+    let (session, dark) = tokio::task::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        let sess = state.start_contextual_ask_ai_session(
+            payload,
+            image_data_url,
+            initial_turns,
+            initial_question,
+            StreamScope::AskAi,
+            false,
+        );
+        (sess, state.resolved_dark_mode())
+    })
+    .await
+    .map_err(|e| format!("open_ask_ai_window_with_context join error: {e}"))?;
+
+    present_formal_ask_ai_window(app, session, dark, true).await
+}
+
+pub async fn open_ask_ai_window(
+    app: AppHandle,
+    new_payload: Option<TextPayload>,
+    _cursor: Option<(i32, i32)>,
+) -> Result<(), String> {
+    let is_new_session = new_payload.is_some();
+    let app_bg = app.clone();
+    let (session, dark) = tokio::task::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        let sess = if let Some(p) = new_payload {
+            state.start_contextual_ask_ai_session(
+                Some(p),
+                None,
+                Vec::new(),
+                None,
+                StreamScope::AskAi,
+                false,
+            )
+        } else {
+            let mut need_persist = false;
+            let sess_val = {
+                let mut guard = state.ask_ai_session.lock();
+                if let Some(existing) = guard.as_ref() {
+                    existing.clone()
+                } else {
+                    need_persist = true;
+                    let empty = AskAiSessionState {
+                        session_id: uuid::Uuid::new_v4().to_string(),
+                        pinned: false,
+                        updated_at: now_unix_secs(),
+                        ..Default::default()
+                    };
+                    *guard = Some(empty.clone());
+                    empty
+                }
+            };
+            if need_persist {
+                state.persist_ask_ai_sessions();
+            }
+            sess_val
+        };
+        (sess, state.resolved_dark_mode())
+    })
+    .await
+    .map_err(|e| format!("open_ask_ai_window join error: {e}"))?;
+
+    present_formal_ask_ai_window(app, session, dark, is_new_session).await
 }
 
 async fn present_quick_ask_ai_window(
@@ -2802,6 +2932,34 @@ async fn present_quick_ask_ai_window(
     let _ = win.show();
     let _ = win.set_focus();
     Ok(())
+}
+
+pub async fn open_quick_ask_ai_window_with_context(
+    app: AppHandle,
+    payload: Option<TextPayload>,
+    image_data_url: Option<String>,
+    initial_turns: Vec<AskAiTurn>,
+    initial_question: Option<String>,
+    cursor: Option<(i32, i32)>,
+) -> Result<(), String> {
+    let app_bg = app.clone();
+    let (session, dark, pinned) = tokio::task::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        let is_pinned = state.is_window_pinned("quick-ask-ai");
+        let sess = state.start_contextual_ask_ai_session(
+            payload,
+            image_data_url,
+            initial_turns,
+            initial_question,
+            StreamScope::QuickAskAi,
+            is_pinned,
+        );
+        *state.quick_ask_ai_opened_at.lock() = Some(Instant::now());
+        (sess, state.resolved_dark_mode(), is_pinned)
+    })
+    .await
+    .map_err(|e| format!("open_quick_ask_ai_window_with_context join error: {e}"))?;
+    present_quick_ask_ai_window(app, session, dark, pinned, cursor).await
 }
 
 /// Open or focus the compact frameless Quick AI floating window (`label: "quick-ask-ai"`)

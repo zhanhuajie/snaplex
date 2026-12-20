@@ -13,6 +13,7 @@ import {
   Pin,
   PinOff,
   RefreshCw,
+  Send,
   Settings,
   Sparkles,
   Square,
@@ -30,10 +31,12 @@ import {
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Textarea } from "@/components/ui/textarea";
 import { useTheme } from "@/hooks/useTheme";
 import { useToast } from "@/hooks/useToast";
 import { formatAiError } from "@/utils/aiError";
 import { copyTextReliable } from "@/utils/clipboard";
+import { buildResultCardAskAiHandoff } from "@/utils/resultCardHandoff";
 import { parseVlmTags } from "@/utils/vlmParser";
 import type {
   AiError,
@@ -78,6 +81,8 @@ export const ResultCardWindow: React.FC = () => {
   const [longTextAccepted, setLongTextAccepted] = useState(false);
   const [activeTextOverride, setActiveTextOverride] = useState<string | null>(null);
   const [retryingVlm, setRetryingVlm] = useState(false);
+  const [followUpInput, setFollowUpInput] = useState("");
+  const [handingOff, setHandingOff] = useState(false);
 
   const activeRequestIdRef = useRef<string | null>(null);
   const lastLoadedTaskIdRef = useRef<string | null>(null);
@@ -244,6 +249,8 @@ export const ResultCardWindow: React.FC = () => {
       setActiveTextOverride(null);
       setSourceOpen(false);
       setRetryingVlm(false);
+      setFollowUpInput("");
+      setHandingOff(false);
       void runTaskStream(nextTask, nextTask.requestedMode, false, undefined, false);
     },
     [runTaskStream]
@@ -410,17 +417,49 @@ export const ResultCardWindow: React.FC = () => {
     loadTask(nextTask);
   };
 
-  const handleOpenAskAi = () => {
-    const text = sourceText?.trim() || task?.payload?.text || displayBody.trim();
-    if (!text) return;
-    void invoke("open_ask_ai_with_payload", {
-      payload: {
-        text,
-        surroundingSentence: task?.payload?.surroundingSentence,
-        sourceApp: task?.payload?.sourceApp ?? "Snaplex",
-        sourceType: task?.payload?.sourceType ?? "selection",
-      } satisfies TextPayload,
+  const handoffToAskAi = async (opts: {
+    followUpQuestion?: string;
+    openFormal: boolean;
+  }) => {
+    const handoff = buildResultCardAskAiHandoff({
+      task,
+      sourceText,
+      displayBody,
+      resolvedMode,
+      followUpQuestion: opts.followUpQuestion,
+      openFormal: opts.openFormal,
     });
+    if (!handoff || handingOff) return;
+    setHandingOff(true);
+    try {
+      if (streaming) {
+        await cancelActiveStream();
+      }
+      await invoke("open_ask_ai_with_payload", {
+        payload: handoff.payload,
+        imageDataUrl: handoff.imageDataUrl,
+        initialTurns: handoff.initialTurns,
+        initialQuestion: handoff.initialQuestion,
+        openFormal: handoff.openFormal,
+      });
+      if (opts.followUpQuestion) {
+        setFollowUpInput("");
+      }
+    } catch (e) {
+      showToast(`打开对话窗口失败：${String(e)}`, "error");
+    } finally {
+      setHandingOff(false);
+    }
+  };
+
+  const handleOpenAskAi = () => {
+    void handoffToAskAi({ openFormal: false });
+  };
+
+  const handleSubmitFollowUp = () => {
+    const trimmed = followUpInput.trim();
+    if (!trimmed) return;
+    void handoffToAskAi({ followUpQuestion: trimmed, openFormal: true });
   };
 
   const titleLabel =
@@ -928,8 +967,49 @@ export const ResultCardWindow: React.FC = () => {
           ) : null)}
       </main>
 
+      {/* Follow-up Question Input (English Intensive Reading) */}
+      {task?.kind === "intensive" &&
+        !isLongIntensiveBlocked &&
+        Boolean(sourceText?.trim()) && (
+          <div className="shrink-0 border-t border-border bg-background px-3.5 py-2.5">
+            <div className="flex items-end gap-2">
+              <Textarea
+                value={followUpInput}
+                onChange={(e) => setFollowUpInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    void handleSubmitFollowUp();
+                  }
+                }}
+                rows={1}
+                aria-label="针对精翻内容继续提问"
+                placeholder={
+                  streaming
+                    ? "等待精翻生成或直接输入追问... (Enter 跳转对话窗口)"
+                    : "针对以上精翻内容继续提问... (Enter 跳转对话窗口)"
+                }
+                className="min-h-8 max-h-20 flex-1 resize-none bg-background px-2.5 py-1.5 text-xs leading-snug"
+              />
+              <Button
+                type="button"
+                size="sm"
+                disabled={!followUpInput.trim() || handingOff}
+                onClick={() => void handleSubmitFollowUp()}
+                aria-label="继续提问并跳转到对话窗口"
+                className="h-8 shrink-0 gap-1.5 px-3 text-xs"
+              >
+                <Send className="size-3.5" />
+                <span>提问</span>
+              </Button>
+            </div>
+          </div>
+        )}
+
       {/* Footer Handoff */}
       {task &&
+        task.kind !== "intensive" &&
         task.kind !== "screenshot_ocr_empty" &&
         task.kind !== "screenshot_recognizing" &&
         task.kind !== "screenshot_ocr_recognizing" && (
@@ -997,18 +1077,16 @@ export const ResultCardWindow: React.FC = () => {
                     <span>{copied ? "已复制" : "复制译文"}</span>
                   </Button>
                 )}
-                {task.kind !== "intensive" && (
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    className="h-7 gap-1.5 px-2.5 text-xs"
-                    onClick={handleSwitchToIntensive}
-                  >
-                    <Sparkles className="size-3.5" />
-                    <span>转入精翻</span>
-                  </Button>
-                )}
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 gap-1.5 px-2.5 text-xs"
+                  onClick={handleSwitchToIntensive}
+                >
+                  <Sparkles className="size-3.5" />
+                  <span>转入精翻</span>
+                </Button>
                 <Button
                   type="button"
                   variant="outline"
