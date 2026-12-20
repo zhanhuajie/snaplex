@@ -6,15 +6,19 @@
 use crate::ai::gateway::build_http_client;
 use crate::ai::prompts::{ToolCall, ToolCallFunction};
 use crate::ai::search::percent_encode_query;
-use crate::storage::config::ProxyConfig;
+use crate::storage::config::{ProxyConfig, ProxyMode};
 use base64::Engine;
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 pub const MAX_FETCH_CHARS: usize = 12_000;
+const MAX_FETCH_BODY_BYTES: usize = 2 * 1024 * 1024; // 2 MiB hard cap
+const MAX_FETCH_REDIRECTS: usize = 5;
 const MAX_SEARCH_ITEMS: usize = 8;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -140,20 +144,161 @@ pub fn openai_web_search_tools() -> Vec<Value> {
 fn is_disallowed_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+            let is_this_network = octets[0] == 0;
+            let is_ietf_protocol = octets[0] == 192 && octets[1] == 0 && octets[2] == 0;
+            let is_benchmark = octets[0] == 198 && (octets[1] & 0xfe) == 18;
+            let is_reserved = octets[0] >= 240;
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
                 || v4.is_broadcast()
                 || v4.is_documentation()
                 || v4.is_unspecified()
+                || v4.is_multicast()
+                || is_cgnat
+                || is_this_network
+                || is_ietf_protocol
+                || is_benchmark
+                || is_reserved
         }
         IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+                return is_disallowed_ip(IpAddr::V4(v4));
+            }
+            let segs = v6.segments();
+            // NAT64 well-known prefix 64:ff9b::/96 embeds an IPv4 address in the low 32 bits
+            if segs[0] == 0x0064
+                && segs[1] == 0xff9b
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0
+            {
+                let embedded = Ipv4Addr::from(((segs[6] as u32) << 16) | (segs[7] as u32));
+                if is_disallowed_ip(IpAddr::V4(embedded)) {
+                    return true;
+                }
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_unique_local()
                 || v6.is_unicast_link_local()
+                || v6.is_multicast()
         }
     }
+}
+
+/// Custom DNS resolver that rejects any resolved private/loopback/internal IP address
+/// to mitigate DNS-rebinding and internal-DNS SSRF during direct web fetches.
+struct SafeDnsResolver {
+    allowlisted_proxy_host: Option<String>,
+}
+
+impl reqwest::dns::Resolve for SafeDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().trim_end_matches('.').to_ascii_lowercase();
+        let allow_proxy = self
+            .allowlisted_proxy_host
+            .as_deref()
+            .map(|p| p == host)
+            .unwrap_or(false);
+
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("DNS resolution returned no addresses for {host}"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            if !allow_proxy {
+                for addr in &addrs {
+                    if is_disallowed_ip(addr.ip()) {
+                        return Err(Box::new(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!(
+                                "出于安全考虑，拒绝访问解析到内网或回环地址的域名 ({host} -> {})",
+                                addr.ip()
+                            ),
+                        ))
+                            as Box<dyn std::error::Error + Send + Sync>);
+                    }
+                }
+            }
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+const MAX_ERROR_BODY_BYTES: usize = 16 * 1024; // 16 KiB error snippet cap
+
+fn build_ssrf_safe_fetch_client(
+    proxy: &ProxyConfig,
+    timeout: Duration,
+) -> std::result::Result<reqwest::Client, String> {
+    build_ssrf_safe_fetch_client_with_system_proxy(
+        proxy,
+        timeout,
+        crate::storage::has_active_system_proxy(),
+    )
+}
+
+fn build_ssrf_safe_fetch_client_with_system_proxy(
+    proxy: &ProxyConfig,
+    timeout: Duration,
+    system_proxy_active: bool,
+) -> std::result::Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .user_agent(concat!("Snaplex/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none());
+
+    match proxy.mode {
+        ProxyMode::None => {
+            builder = builder
+                .no_proxy()
+                .dns_resolver(Arc::new(SafeDnsResolver {
+                    allowlisted_proxy_host: None,
+                }));
+        }
+        ProxyMode::System => {
+            if !system_proxy_active {
+                builder = builder
+                    .no_proxy()
+                    .dns_resolver(Arc::new(SafeDnsResolver {
+                        allowlisted_proxy_host: None,
+                    }));
+            }
+        }
+        ProxyMode::Custom => {
+            let trimmed = proxy.url.trim();
+            if trimmed.is_empty() {
+                return Err("已选择自定义代理，但代理地址为空".into());
+            }
+            let p = reqwest::Proxy::all(trimmed)
+                .map_err(|e| format!("自定义代理地址无效 ({trimmed}): {e}"))?;
+            let proxy_host = reqwest::Url::parse(trimmed)
+                .ok()
+                .and_then(|u| u.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()));
+            builder = builder
+                .proxy(p)
+                .dns_resolver(Arc::new(SafeDnsResolver {
+                    allowlisted_proxy_host: proxy_host,
+                }));
+        }
+    }
+
+    builder
+        .build()
+        .map_err(|e| format!("初始化网页抓取 HTTP 客户端失败: {e}"))
 }
 
 /// Validate that a URL is safe for server-side/client-side web fetching (no SSRF to local/private networks).
@@ -175,7 +320,12 @@ pub fn validate_http_url(raw: &str) -> std::result::Result<reqwest::Url, String>
         .ok_or_else(|| "URL 缺少主机名".to_string())?
         .trim_end_matches('.')
         .to_ascii_lowercase();
-    if host.is_empty() || host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+    {
         return Err("出于安全考虑，不允许访问本地地址".into());
     }
     let ip_candidate = host.trim_start_matches('[').trim_end_matches(']');
@@ -192,13 +342,11 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
         return s.to_string();
     }
     let mut end = s.len();
-    let mut count = 0;
-    for (idx, _) in s.char_indices() {
+    for (count, (idx, _)) in s.char_indices().enumerate() {
         if count == max_chars {
             end = idx;
             break;
         }
-        count += 1;
     }
     format!("{}...(已截断)", &s[..end])
 }
@@ -234,14 +382,15 @@ pub async fn search_via_deepseek(
     };
     if !resp.status().is_success() {
         let code = resp.status().as_u16();
-        let text = resp.text().await.unwrap_or_default();
+        let text = match read_capped_body_text(resp, cancel_token, MAX_ERROR_BODY_BYTES).await {
+            Ok(t) => t,
+            Err(err) if err == "cancelled" => return Err(err),
+            Err(_) => String::new(),
+        };
         let snippet: String = text.trim().chars().take(200).collect();
         return Err(format!("DeepSeek 搜索返回 HTTP {code}: {snippet}"));
     }
-    let raw = tokio::select! {
-        _ = cancel_token.cancelled() => return Err("cancelled".into()),
-        res = resp.text() => res.map_err(|e| format!("读取搜索响应失败: {e}"))?,
-    };
+    let raw = read_capped_body_text(resp, cancel_token, MAX_FETCH_BODY_BYTES).await?;
     let val: Value = serde_json::from_str(&raw).map_err(|e| format!("解析搜索 JSON 失败: {e}"))?;
     let mut items = Vec::new();
     if let Some(arr) = val.get("results").and_then(Value::as_array) {
@@ -310,14 +459,15 @@ pub async fn fetch_via_deepseek(
     };
     if !resp.status().is_success() {
         let code = resp.status().as_u16();
-        let text = resp.text().await.unwrap_or_default();
+        let text = match read_capped_body_text(resp, cancel_token, MAX_ERROR_BODY_BYTES).await {
+            Ok(t) => t,
+            Err(err) if err == "cancelled" => return Err(err),
+            Err(_) => String::new(),
+        };
         let snippet: String = text.trim().chars().take(200).collect();
         return Err(format!("DeepSeek 抓页返回 HTTP {code}: {snippet}"));
     }
-    let raw = tokio::select! {
-        _ = cancel_token.cancelled() => return Err("cancelled".into()),
-        res = resp.text() => res.map_err(|e| format!("读取抓页响应失败: {e}"))?,
-    };
+    let raw = read_capped_body_text(resp, cancel_token, MAX_FETCH_BODY_BYTES).await?;
     let val: Value = serde_json::from_str(&raw).map_err(|e| format!("解析抓页 JSON 失败: {e}"))?;
     let title = val
         .get("title")
@@ -379,7 +529,7 @@ fn decode_html_entities(s: &str) -> String {
 
 fn strip_tag_block(html: &str, tag_name: &str) -> String {
     let open_needle = format!("<{tag_name}");
-    let close_needle = format!("</{tag_name}>");
+    let close_prefix = format!("</{tag_name}");
     let mut out = String::with_capacity(html.len());
     let lower = html.to_ascii_lowercase();
     let mut idx = 0;
@@ -403,8 +553,38 @@ fn strip_tag_block(html: &str, tag_name: &str) -> String {
             continue;
         }
         out.push_str(&html[idx..start]);
-        if let Some(rel_close) = lower[after_name..].find(&close_needle) {
-            idx = after_name + rel_close + close_needle.len();
+
+        // Find the end of the opening tag; handle self-closing tags like `<svg ... />`
+        // without swallowing the rest of the document.
+        let Some(open_gt_rel) = lower[after_name..].find('>') else {
+            break;
+        };
+        let open_end = after_name + open_gt_rel + 1;
+        let open_inner = lower[after_name..after_name + open_gt_rel].trim_end();
+        if open_inner.ends_with('/') {
+            idx = open_end;
+            continue;
+        }
+
+        // Locate matching closing tag `</tag_name ... >` (tolerates spaces before `>`)
+        let mut close_search = open_end;
+        let mut found_close_end = None;
+        while let Some(rel_close) = lower[close_search..].find(&close_prefix) {
+            let close_pos = close_search + rel_close;
+            let after_close_name = close_pos + close_prefix.len();
+            let rest_bytes = &lower.as_bytes()[after_close_name..];
+            let mut ws = 0;
+            while ws < rest_bytes.len() && rest_bytes[ws].is_ascii_whitespace() {
+                ws += 1;
+            }
+            if rest_bytes.get(ws) == Some(&b'>') {
+                found_close_end = Some(after_close_name + ws + 1);
+                break;
+            }
+            close_search = after_close_name;
+        }
+        if let Some(close_end) = found_close_end {
+            idx = close_end;
         } else {
             break;
         }
@@ -469,11 +649,27 @@ fn extract_html_title(html: &str) -> String {
         return String::new();
     };
     let body_start = start + gt_rel + 1;
-    let Some(end_rel) = lower[body_start..].find("</title>") else {
+    let mut close_search = body_start;
+    let mut title_end = None;
+    while let Some(rel_close) = lower[close_search..].find("</title") {
+        let close_pos = close_search + rel_close;
+        let after_name = close_pos + "</title".len();
+        let rest_bytes = &lower.as_bytes()[after_name..];
+        let mut ws = 0;
+        while ws < rest_bytes.len() && rest_bytes[ws].is_ascii_whitespace() {
+            ws += 1;
+        }
+        if rest_bytes.get(ws) == Some(&b'>') {
+            title_end = Some(close_pos);
+            break;
+        }
+        close_search = after_name;
+    }
+    let Some(end_pos) = title_end else {
         return String::new();
     };
-    let raw = &html[body_start..body_start + end_rel];
-    decode_html_entities(&html_to_clean_text(raw))
+    let raw = &html[body_start..end_pos];
+    html_to_clean_text(raw)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -1143,11 +1339,15 @@ pub async fn search_keyless_fallback(
     };
     if let Ok(resp) = bing_res {
         if resp.status().is_success() {
-            if let Ok(html) = resp.text().await {
-                let parsed = parse_bing_search_html(&html, count);
-                if !parsed.is_empty() {
-                    return Ok(parsed);
+            match read_capped_body_text(resp, cancel_token.clone(), MAX_FETCH_BODY_BYTES).await {
+                Ok(html) => {
+                    let parsed = parse_bing_search_html(&html, count);
+                    if !parsed.is_empty() {
+                        return Ok(parsed);
+                    }
                 }
+                Err(err) if err == "cancelled" => return Err(err),
+                Err(_) => {}
             }
         }
     }
@@ -1168,11 +1368,138 @@ pub async fn search_keyless_fallback(
     if !ddg_res.status().is_success() {
         return Err(format!("备用搜索返回 HTTP {}", ddg_res.status().as_u16()));
     }
-    let html = ddg_res
-        .text()
-        .await
-        .map_err(|e| format!("读取备用搜索响应失败: {e}"))?;
+    let html = read_capped_body_text(ddg_res, cancel_token, MAX_FETCH_BODY_BYTES).await?;
     Ok(parse_ddg_lite_html(&html, count))
+}
+
+fn is_unsupported_binary_content_type(content_type: &str) -> bool {
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    mime.starts_with("image/")
+        || mime.starts_with("video/")
+        || mime.starts_with("audio/")
+        || mime.starts_with("font/")
+        || matches!(
+            mime.as_str(),
+            "application/octet-stream"
+                | "application/pdf"
+                | "application/zip"
+                | "application/gzip"
+                | "application/x-tar"
+                | "application/x-7z-compressed"
+                | "application/x-msdownload"
+        )
+}
+
+async fn read_capped_body_text(
+    resp: reqwest::Response,
+    cancel_token: CancellationToken,
+    max_bytes: usize,
+) -> std::result::Result<String, String> {
+    if cancel_token.is_cancelled() {
+        return Err("cancelled".into());
+    }
+    if max_bytes == 0 {
+        return Ok(String::new());
+    }
+    let mut out = Vec::new();
+    let mut stream = resp.bytes_stream();
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => return Err("cancelled".into()),
+            item = stream.next() => item,
+        };
+        let Some(chunk_res) = next else {
+            break;
+        };
+        let chunk = chunk_res.map_err(|e| format!("读取网页内容失败: {e}"))?;
+        let remaining = max_bytes.saturating_sub(out.len());
+        if remaining == 0 {
+            break;
+        }
+        if chunk.len() <= remaining {
+            out.extend_from_slice(&chunk);
+        } else {
+            out.extend_from_slice(&chunk[..remaining]);
+            break;
+        }
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+async fn fetch_with_validated_redirects<V>(
+    client: &reqwest::Client,
+    cancel_token: CancellationToken,
+    url: &str,
+    mut validate_url: V,
+) -> std::result::Result<WebFetchResult, String>
+where
+    V: FnMut(&str) -> std::result::Result<reqwest::Url, String>,
+{
+    let mut current_url = validate_url(url)?;
+
+    let mut resp = None;
+    for hop in 0..=MAX_FETCH_REDIRECTS {
+        let req = client
+            .get(current_url.as_str())
+            .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            );
+        let r = tokio::select! {
+            _ = cancel_token.cancelled() => return Err("cancelled".into()),
+            res = req.send() => res.map_err(|e| format!("抓取网页失败: {e}"))?,
+        };
+        if r.status().is_redirection() {
+            if hop == MAX_FETCH_REDIRECTS {
+                return Err("网页重定向次数过多".into());
+            }
+            let Some(loc) = r
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Err(format!("抓取网页返回 HTTP {} 且缺少跳转地址", r.status().as_u16()));
+            };
+            let joined = current_url
+                .join(loc)
+                .map_err(|e| format!("解析重定向地址失败: {e}"))?;
+            current_url = validate_url(joined.as_str())?;
+            continue;
+        }
+        resp = Some(r);
+        break;
+    }
+
+    let resp = resp.ok_or_else(|| "网页重定向次数过多".to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("抓取网页返回 HTTP {}", resp.status().as_u16()));
+    }
+    if let Some(ct) = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    {
+        if is_unsupported_binary_content_type(ct) {
+            return Err(format!("不支持读取二进制内容类型: {ct}"));
+        }
+    }
+    let raw = read_capped_body_text(resp, cancel_token, MAX_FETCH_BODY_BYTES).await?;
+    let title = extract_html_title(&raw);
+    let content = html_to_clean_text(&raw);
+    Ok(WebFetchResult {
+        title,
+        url: current_url.to_string(),
+        content: truncate_chars(&content, MAX_FETCH_CHARS),
+    })
 }
 
 pub async fn fetch_keyless_fallback(
@@ -1180,33 +1507,8 @@ pub async fn fetch_keyless_fallback(
     cancel_token: CancellationToken,
     url: &str,
 ) -> std::result::Result<WebFetchResult, String> {
-    let validated = validate_http_url(url)?;
-    let client = build_http_client(proxy, Some(Duration::from_secs(15))).map_err(|e| e.message)?;
-    let req = client
-        .get(validated.as_str())
-        .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
-        .header(
-            "User-Agent",
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        );
-    let resp = tokio::select! {
-        _ = cancel_token.cancelled() => return Err("cancelled".into()),
-        res = req.send() => res.map_err(|e| format!("抓取网页失败: {e}"))?,
-    };
-    if !resp.status().is_success() {
-        return Err(format!("抓取网页返回 HTTP {}", resp.status().as_u16()));
-    }
-    let raw = tokio::select! {
-        _ = cancel_token.cancelled() => return Err("cancelled".into()),
-        res = resp.text() => res.map_err(|e| format!("读取网页内容失败: {e}"))?,
-    };
-    let title = extract_html_title(&raw);
-    let content = html_to_clean_text(&raw);
-    Ok(WebFetchResult {
-        title,
-        url: validated.to_string(),
-        content: truncate_chars(&content, MAX_FETCH_CHARS),
-    })
+    let client = build_ssrf_safe_fetch_client(proxy, Duration::from_secs(15))?;
+    fetch_with_validated_redirects(&client, cancel_token, url, validate_http_url).await
 }
 
 pub async fn execute_web_search(
@@ -1337,6 +1639,364 @@ mod tests {
         assert!(validate_http_url("http://localhost:3000").is_err());
         assert!(validate_http_url("http://192.168.1.1").is_err());
         assert!(validate_http_url("https://user:pass@example.com").is_err());
+        // IPv4-mapped IPv6, NAT64, CGNAT, 0.0.0.0/8, benchmarking, and .internal SSRF bypass vectors
+        assert!(validate_http_url("http://[::ffff:127.0.0.1]:8080/admin").is_err());
+        assert!(validate_http_url("http://[::ffff:192.168.1.1]/").is_err());
+        assert!(validate_http_url("http://[64:ff9b::127.0.0.1]/").is_err());
+        assert!(validate_http_url("http://100.64.0.1/status").is_err());
+        assert!(validate_http_url("http://0.0.0.1/").is_err());
+        assert!(validate_http_url("http://198.18.0.1/").is_err());
+        assert!(validate_http_url("http://192.0.0.1/").is_err());
+        assert!(validate_http_url("http://metadata.google.internal/computeMetadata").is_err());
+
+        assert!(is_unsupported_binary_content_type("application/pdf; charset=utf-8"));
+        assert!(is_unsupported_binary_content_type("image/png"));
+        assert!(!is_unsupported_binary_content_type("text/html; charset=utf-8"));
+        assert!(!is_unsupported_binary_content_type("application/json"));
+    }
+
+    #[tokio::test]
+    async fn safe_dns_resolver_blocks_localhost_resolution() {
+        let proxy = ProxyConfig {
+            mode: ProxyMode::None,
+            url: String::new(),
+        };
+        let client = build_ssrf_safe_fetch_client(&proxy, Duration::from_secs(5))
+            .expect("build ssrf-safe client");
+        let err = client
+            .get("http://localhost:1/")
+            .send()
+            .await
+            .expect_err("SafeDnsResolver must block localhost DNS resolution");
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("内网或回环地址") || msg.contains("PermissionDenied") || err.is_connect(),
+            "unexpected error: {msg}"
+        );
+
+        // ProxyMode::System without an active system proxy (e.g. only NO_PROXY configured)
+        // must still install SafeDnsResolver and block localhost resolution.
+        let sys_proxy = ProxyConfig {
+            mode: ProxyMode::System,
+            url: String::new(),
+        };
+        let sys_client =
+            build_ssrf_safe_fetch_client_with_system_proxy(&sys_proxy, Duration::from_secs(5), false)
+                .expect("build system-mode ssrf-safe client");
+        let sys_err = sys_client
+            .get("http://localhost:1/")
+            .send()
+            .await
+            .expect_err("ProxyMode::System with no active proxy must still block localhost");
+        let sys_msg = format!("{sys_err:?}");
+        assert!(
+            sys_msg.contains("内网或回环地址")
+                || sys_msg.contains("PermissionDenied")
+                || sys_err.is_connect(),
+            "unexpected error: {sys_msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn deepseek_search_and_fetch_cancel_during_slow_body_read() {
+        let proxy = ProxyConfig {
+            mode: ProxyMode::None,
+            url: String::new(),
+        };
+
+        // Hold body stream open after headers so cancellation during body read is exercised.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 10000\r\n\r\n{\"results\":";
+                    let _ = sock.write_all(headers.as_bytes()).await;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                });
+            }
+        });
+
+        let tok1 = CancellationToken::new();
+        let tok1_cancel = tok1.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            tok1_cancel.cancel();
+        });
+        let err1 = search_via_deepseek(
+            &format!("http://{addr}/v1"),
+            "sk-test",
+            &proxy,
+            tok1,
+            "query",
+            None,
+            3,
+        )
+        .await
+        .expect_err("search_via_deepseek should cancel while streaming body");
+        assert_eq!(err1, "cancelled");
+
+        let tok2 = CancellationToken::new();
+        let tok2_cancel = tok2.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            tok2_cancel.cancel();
+        });
+        let err2 = fetch_via_deepseek(
+            &format!("http://{addr}/v1"),
+            "sk-test",
+            &proxy,
+            tok2,
+            "https://example.com/slow",
+        )
+        .await
+        .expect_err("fetch_via_deepseek should cancel while streaming body");
+        assert_eq!(err2, "cancelled");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn deepseek_search_and_fetch_cap_oversized_bodies_and_respect_precancel() {
+        let proxy = ProxyConfig {
+            mode: ProxyMode::None,
+            url: String::new(),
+        };
+
+        // Server sends oversized HTTP 500 error body (>16 KiB) and oversized HTTP 200 JSON (>2 MiB)
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for idx in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                if idx == 0 {
+                    // 64 KiB error body
+                    let body = "E".repeat(64 * 1024);
+                    let header = format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    let _ = sock.write_all(body.as_bytes()).await;
+                } else {
+                    // >2.5 MiB JSON body (will be capped at 2 MiB and fail JSON parse cleanly without OOM)
+                    let pad = "a".repeat(2_600_000);
+                    let body = format!(r#"{{"title":"big","content":"{pad}"}}"#);
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    let _ = sock.write_all(body.as_bytes()).await;
+                }
+            }
+        });
+
+        let err_http = search_via_deepseek(
+            &format!("http://{addr}/v1"),
+            "sk-test",
+            &proxy,
+            CancellationToken::new(),
+            "q",
+            None,
+            3,
+        )
+        .await
+        .expect_err("HTTP 500 should return capped error");
+        assert!(err_http.contains("HTTP 500"), "unexpected error: {err_http}");
+        assert!(err_http.len() < 400, "error message must remain bounded: len={}", err_http.len());
+
+        let err_big_search = search_via_deepseek(
+            &format!("http://{addr}/v1"),
+            "sk-test",
+            &proxy,
+            CancellationToken::new(),
+            "q",
+            None,
+            3,
+        )
+        .await
+        .expect_err("oversized >2 MiB search body must be capped and rejected");
+        assert!(
+            err_big_search.contains("解析搜索 JSON 失败"),
+            "unexpected error: {err_big_search}"
+        );
+
+        let err_big_fetch = fetch_via_deepseek(
+            &format!("http://{addr}/v1"),
+            "sk-test",
+            &proxy,
+            CancellationToken::new(),
+            "https://example.com/huge",
+        )
+        .await
+        .expect_err("oversized >2 MiB fetch body must be capped and rejected");
+        assert!(
+            err_big_fetch.contains("解析抓页 JSON 失败"),
+            "unexpected error: {err_big_fetch}"
+        );
+
+        // Pre-cancelled token must deterministically return "cancelled" on read_capped_body_text
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let server2 = tokio::spawn(async move {
+            let (mut sock, _) = listener2.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
+                .await;
+        });
+        let client = build_http_client(&proxy, Some(Duration::from_secs(5))).unwrap();
+        let resp = client.get(format!("http://{addr2}/")).send().await.unwrap();
+        let pre_cancelled = CancellationToken::new();
+        pre_cancelled.cancel();
+        let res = read_capped_body_text(resp, pre_cancelled, 1024).await;
+        assert_eq!(res.unwrap_err(), "cancelled");
+
+        server.abort();
+        let _ = server2.await;
+    }
+
+    #[tokio::test]
+    async fn fetch_redirect_loop_follows_hops_blocks_ssrf_and_enforces_limits() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..12 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+
+                let resp = match path {
+                    "/hop1" => "HTTP/1.1 302 Found\r\nLocation: /hop2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    "/hop2" => {
+                        let body = "<html><head><title>Final Page</title></head><body><p>Hello Redirect</p></body></html>";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                    "/to-ssrf" => "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    "/loop" => "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    "/binary" => "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: 4\r\nConnection: close\r\n\r\n%PDF".to_string(),
+                    _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let test_origin = format!("http://{addr}");
+        let validator = |raw: &str| -> std::result::Result<reqwest::Url, String> {
+            if raw.starts_with(&test_origin) {
+                reqwest::Url::parse(raw).map_err(|e| e.to_string())
+            } else {
+                validate_http_url(raw)
+            }
+        };
+
+        // 1. Valid multi-hop redirect succeeds and updates final URL
+        let ok = fetch_with_validated_redirects(
+            &client,
+            CancellationToken::new(),
+            &format!("http://{addr}/hop1"),
+            validator,
+        )
+        .await
+        .expect("multi-hop redirect should succeed");
+        assert_eq!(ok.title, "Final Page");
+        assert!(ok.content.contains("Hello Redirect"));
+        assert!(ok.url.ends_with("/hop2"));
+
+        // 2. Redirect to cloud metadata SSRF IP is blocked before connecting
+        let ssrf_err = fetch_with_validated_redirects(
+            &client,
+            CancellationToken::new(),
+            &format!("http://{addr}/to-ssrf"),
+            validator,
+        )
+        .await
+        .expect_err("redirect to link-local metadata IP must fail");
+        assert!(ssrf_err.contains("内网或回环地址"), "unexpected err: {ssrf_err}");
+
+        // 3. Infinite redirect loop is capped at MAX_FETCH_REDIRECTS
+        let loop_err = fetch_with_validated_redirects(
+            &client,
+            CancellationToken::new(),
+            &format!("http://{addr}/loop"),
+            validator,
+        )
+        .await
+        .expect_err("redirect loop must fail");
+        assert!(loop_err.contains("重定向次数过多"), "unexpected err: {loop_err}");
+
+        // 4. Binary Content-Type is rejected
+        let bin_err = fetch_with_validated_redirects(
+            &client,
+            CancellationToken::new(),
+            &format!("http://{addr}/binary"),
+            validator,
+        )
+        .await
+        .expect_err("binary MIME must fail");
+        assert!(bin_err.contains("二进制内容类型"), "unexpected err: {bin_err}");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn read_capped_body_text_enforces_byte_limit() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let body = "A".repeat(4096);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let proxy = ProxyConfig {
+            mode: ProxyMode::None,
+            url: String::new(),
+        };
+        let client = build_http_client(&proxy, Some(Duration::from_secs(5))).unwrap();
+        let resp = client.get(format!("http://{addr}/big")).send().await.unwrap();
+        let capped = read_capped_body_text(resp, CancellationToken::new(), 512)
+            .await
+            .expect("capped read");
+        assert_eq!(capped.len(), 512);
+        let _ = server.await;
     }
 
     #[test]
@@ -1559,5 +2219,11 @@ mod tests {
         assert_eq!(k1, k2);
         assert_eq!(h1, "example.com");
         assert_eq!(h2, "example.com");
+
+        // extract_html_title must not double-decode HTML entities, and strip_tag_block must tolerate spaces before '>'
+        // and self-closing tags like `<svg ... />` / `<script ... />` without dropping subsequent body content.
+        let html = "<html><head><title>A &amp;lt; B &amp; C</title ></head><body><svg class=\"icon\" /><script src=\"x.js\"/><script>var x=1;</script ><p>Visible</p></body></html>";
+        assert_eq!(extract_html_title(html), "A &lt; B & C");
+        assert_eq!(html_to_clean_text(html), "A &lt; B & C\nVisible");
     }
 }

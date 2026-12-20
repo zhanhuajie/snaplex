@@ -348,7 +348,7 @@ fn write_preview_sheet(path: &Path) {
                 let rgb = match solid {
                     Some(c) => *c,
                     None => {
-                        let checker = ((x / 8) + ((y - y0) / 8)) % 2 == 0;
+                        let checker = ((x / 8) + ((y - y0) / 8)).is_multiple_of(2);
                         if checker {
                             [0xCC, 0xCC, 0xCC]
                         } else {

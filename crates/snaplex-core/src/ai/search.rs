@@ -5,12 +5,15 @@ use crate::models::{Result, SnaplexError};
 use crate::storage::config::{ImageSearchEngine, ProxyConfig, ProxyMode};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
 
 pub const DEFAULT_SEARCH_MAX_CHARS: usize = 400;
 pub const DEFAULT_SEARCH_TEMPLATE: &str = "https://www.google.com/search?q={query}";
+const MAX_EXTERNAL_URL_LEN: usize = 8192;
+const MAX_IMAGE_SEARCH_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const BROWSER_UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -89,13 +92,37 @@ pub fn build_search_url(raw: &str, template: &str, max_chars: usize) -> SearchUr
     SearchUrlResult { url, query }
 }
 
+/// Validate an external URL before passing it to `ShellExecuteW` / OS default browser.
+/// Rejects empty/oversized inputs, control characters, malformed URLs, and non-`http(s)`/`mailto` schemes.
+pub fn validate_browser_url(raw: &str) -> std::result::Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_EXTERNAL_URL_LEN {
+        return Err("无效的外部链接长度".into());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("外部链接包含非法控制字符".into());
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| "无效的外部链接格式".to_string())?;
+    match parsed.scheme() {
+        "http" | "https" => {
+            if parsed.host_str().map(str::is_empty).unwrap_or(true) {
+                return Err("无效的外部链接格式".into());
+            }
+            Ok(trimmed.to_string())
+        }
+        "mailto" => Ok(trimmed.to_string()),
+        _ => Err("仅允许打开 http / https / mailto 外部链接".into()),
+    }
+}
+
 #[cfg(windows)]
 pub fn open_url_in_default_browser(url: &str) -> Result<()> {
     use windows::core::{w, PCWSTR};
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-    let url_wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    let validated = validate_browser_url(url).map_err(SnaplexError::Platform)?;
+    let url_wide: Vec<u16> = validated.encode_utf16().chain(std::iter::once(0)).collect();
     let res = unsafe {
         ShellExecuteW(
             None,
@@ -118,7 +145,7 @@ pub fn open_url_in_default_browser(url: &str) -> Result<()> {
 
 #[cfg(not(windows))]
 pub fn open_url_in_default_browser(url: &str) -> Result<()> {
-    let _ = url;
+    let _ = validate_browser_url(url).map_err(SnaplexError::Platform)?;
     Err(SnaplexError::Platform(
         "default browser launch is only implemented on Windows".into(),
     ))
@@ -364,10 +391,20 @@ async fn upload_yandex_cbir_direct(
     if !resp.status().is_success() {
         return Err(format!("Yandex 搜图返回 HTTP {}", resp.status().as_u16()));
     }
-    let raw = resp
-        .text()
-        .await
-        .map_err(|e| format!("读取 Yandex 搜图响应失败: {e}"))?;
+    let mut raw_bytes = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|e| format!("读取 Yandex 搜图响应失败: {e}"))?;
+        let remaining = MAX_IMAGE_SEARCH_RESPONSE_BYTES.saturating_sub(raw_bytes.len());
+        if remaining == 0 {
+            return Err("Yandex 搜图响应体过大".into());
+        }
+        if chunk.len() > remaining {
+            return Err("Yandex 搜图响应体过大".into());
+        }
+        raw_bytes.extend_from_slice(&chunk);
+    }
+    let raw = String::from_utf8_lossy(&raw_bytes);
     parse_yandex_cbir_json(&raw)
 }
 
@@ -539,5 +576,22 @@ mod tests {
             Some("https://avatars.mds.yandex.net/get-images-cbir/1234/xyz/orig")
         );
         assert!(results_url.starts_with("https://yandex.com/images/search?rpt=imageview&cbir_id=1234%2Fxyz&url="));
+    }
+
+    #[test]
+    fn validate_browser_url_blocks_unsafe_schemes_and_control_chars() {
+        assert!(validate_browser_url("https://www.google.com/search?q=rust").is_ok());
+        assert!(validate_browser_url("http://example.com/path").is_ok());
+        assert!(validate_browser_url("mailto:test@example.com").is_ok());
+        assert!(validate_browser_url("").is_err());
+        assert!(validate_browser_url("file:///C:/Windows/System32/cmd.exe").is_err());
+        assert!(validate_browser_url("javascript:alert(1)").is_err());
+        assert!(validate_browser_url("ms-msdt:/id").is_err());
+        assert!(validate_browser_url("https://example.com/\r\nbad").is_err());
+        assert!(validate_browser_url("https://example.com/\0bad").is_err());
+        assert!(validate_browser_url("https://").is_err());
+        // Direct call to open_url_in_default_browser must reject unsafe schemes before ShellExecuteW
+        assert!(open_url_in_default_browser("file:///C:/Windows/win.ini").is_err());
+        assert!(open_url_in_default_browser("javascript:alert(1)").is_err());
     }
 }

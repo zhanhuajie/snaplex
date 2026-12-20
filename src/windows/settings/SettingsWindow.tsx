@@ -73,6 +73,7 @@ import {
   getReasoningEffortOptions,
   normalizeReasoningEffort,
 } from "@/utils/modelCapabilities";
+import { createSerialLatestQueue, type SerialLatestQueue } from "@/utils/serialQueue";
 import { HotkeyRecorder } from "./components/HotkeyRecorder";
 import { NumericInput } from "./components/NumericInput";
 import { ProviderConfigModal } from "./components/ProviderConfigModal";
@@ -197,12 +198,13 @@ export const SettingsWindow: React.FC = () => {
   const [selectionTraces, setSelectionTraces] = useState<SelectionTrace[]>([]);
 
   const latestConfigRef = useRef<AppConfig | null>(null);
-  const queuedConfigRef = useRef<AppConfig | null>(null);
-  const saveInFlightRef = useRef<Promise<boolean> | null>(null);
+  const saveQueueRef = useRef<SerialLatestQueue<AppConfig> | null>(null);
   const debounceTimerRef = useRef<number | null>(null);
   const lastSavedHotkeysRef = useRef<string>("");
 
   const { toast, showToast } = useToast(3000);
+  const showToastRef = useRef(showToast);
+  showToastRef.current = showToast;
   useTheme(config?.general.theme);
 
   const hasUsableProvider = useMemo(() => {
@@ -259,16 +261,9 @@ export const SettingsWindow: React.FC = () => {
     }
   }, [showToast, refreshConfiguredCapabilities]);
 
-  const flushSaveQueue = useCallback((): Promise<boolean> => {
-    if (saveInFlightRef.current) {
-      return saveInFlightRef.current;
-    }
-
-    const run = (async (): Promise<boolean> => {
-      let ok = true;
-      while (queuedConfigRef.current !== null) {
-        const target = queuedConfigRef.current;
-        queuedConfigRef.current = null;
+  const getSaveQueue = useCallback((): SerialLatestQueue<AppConfig> => {
+    if (!saveQueueRef.current) {
+      saveQueueRef.current = createSerialLatestQueue<AppConfig>(async (target) => {
         try {
           const res = await invoke<SaveConfigResult>("save_app_config", { config: target });
           const hotkeysChanged = JSON.stringify(target.hotkeys) !== lastSavedHotkeysRef.current;
@@ -280,21 +275,32 @@ export const SettingsWindow: React.FC = () => {
             setConfig(res.config);
           }
           if (hotkeysChanged && res.hotkeyConflicts.length > 0) {
-            showToast("存在快捷键冲突，请检查快捷键配置", "warning");
+            showToastRef.current("存在快捷键冲突，请检查快捷键配置", "warning");
           }
+          return true;
         } catch (e) {
-          ok = false;
-          showToast(`保存失败：${String(e)}`, "error");
+          showToastRef.current(`保存失败：${String(e)}`, "error");
+          return false;
+        }
+      });
+    }
+    return saveQueueRef.current;
+  }, []);
+
+  const drainPendingConfigSaves = useCallback(async (): Promise<void> => {
+    const queue = getSaveQueue();
+    while (debounceTimerRef.current !== null || queue.isBusy()) {
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+        if (latestConfigRef.current) {
+          await queue.enqueue(latestConfigRef.current);
+          continue;
         }
       }
-      return ok;
-    })();
-
-    saveInFlightRef.current = run.finally(() => {
-      saveInFlightRef.current = null;
-    });
-    return saveInFlightRef.current;
-  }, [showToast]);
+      await queue.drain();
+    }
+  }, [getSaveQueue]);
 
   const updateConfig = useCallback(
     (next: AppConfig, options?: { debounceMs?: number }): Promise<boolean> => {
@@ -310,17 +316,15 @@ export const SettingsWindow: React.FC = () => {
         debounceTimerRef.current = window.setTimeout(() => {
           debounceTimerRef.current = null;
           if (latestConfigRef.current) {
-            queuedConfigRef.current = latestConfigRef.current;
-            void flushSaveQueue();
+            void getSaveQueue().enqueue(latestConfigRef.current);
           }
         }, options.debounceMs);
         return Promise.resolve(true);
       }
 
-      queuedConfigRef.current = next;
-      return flushSaveQueue();
+      return getSaveQueue().enqueue(next);
     },
-    [flushSaveQueue]
+    [getSaveQueue]
   );
 
   useEffect(() => {
@@ -346,21 +350,16 @@ export const SettingsWindow: React.FC = () => {
       setHotkeyConflicts(ev.payload);
     });
 
+    let closingWithFlush = false;
     const unlistenClose = getCurrentWindow().onCloseRequested((event) => {
-      if (
-        debounceTimerRef.current !== null ||
-        queuedConfigRef.current !== null ||
-        saveInFlightRef.current !== null
-      ) {
+      if (closingWithFlush) {
         event.preventDefault();
-        if (debounceTimerRef.current !== null) {
-          window.clearTimeout(debounceTimerRef.current);
-          debounceTimerRef.current = null;
-          if (latestConfigRef.current) {
-            queuedConfigRef.current = latestConfigRef.current;
-          }
-        }
-        void flushSaveQueue().finally(() => {
+        return;
+      }
+      if (debounceTimerRef.current !== null || getSaveQueue().isBusy()) {
+        closingWithFlush = true;
+        event.preventDefault();
+        void drainPendingConfigSaves().finally(() => {
           void getCurrentWindow().destroy();
         });
       }
@@ -379,7 +378,7 @@ export const SettingsWindow: React.FC = () => {
       void unlistenConflicts.then((fn) => fn());
       void unlistenClose.then((fn) => fn());
     };
-  }, [loadAll, showToast, flushSaveQueue]);
+  }, [loadAll, showToast, drainPendingConfigSaves]);
 
   // Only poll diagnostics when expanded
   useEffect(() => {

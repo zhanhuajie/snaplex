@@ -4,9 +4,17 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
+
+const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 30_000;
+const MIN_REQUEST_TIMEOUT_MS: u64 = 50;
+const MEMORY_STATS_MAX_TIMEOUT: Duration = Duration::from_secs(5);
+const READ_POLL_SLICE: Duration = Duration::from_millis(50);
+const MAX_WORKER_LINE_BYTES: usize = 16 * 1024 * 1024;
+const STDOUT_CHANNEL_CAPACITY: usize = 16;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -170,40 +178,178 @@ impl Drop for KillOnCloseJob {
 }
 
 #[cfg(windows)]
-fn terminate_process_by_pid(pid: u32) {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+struct OwnedProcessHandle(windows::Win32::Foundation::HANDLE);
 
-    if pid == 0 {
-        return;
+#[cfg(windows)]
+unsafe impl Send for OwnedProcessHandle {}
+
+#[cfg(windows)]
+impl OwnedProcessHandle {
+    fn duplicate_from_child(child: &Child) -> Option<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::{DuplicateHandle, DUPLICATE_HANDLE_OPTIONS, HANDLE};
+        use windows::Win32::System::Threading::{GetCurrentProcess, PROCESS_TERMINATE};
+
+        unsafe {
+            let current = GetCurrentProcess();
+            let src = HANDLE(child.as_raw_handle());
+            let mut dup = HANDLE::default();
+            DuplicateHandle(
+                current,
+                src,
+                current,
+                &mut dup,
+                PROCESS_TERMINATE.0,
+                false,
+                DUPLICATE_HANDLE_OPTIONS(0),
+            )
+            .ok()?;
+            Some(Self(dup))
+        }
     }
-    unsafe {
-        if let Ok(handle) = OpenProcess(PROCESS_TERMINATE, false, pid) {
-            let _ = TerminateProcess(handle, 1);
-            let _ = CloseHandle(handle);
+
+    fn terminate(&self) {
+        use windows::Win32::System::Threading::TerminateProcess;
+        unsafe {
+            let _ = TerminateProcess(self.0, 1);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for OwnedProcessHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(windows)]
+struct ActiveProcessKiller {
+    job: Option<KillOnCloseJob>,
+    proc_handle: Option<OwnedProcessHandle>,
+}
+
+#[cfg(windows)]
+impl ActiveProcessKiller {
+    fn from_child(child: &Child) -> Self {
+        Self {
+            job: KillOnCloseJob::create_and_assign(child),
+            proc_handle: OwnedProcessHandle::duplicate_from_child(child),
+        }
+    }
+
+    fn terminate_now(self) {
+        // Drop the job handle first so the entire process tree (including grandchildren)
+        // terminates atomically without relying on numeric PID lookup.
+        drop(self.job);
+        if let Some(handle) = self.proc_handle {
+            handle.terminate();
+            drop(handle);
         }
     }
 }
 
 #[cfg(not(windows))]
-fn terminate_process_by_pid(_pid: u32) {}
+struct ActiveProcessKiller;
+
+#[cfg(not(windows))]
+impl ActiveProcessKiller {
+    fn from_child(_child: &Child) -> Self {
+        Self
+    }
+
+    fn terminate_now(self) {}
+}
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            let s = String::from_utf8(buf).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("ocr worker stdout invalid utf-8: {e}"),
+                )
+            })?;
+            return Ok(Some(s));
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("ocr worker stdout line exceeded {max_bytes} bytes"),
+                ));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            let s = String::from_utf8(buf).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("ocr worker stdout invalid utf-8: {e}"),
+                )
+            })?;
+            return Ok(Some(s));
+        }
+        let len = available.len();
+        if buf.len().saturating_add(len) > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("ocr worker stdout line exceeded {max_bytes} bytes"),
+            ));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+}
 
 struct RunningWorker {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    stdout_rx: mpsc::Receiver<std::io::Result<Option<String>>>,
     last_used: Instant,
-    #[cfg(windows)]
-    _job: Option<KillOnCloseJob>,
 }
 
-/// Parent-side client managing a short-lived OCR worker child process with idle auto-termination.
+enum ReadLineOutcome {
+    Line(String),
+    Eof,
+    IoError(std::io::Error),
+    Timeout,
+    Closed,
+}
+
+fn clamp_timeout_ms(timeout: Duration, min_ms: u64) -> u64 {
+    timeout
+        .as_millis()
+        .clamp(min_ms as u128, u64::MAX as u128) as u64
+}
+
+/// Parent-side client managing a short-lived OCR worker child process with idle auto-termination
+/// and per-request timeout protection.
 pub struct OcrWorkerClient {
     worker_exe: PathBuf,
     worker_args: Vec<String>,
     idle_timeout_ms: AtomicU64,
+    request_timeout_ms: AtomicU64,
     closed: AtomicBool,
+    terminated_on_close: AtomicBool,
     active_pid: AtomicU32,
+    /// Owned process/job termination handle for the currently running worker.
+    /// Lock ordering: always `inner` -> `active_killer` (or `active_killer` alone in `close()`).
+    active_killer: Mutex<Option<ActiveProcessKiller>>,
     inner: Mutex<Option<RunningWorker>>,
 }
 
@@ -212,16 +358,39 @@ impl OcrWorkerClient {
         Self {
             worker_exe,
             worker_args,
-            idle_timeout_ms: AtomicU64::new((idle_timeout.as_millis() as u64).max(1000)),
+            idle_timeout_ms: AtomicU64::new(clamp_timeout_ms(idle_timeout, 1000)),
+            request_timeout_ms: AtomicU64::new(DEFAULT_REQUEST_TIMEOUT_MS),
             closed: AtomicBool::new(false),
+            terminated_on_close: AtomicBool::new(false),
             active_pid: AtomicU32::new(0),
+            active_killer: Mutex::new(None),
             inner: Mutex::new(None),
         }
     }
 
+    pub fn with_request_timeout(self, timeout: Duration) -> Self {
+        self.set_request_timeout(timeout);
+        self
+    }
+
+    pub fn set_request_timeout(&self, timeout: Duration) {
+        self.request_timeout_ms.store(
+            clamp_timeout_ms(timeout, MIN_REQUEST_TIMEOUT_MS),
+            Ordering::Release,
+        );
+    }
+
+    pub fn request_timeout(&self) -> Duration {
+        Duration::from_millis(self.request_timeout_ms.load(Ordering::Acquire))
+    }
+
+    fn memory_stats_timeout(&self) -> Duration {
+        self.request_timeout().min(MEMORY_STATS_MAX_TIMEOUT)
+    }
+
     pub fn set_idle_timeout(&self, idle_timeout: Duration) {
         self.idle_timeout_ms
-            .store((idle_timeout.as_millis() as u64).max(1000), Ordering::Release);
+            .store(clamp_timeout_ms(idle_timeout, 1000), Ordering::Release);
     }
 
     pub fn is_running(&self) -> bool {
@@ -237,10 +406,61 @@ impl OcrWorkerClient {
         self.closed.load(Ordering::Acquire)
     }
 
+    fn terminate_active_killer(&self) -> bool {
+        let killer = self.active_killer.lock().take();
+        if let Some(killer) = killer {
+            killer.terminate_now();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear_active_killer(&self) {
+        let killer = self.active_killer.lock().take();
+        drop(killer);
+    }
+
+    /// Check if an existing worker exited while idle or buffered unsolicited stdout lines.
+    /// Returns `true` if the worker is healthy and ready for a new request, or `false` if
+    /// there is no live worker (cleaning up any dead slot).
+    fn prepare_existing_worker(&self, slot: &mut Option<RunningWorker>) -> bool {
+        let dead = match slot.as_mut() {
+            Some(w) => {
+                if !matches!(w.child.try_wait(), Ok(None)) {
+                    true
+                } else {
+                    let mut broken = false;
+                    loop {
+                        match w.stdout_rx.try_recv() {
+                            Ok(Ok(Some(_stale_line))) => continue,
+                            Ok(Ok(None))
+                            | Ok(Err(_))
+                            | Err(mpsc::TryRecvError::Disconnected) => {
+                                broken = true;
+                                break;
+                            }
+                            Err(mpsc::TryRecvError::Empty) => break,
+                        }
+                    }
+                    broken
+                }
+            }
+            None => return false,
+        };
+        if dead {
+            self.terminate_worker(slot);
+            false
+        } else {
+            true
+        }
+    }
+
     fn ensure_started<'a>(&self, guard: &'a mut Option<RunningWorker>) -> Result<&'a mut RunningWorker> {
         if self.closed.load(Ordering::Acquire) {
             return Err(SnaplexError::Ocr("ocr worker client is closed".into()));
         }
+        let _ = self.prepare_existing_worker(guard);
         if guard.is_none() {
             let mut cmd = Command::new(&self.worker_exe);
             cmd.args(&self.worker_args)
@@ -265,38 +485,152 @@ impl OcrWorkerClient {
                 return Err(SnaplexError::Ocr("ocr worker client is closed".into()));
             }
 
-            #[cfg(windows)]
-            let job = KillOnCloseJob::create_and_assign(&child);
-
+            let killer = ActiveProcessKiller::from_child(&child);
             let pid = child.id();
-            let stdin = child
-                .stdin
-                .take()
-                .ok_or_else(|| SnaplexError::Ocr("worker stdin unavailable".into()))?;
-            let stdout = child
-                .stdout
-                .take()
-                .ok_or_else(|| SnaplexError::Ocr("worker stdout unavailable".into()))?;
+            let Some(stdin) = child.stdin.take() else {
+                killer.terminate_now();
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(SnaplexError::Ocr("worker stdin unavailable".into()));
+            };
+            let Some(stdout) = child.stdout.take() else {
+                drop(stdin);
+                killer.terminate_now();
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(SnaplexError::Ocr("worker stdout unavailable".into()));
+            };
+
+            let (stdout_tx, stdout_rx) = mpsc::sync_channel(STDOUT_CHANNEL_CAPACITY);
+            let spawn_reader = std::thread::Builder::new()
+                .name("snaplex-ocr-stdout".into())
+                .spawn(move || {
+                    let mut reader = BufReader::new(stdout);
+                    loop {
+                        match read_bounded_line(&mut reader, MAX_WORKER_LINE_BYTES) {
+                            Ok(None) => {
+                                let _ = stdout_tx.send(Ok(None));
+                                break;
+                            }
+                            Ok(Some(line)) => {
+                                if stdout_tx.send(Ok(Some(line))).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = stdout_tx.send(Err(e));
+                                break;
+                            }
+                        }
+                    }
+                });
+            if let Err(e) = spawn_reader {
+                drop(stdin);
+                killer.terminate_now();
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(SnaplexError::Ocr(format!(
+                    "spawn ocr stdout reader failed: {e}"
+                )));
+            }
+
+            if self.closed.load(Ordering::Acquire) {
+                drop(stdin);
+                drop(stdout_rx);
+                killer.terminate_now();
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(SnaplexError::Ocr("ocr worker client is closed".into()));
+            }
+
+            *self.active_killer.lock() = Some(killer);
             self.active_pid.store(pid, Ordering::Release);
             *guard = Some(RunningWorker {
                 child,
                 stdin,
-                stdout: BufReader::new(stdout),
+                stdout_rx,
                 last_used: Instant::now(),
-                #[cfg(windows)]
-                _job: job,
             });
         }
         Ok(guard.as_mut().unwrap())
     }
 
     fn terminate_worker(&self, slot: &mut Option<RunningWorker>) {
+        // Clear active_pid BEFORE terminating/dropping child handle so readers never observe a freed PID.
+        self.active_pid.store(0, Ordering::Release);
+        let _ = self.terminate_active_killer();
         if let Some(mut w) = slot.take() {
             drop(w.stdin);
             let _ = w.child.kill();
             let _ = w.child.wait();
         }
-        self.active_pid.store(0, Ordering::Release);
+    }
+
+    fn read_response_line(
+        &self,
+        slot: &mut Option<RunningWorker>,
+        timeout: Duration,
+    ) -> ReadLineOutcome {
+        let deadline = Instant::now().checked_add(timeout);
+
+        loop {
+            if self.closed.load(Ordering::Acquire) {
+                self.terminate_worker(slot);
+                self.terminated_on_close.store(true, Ordering::Release);
+                return ReadLineOutcome::Closed;
+            }
+
+            let slice = match deadline {
+                Some(dl) => match dl.checked_duration_since(Instant::now()) {
+                    Some(remaining) => remaining.min(READ_POLL_SLICE),
+                    None => {
+                        self.terminate_worker(slot);
+                        return ReadLineOutcome::Timeout;
+                    }
+                },
+                None => READ_POLL_SLICE,
+            };
+
+            let recv_res = {
+                let Some(w) = slot.as_ref() else {
+                    return ReadLineOutcome::Eof;
+                };
+                w.stdout_rx.recv_timeout(slice)
+            };
+
+            match recv_res {
+                Ok(Ok(Some(line))) => return ReadLineOutcome::Line(line),
+                Ok(Ok(None)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let was_closed = self.closed.load(Ordering::Acquire);
+                    self.terminate_worker(slot);
+                    if was_closed {
+                        self.terminated_on_close.store(true, Ordering::Release);
+                        return ReadLineOutcome::Closed;
+                    }
+                    return ReadLineOutcome::Eof;
+                }
+                Ok(Err(e)) => {
+                    let was_closed = self.closed.load(Ordering::Acquire);
+                    self.terminate_worker(slot);
+                    if was_closed {
+                        self.terminated_on_close.store(true, Ordering::Release);
+                        return ReadLineOutcome::Closed;
+                    }
+                    return ReadLineOutcome::IoError(e);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if self.closed.load(Ordering::Acquire) {
+                        self.terminate_worker(slot);
+                        self.terminated_on_close.store(true, Ordering::Release);
+                        return ReadLineOutcome::Closed;
+                    }
+                    if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                        self.terminate_worker(slot);
+                        return ReadLineOutcome::Timeout;
+                    }
+                }
+            }
+        }
     }
 
     fn shutdown_slot(&self, slot: &mut Option<RunningWorker>) -> bool {
@@ -310,23 +644,31 @@ impl OcrWorkerClient {
             // Drop stdin immediately so the worker also observes EOF if Shutdown was missed.
             drop(w.stdin);
             let deadline = Instant::now() + Duration::from_millis(500);
+            let mut exited_cleanly = false;
             loop {
                 match w.child.try_wait() {
-                    Ok(Some(_)) => break,
+                    Ok(Some(_)) => {
+                        exited_cleanly = true;
+                        break;
+                    }
                     Ok(None) if Instant::now() < deadline => {
                         std::thread::sleep(Duration::from_millis(15));
                     }
-                    _ => {
-                        let _ = w.child.kill();
-                        let _ = w.child.wait();
-                        break;
-                    }
+                    _ => break,
                 }
             }
             self.active_pid.store(0, Ordering::Release);
+            if exited_cleanly {
+                self.clear_active_killer();
+            } else {
+                let _ = self.terminate_active_killer();
+                let _ = w.child.kill();
+                let _ = w.child.wait();
+            }
             true
         } else {
             self.active_pid.store(0, Ordering::Release);
+            self.clear_active_killer();
             false
         }
     }
@@ -340,30 +682,46 @@ impl OcrWorkerClient {
         let Some(mut guard) = self.inner.try_lock() else {
             return Ok(());
         };
-        if guard.is_some() {
+        if self.prepare_existing_worker(&mut guard) {
             return Ok(());
         }
         let w = self.ensure_started(&mut guard)?;
         let req = WorkerRequest::Warmup { config };
         let payload = serde_json::to_string(&req).unwrap();
         if let Err(e) = writeln!(w.stdin, "{payload}").and_then(|_| w.stdin.flush()) {
+            let was_closed = self.closed.load(Ordering::Acquire);
             self.terminate_worker(&mut guard);
+            if was_closed {
+                self.terminated_on_close.store(true, Ordering::Release);
+                return Err(SnaplexError::Ocr("ocr worker client is closed".into()));
+            }
             return Err(SnaplexError::Ocr(format!("write warmup to ocr worker failed: {e}")));
         }
 
-        let mut line = String::new();
-        let n = match w.stdout.read_line(&mut line) {
-            Ok(n) => n,
-            Err(e) => {
-                self.terminate_worker(&mut guard);
-                return Err(SnaplexError::Ocr(format!("read warmup from ocr worker failed: {e}")));
+        let timeout = self.request_timeout();
+        let line = match self.read_response_line(&mut guard, timeout) {
+            ReadLineOutcome::Line(line) => line,
+            ReadLineOutcome::Timeout => {
+                return Err(SnaplexError::Ocr(format!(
+                    "ocr worker warmup timed out after {}ms",
+                    timeout.as_millis()
+                )));
+            }
+            ReadLineOutcome::Closed => {
+                return Err(SnaplexError::Ocr("ocr worker client is closed".into()));
+            }
+            ReadLineOutcome::Eof => {
+                return Err(SnaplexError::Ocr("ocr worker exited during warmup".into()));
+            }
+            ReadLineOutcome::IoError(e) => {
+                return Err(SnaplexError::Ocr(format!(
+                    "read warmup from ocr worker failed: {e}"
+                )));
             }
         };
-        if n == 0 {
-            self.terminate_worker(&mut guard);
-            return Err(SnaplexError::Ocr("ocr worker exited during warmup".into()));
+        if let Some(w) = guard.as_mut() {
+            w.last_used = Instant::now();
         }
-        w.last_used = Instant::now();
 
         match serde_json::from_str::<WorkerResponse>(&line)
             .map_err(|e| SnaplexError::Ocr(format!("parse worker warmup response: {e}")))?
@@ -384,23 +742,39 @@ impl OcrWorkerClient {
         let req = WorkerRequest::RecognizeFile { image_path, config };
         let payload = serde_json::to_string(&req).unwrap();
         if let Err(e) = writeln!(w.stdin, "{payload}").and_then(|_| w.stdin.flush()) {
+            let was_closed = self.closed.load(Ordering::Acquire);
             self.terminate_worker(&mut guard);
+            if was_closed {
+                self.terminated_on_close.store(true, Ordering::Release);
+                return Err(SnaplexError::Ocr("ocr worker client is closed".into()));
+            }
             return Err(SnaplexError::Ocr(format!("write to ocr worker failed: {e}")));
         }
 
-        let mut line = String::new();
-        let n = match w.stdout.read_line(&mut line) {
-            Ok(n) => n,
-            Err(e) => {
-                self.terminate_worker(&mut guard);
-                return Err(SnaplexError::Ocr(format!("read from ocr worker failed: {e}")));
+        let timeout = self.request_timeout();
+        let line = match self.read_response_line(&mut guard, timeout) {
+            ReadLineOutcome::Line(line) => line,
+            ReadLineOutcome::Timeout => {
+                return Err(SnaplexError::Ocr(format!(
+                    "ocr worker request timed out after {}ms",
+                    timeout.as_millis()
+                )));
+            }
+            ReadLineOutcome::Closed => {
+                return Err(SnaplexError::Ocr("ocr worker client is closed".into()));
+            }
+            ReadLineOutcome::Eof => {
+                return Err(SnaplexError::Ocr("ocr worker exited unexpectedly".into()));
+            }
+            ReadLineOutcome::IoError(e) => {
+                return Err(SnaplexError::Ocr(format!(
+                    "read from ocr worker failed: {e}"
+                )));
             }
         };
-        if n == 0 {
-            self.terminate_worker(&mut guard);
-            return Err(SnaplexError::Ocr("ocr worker exited unexpectedly".into()));
+        if let Some(w) = guard.as_mut() {
+            w.last_used = Instant::now();
         }
-        w.last_used = Instant::now();
 
         match serde_json::from_str::<WorkerResponse>(&line)
             .map_err(|e| SnaplexError::Ocr(format!("parse worker response: {e}")))?
@@ -413,9 +787,10 @@ impl OcrWorkerClient {
 
     pub fn worker_memory_stats(&self) -> Result<Option<ProcessMemoryStats>> {
         let mut guard = self.inner.lock();
-        let Some(w) = guard.as_mut() else {
+        if !self.prepare_existing_worker(&mut guard) {
             return Ok(None);
-        };
+        }
+        let w = guard.as_mut().unwrap();
         let req = WorkerRequest::MemoryStats;
         let payload = serde_json::to_string(&req).unwrap();
         if writeln!(w.stdin, "{payload}")
@@ -425,18 +800,20 @@ impl OcrWorkerClient {
             self.terminate_worker(&mut guard);
             return Ok(None);
         }
-        let mut line = String::new();
-        let n = match w.stdout.read_line(&mut line) {
-            Ok(n) => n,
-            Err(_) => {
-                self.terminate_worker(&mut guard);
+
+        let timeout = self.memory_stats_timeout();
+        let line = match self.read_response_line(&mut guard, timeout) {
+            ReadLineOutcome::Line(line) => line,
+            ReadLineOutcome::Timeout => {
+                return Err(SnaplexError::Ocr(format!(
+                    "ocr worker memory stats timed out after {}ms",
+                    timeout.as_millis()
+                )));
+            }
+            ReadLineOutcome::Closed | ReadLineOutcome::Eof | ReadLineOutcome::IoError(_) => {
                 return Ok(None);
             }
         };
-        if n == 0 {
-            self.terminate_worker(&mut guard);
-            return Ok(None);
-        }
         match serde_json::from_str::<WorkerResponse>(&line)
             .map_err(|e| SnaplexError::Ocr(format!("parse worker memory response: {e}")))?
         {
@@ -479,13 +856,13 @@ impl OcrWorkerClient {
         let mut killed_any = false;
         loop {
             if let Some(mut guard) = self.inner.try_lock_for(Duration::from_millis(50)) {
-                return self.shutdown_slot(&mut guard) || killed_any;
+                let shutdown_any = self.shutdown_slot(&mut guard);
+                let aborted_any = self.terminated_on_close.swap(false, Ordering::AcqRel);
+                return shutdown_any || killed_any || aborted_any;
             }
             // Another thread is holding `self.inner` inside blocking child stdio I/O.
-            // Force-terminate the active child PID so `read_line` unblocks with EOF immediately.
-            let pid = self.active_pid.load(Ordering::Acquire);
-            if pid != 0 {
-                terminate_process_by_pid(pid);
+            // Terminate the active worker process tree via owned kernel handles (zero PID-reuse risk).
+            if self.terminate_active_killer() {
                 killed_any = true;
             }
         }
@@ -593,5 +970,466 @@ mod tests {
         let resp_json = serde_json::to_string(&WorkerResponse::WarmedUp).unwrap();
         let resp: WorkerResponse = serde_json::from_str(&resp_json).unwrap();
         assert!(matches!(resp, WorkerResponse::WarmedUp));
+    }
+
+    struct TempFileGuard(Vec<PathBuf>);
+
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            for path in &self.0 {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    fn unique_temp_path(prefix: &str, ext: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "snaplex_test_{prefix}_{}_{n}.{ext}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn recognize_file_timeout_kills_hung_worker_releases_lock_and_preserves_respawned_worker() {
+        let script_path = unique_temp_path("ocr_timeout_recover", "cmd");
+        let marker_path = unique_temp_path("ocr_timeout_marker", "flag");
+        let _cleanup = TempFileGuard(vec![script_path.clone(), marker_path.clone()]);
+
+        let ok_json = serde_json::to_string(&WorkerResponse::Ok {
+            output: OcrOutput {
+                raw_text: "recovered".into(),
+                merged_text: "recovered".into(),
+                blocks: Vec::new(),
+                elapsed_ms: 5,
+                engine: "mock-worker".into(),
+            },
+        })
+        .unwrap();
+        let mem_json = serde_json::to_string(&WorkerResponse::Memory {
+            stats: ProcessMemoryStats {
+                working_set_bytes: 4096,
+                private_usage_bytes: 2048,
+            },
+        })
+        .unwrap();
+
+        let script = format!(
+            "@echo off\r\n\
+             if exist \"{marker}\" goto respond\r\n\
+             type nul > \"{marker}\"\r\n\
+             ping -n 30 127.0.0.1 >nul\r\n\
+             exit /b 0\r\n\
+             :respond\r\n\
+             set /p req1=\r\n\
+             echo {ok_json}\r\n\
+             set /p req2=\r\n\
+             echo {mem_json}\r\n\
+             ping -n 30 127.0.0.1 >nul\r\n",
+            marker = marker_path.display(),
+        );
+        std::fs::write(&script_path, script).expect("write mock worker script");
+
+        let client = Arc::new(
+            OcrWorkerClient::new(
+                PathBuf::from("cmd.exe"),
+                vec!["/C".into(), script_path.to_string_lossy().into_owned()],
+                Duration::from_secs(60),
+            )
+            .with_request_timeout(Duration::from_millis(250)),
+        );
+
+        let cfg = RapidOcrModelConfig::from_dir("models/ppocrv5");
+        let client_bg = client.clone();
+        let cfg_bg = cfg.clone();
+        let t0 = Instant::now();
+        let handle = std::thread::spawn(move || {
+            client_bg.recognize_file(PathBuf::from("dummy.png"), cfg_bg)
+        });
+
+        // Observe the PID of the first (hung) worker while the request is in flight.
+        let mut first_pid = None;
+        let observe_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < observe_deadline {
+            if let Some(pid) = client.active_pid() {
+                first_pid = Some(pid);
+                break;
+            }
+            if handle.is_finished() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let res1 = handle.join().expect("first request thread join");
+        let elapsed1 = t0.elapsed();
+        let err_msg = res1.expect_err("hung worker must time out").to_string();
+        assert!(
+            err_msg.contains("timed out"),
+            "expected timeout error, got: {err_msg}"
+        );
+        assert!(
+            elapsed1 < Duration::from_secs(2),
+            "timed-out recognize_file should unblock promptly (took {:?})",
+            elapsed1
+        );
+        assert!(
+            !client.is_running(),
+            "client must clear running worker after timeout"
+        );
+        if let Some(pid1) = first_pid {
+            assert!(
+                !is_process_alive(pid1),
+                "timed-out worker PID {pid1} must be terminated"
+            );
+        }
+
+        // Next request must acquire the released lock, respawn a fresh worker, and succeed.
+        let out = client
+            .recognize_file(PathBuf::from("dummy.png"), cfg)
+            .expect("second request should recover on fresh worker");
+        assert_eq!(out.merged_text, "recovered");
+        let pid2 = client
+            .active_pid()
+            .expect("recovered worker should remain running");
+        if let Some(pid1) = first_pid {
+            assert_ne!(pid2, pid1, "recovered worker must be a fresh process");
+        }
+        assert!(is_process_alive(pid2), "fresh worker should be alive");
+
+        // Wait past another timeout window to ensure no delayed cleanup kills the new worker.
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(
+            is_process_alive(pid2),
+            "fresh worker PID {pid2} must not be killed by previous request timeout"
+        );
+
+        let stats = client
+            .worker_memory_stats()
+            .expect("memory stats on healthy respawned worker")
+            .expect("stats should be Some while worker is alive");
+        assert_eq!(stats.working_set_bytes, 4096);
+        assert_eq!(stats.private_usage_bytes, 2048);
+
+        assert!(client.close());
+        assert!(!is_process_alive(pid2));
+    }
+
+    #[test]
+    fn warmup_timeout_terminates_hung_worker_and_releases_lock() {
+        let client = Arc::new(
+            OcrWorkerClient::new(
+                PathBuf::from("cmd.exe"),
+                vec!["/C".into(), "ping -n 30 127.0.0.1 >nul".into()],
+                Duration::from_secs(60),
+            )
+            .with_request_timeout(Duration::from_millis(200)),
+        );
+
+        let cfg = RapidOcrModelConfig::from_dir("models/ppocrv5");
+        let client_bg = client.clone();
+        let t0 = Instant::now();
+        let handle = std::thread::spawn(move || client_bg.warmup(cfg));
+
+        let mut pid = None;
+        let observe_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < observe_deadline {
+            if let Some(p) = client.active_pid() {
+                pid = Some(p);
+                break;
+            }
+            if handle.is_finished() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let err = handle
+            .join()
+            .expect("warmup thread join")
+            .expect_err("hung warmup must time out");
+        assert!(
+            err.to_string().contains("timed out"),
+            "expected timeout error, got: {err}"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "warmup timeout took too long: {:?}",
+            t0.elapsed()
+        );
+        assert!(!client.is_running());
+        if let Some(p) = pid {
+            assert!(!is_process_alive(p), "hung warmup PID {p} must be killed");
+        }
+        // Mutex must be released after timeout.
+        assert!(!client.shutdown());
+    }
+
+    #[test]
+    fn worker_memory_stats_timeout_terminates_hung_worker_and_releases_lock() {
+        let script_path = unique_temp_path("ocr_mem_timeout", "cmd");
+        let _cleanup = TempFileGuard(vec![script_path.clone()]);
+
+        let warmed_json = serde_json::to_string(&WorkerResponse::WarmedUp).unwrap();
+        let script = format!(
+            "@echo off\r\n\
+             set /p req1=\r\n\
+             echo {warmed_json}\r\n\
+             ping -n 30 127.0.0.1 >nul\r\n"
+        );
+        std::fs::write(&script_path, script).expect("write mock mem-timeout script");
+
+        let client = OcrWorkerClient::new(
+            PathBuf::from("cmd.exe"),
+            vec!["/C".into(), script_path.to_string_lossy().into_owned()],
+            Duration::from_secs(60),
+        )
+        .with_request_timeout(Duration::from_millis(200));
+
+        let cfg = RapidOcrModelConfig::from_dir("models/ppocrv5");
+        client.warmup(cfg).expect("initial warmup should succeed");
+        let pid = client.active_pid().expect("worker should be running after warmup");
+        assert!(is_process_alive(pid));
+
+        let t0 = Instant::now();
+        let err = client
+            .worker_memory_stats()
+            .expect_err("hung memory stats request must time out");
+        assert!(
+            err.to_string().contains("timed out"),
+            "expected timeout error, got: {err}"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "memory stats timeout took too long: {:?}",
+            t0.elapsed()
+        );
+        assert!(!client.is_running());
+        assert!(!is_process_alive(pid), "hung worker PID {pid} must be killed");
+        // Mutex must be released after timeout.
+        assert!(!client.shutdown());
+    }
+
+    #[test]
+    fn close_unblocks_truly_silent_inflight_hung_worker() {
+        let client = Arc::new(
+            OcrWorkerClient::new(
+                PathBuf::from("cmd.exe"),
+                vec!["/C".into(), "ping -n 30 127.0.0.1 >nul".into()],
+                Duration::from_secs(60),
+            )
+            .with_request_timeout(Duration::from_secs(30)),
+        );
+
+        let cfg = RapidOcrModelConfig::from_dir("models/ppocrv5");
+        let client_bg = client.clone();
+        let req_handle = std::thread::spawn(move || {
+            client_bg.recognize_file(PathBuf::from("dummy.png"), cfg)
+        });
+
+        let wait_deadline = Instant::now() + Duration::from_secs(3);
+        let mut spawned_pid = None;
+        while Instant::now() < wait_deadline {
+            if let Some(pid) = client.active_pid() {
+                spawned_pid = Some(pid);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pid = spawned_pid.expect("silent hung worker should have spawned");
+        assert!(client.is_running());
+
+        let t0 = Instant::now();
+        let closed_any = client.close();
+        let close_elapsed = t0.elapsed();
+        assert!(closed_any, "close() must report terminating the hung worker");
+        assert!(
+            close_elapsed < Duration::from_secs(2),
+            "close() must unblock silent hung worker promptly (took {:?})",
+            close_elapsed
+        );
+        assert!(req_handle.join().expect("request join").is_err());
+        assert!(!client.is_running());
+        assert!(!is_process_alive(pid), "hung worker PID {pid} must be dead");
+        // Calling close() a second time should report false.
+        assert!(!client.close());
+    }
+
+    #[test]
+    fn concurrent_caller_succeeds_immediately_after_previous_request_times_out() {
+        let script_path = unique_temp_path("ocr_concurrent_timeout", "cmd");
+        let marker_path = unique_temp_path("ocr_concurrent_marker", "flag");
+        let _cleanup = TempFileGuard(vec![script_path.clone(), marker_path.clone()]);
+
+        let ok_json = serde_json::to_string(&WorkerResponse::Ok {
+            output: OcrOutput {
+                raw_text: "concurrent-ok".into(),
+                merged_text: "concurrent-ok".into(),
+                blocks: Vec::new(),
+                elapsed_ms: 3,
+                engine: "mock-worker".into(),
+            },
+        })
+        .unwrap();
+
+        let script = format!(
+            "@echo off\r\n\
+             if exist \"{marker}\" goto respond\r\n\
+             type nul > \"{marker}\"\r\n\
+             ping -n 30 127.0.0.1 >nul\r\n\
+             exit /b 0\r\n\
+             :respond\r\n\
+             set /p req1=\r\n\
+             echo {ok_json}\r\n\
+             ping -n 30 127.0.0.1 >nul\r\n",
+            marker = marker_path.display(),
+        );
+        std::fs::write(&script_path, script).expect("write concurrent timeout script");
+
+        let client = Arc::new(
+            OcrWorkerClient::new(
+                PathBuf::from("cmd.exe"),
+                vec!["/C".into(), script_path.to_string_lossy().into_owned()],
+                Duration::from_secs(60),
+            )
+            .with_request_timeout(Duration::from_millis(250)),
+        );
+
+        let cfg = RapidOcrModelConfig::from_dir("models/ppocrv5");
+        let c1 = client.clone();
+        let cfg1 = cfg.clone();
+        let h1 = std::thread::spawn(move || c1.recognize_file(PathBuf::from("a.png"), cfg1));
+
+        // Wait until worker #1 is live and holding `self.inner`.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut pid1 = None;
+        while Instant::now() < deadline {
+            if let Some(p) = client.active_pid() {
+                pid1 = Some(p);
+                break;
+            }
+            if h1.is_finished() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Launch caller #2 while caller #1 is still blocked on the hung worker.
+        let c2 = client.clone();
+        let cfg2 = cfg.clone();
+        let h2 = std::thread::spawn(move || c2.recognize_file(PathBuf::from("b.png"), cfg2));
+
+        let res1 = h1.join().expect("caller 1 join");
+        assert!(
+            res1.expect_err("caller 1 must time out")
+                .to_string()
+                .contains("timed out")
+        );
+
+        let out2 = h2
+            .join()
+            .expect("caller 2 join")
+            .expect("contending caller 2 must succeed on respawned worker");
+        assert_eq!(out2.merged_text, "concurrent-ok");
+
+        let pid2 = client.active_pid().expect("respawned worker should be live");
+        if let Some(p1) = pid1 {
+            assert!(!is_process_alive(p1), "hung worker PID {p1} must be dead");
+            assert_ne!(pid2, p1, "caller 2 must run on a fresh worker");
+        }
+        assert!(is_process_alive(pid2));
+        std::thread::sleep(Duration::from_millis(350));
+        assert!(
+            is_process_alive(pid2),
+            "caller 2 worker PID {pid2} must not be killed by caller 1 cleanup"
+        );
+        assert!(client.close());
+        assert!(!is_process_alive(pid2));
+    }
+
+    #[test]
+    fn idle_exited_worker_is_transparently_respawned_on_next_request() {
+        let script_path = unique_temp_path("ocr_idle_crash", "cmd");
+        let marker_path = unique_temp_path("ocr_idle_crash_marker", "flag");
+        let _cleanup = TempFileGuard(vec![script_path.clone(), marker_path.clone()]);
+
+        let warmed_json = serde_json::to_string(&WorkerResponse::WarmedUp).unwrap();
+        let ok_json = serde_json::to_string(&WorkerResponse::Ok {
+            output: OcrOutput {
+                raw_text: "respawned-after-idle-exit".into(),
+                merged_text: "respawned-after-idle-exit".into(),
+                blocks: Vec::new(),
+                elapsed_ms: 4,
+                engine: "mock-worker".into(),
+            },
+        })
+        .unwrap();
+
+        let script = format!(
+            "@echo off\r\n\
+             if exist \"{marker}\" goto healthy\r\n\
+             type nul > \"{marker}\"\r\n\
+             set /p req1=\r\n\
+             echo {warmed_json}\r\n\
+             exit /b 0\r\n\
+             :healthy\r\n\
+             set /p req1=\r\n\
+             echo {ok_json}\r\n\
+             ping -n 30 127.0.0.1 >nul\r\n",
+            marker = marker_path.display(),
+        );
+        std::fs::write(&script_path, script).expect("write idle-crash script");
+
+        let client = OcrWorkerClient::new(
+            PathBuf::from("cmd.exe"),
+            vec!["/C".into(), script_path.to_string_lossy().into_owned()],
+            Duration::from_secs(60),
+        )
+        .with_request_timeout(Duration::from_secs(3));
+
+        let cfg = RapidOcrModelConfig::from_dir("models/ppocrv5");
+        client.warmup(cfg.clone()).expect("initial warmup succeeds");
+        let pid1 = client.active_pid().expect("first worker had a PID");
+
+        // Wait until first worker finishes exiting on its own while idle.
+        let exit_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < exit_deadline && is_process_alive(pid1) {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(!is_process_alive(pid1), "first worker should have exited while idle");
+
+        // Next recognize_file must transparently detect the dead worker, respawn, and succeed.
+        let out = client
+            .recognize_file(PathBuf::from("c.png"), cfg)
+            .expect("recognize_file should transparently respawn dead idle worker");
+        assert_eq!(out.merged_text, "respawned-after-idle-exit");
+        let pid2 = client.active_pid().expect("respawned worker must be live");
+        assert_ne!(pid2, pid1);
+        assert!(is_process_alive(pid2));
+        assert!(client.close());
+        assert!(!is_process_alive(pid2));
+    }
+
+    #[test]
+    fn read_bounded_line_rejects_oversized_lines_and_handles_valid_lines() {
+        let mut cursor = std::io::Cursor::new(b"hello\nworld".to_vec());
+        assert_eq!(
+            read_bounded_line(&mut cursor, 16).unwrap().as_deref(),
+            Some("hello\n")
+        );
+        assert_eq!(
+            read_bounded_line(&mut cursor, 16).unwrap().as_deref(),
+            Some("world")
+        );
+        assert_eq!(read_bounded_line(&mut cursor, 16).unwrap(), None);
+
+        let mut oversized_nl = std::io::Cursor::new(b"0123456789abcdef\n".to_vec());
+        let err = read_bounded_line(&mut oversized_nl, 8).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        let mut oversized_no_nl = std::io::Cursor::new(b"0123456789abcdef".to_vec());
+        let err2 = read_bounded_line(&mut oversized_no_nl, 8).unwrap_err();
+        assert_eq!(err2.kind(), std::io::ErrorKind::InvalidData);
     }
 }

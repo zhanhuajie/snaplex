@@ -81,9 +81,11 @@ export const ProviderConfigModal: React.FC<ProviderConfigModalProps> = ({
     setFetchingModels(true);
     setFetchError(null);
     try {
+      const effectiveOverride =
+        clearStoredKey && !apiKeyDraft.trim() ? "" : apiKeyDraft.trim() || null;
       const res = await invoke<FetchModelsResult>("fetch_provider_models", {
         providerId: draft.id,
-        apiKeyOverride: apiKeyDraft.trim() ? apiKeyDraft.trim() : null,
+        apiKeyOverride: effectiveOverride,
         providerOverride: {
           ...draft,
           name: draft.name.trim() || draft.id,
@@ -119,10 +121,11 @@ export const ProviderConfigModal: React.FC<ProviderConfigModalProps> = ({
     setTestError(null);
     try {
       const model = draft.models[0] || "gpt-4o-mini";
-      const effectiveOverride = clearStoredKey && !apiKeyDraft.trim() ? "" : apiKeyDraft.trim();
+      const effectiveOverride =
+        clearStoredKey && !apiKeyDraft.trim() ? "" : apiKeyDraft.trim() || null;
       const res = await invoke<ConnectionTestResult>("test_provider_connection", {
         providerId: draft.id,
-        apiKeyOverride: effectiveOverride ? effectiveOverride : null,
+        apiKeyOverride: effectiveOverride,
         providerOverride: {
           ...draft,
           name: draft.name.trim() || draft.id,

@@ -140,6 +140,15 @@ pub fn crop_bgra(
     if frame_w == 0 || frame_h == 0 {
         return Err(SnaplexError::Capture("empty source frame".into()));
     }
+    let expected_len = (frame_w as usize)
+        .checked_mul(frame_h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| SnaplexError::Capture("source frame dimensions overflow".into()))?;
+    if bgra.len() < expected_len {
+        return Err(SnaplexError::Capture(
+            "source BGRA buffer smaller than frame dimensions".into(),
+        ));
+    }
     let x0 = rect.x.clamp(0, frame_w as i32) as u32;
     let y0 = rect.y.clamp(0, frame_h as i32) as u32;
     let x1 = (rect.x.saturating_add(rect.width as i32)).clamp(0, frame_w as i32) as u32;
@@ -1265,6 +1274,21 @@ mod tests {
         assert_eq!(&cropped[4..8], &[2, 2, 100, 255]);
         assert_eq!(&cropped[8..12], &[1, 3, 100, 255]);
         assert_eq!(&cropped[12..16], &[2, 3, 100, 255]);
+
+        // Short BGRA buffer must return Err instead of panicking
+        let short = vec![0u8; 8];
+        assert!(crop_bgra(
+            &short,
+            4,
+            4,
+            PhysicalRect {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2,
+            }
+        )
+        .is_err());
     }
 
     #[test]

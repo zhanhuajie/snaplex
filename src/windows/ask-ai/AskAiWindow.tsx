@@ -13,6 +13,7 @@ import {
   ExternalLink,
   Globe,
   Image as ImageIcon,
+  ImagePlus,
   Loader2,
   MessageSquare,
   PanelLeft,
@@ -44,13 +45,29 @@ import { Textarea } from "@/components/ui/textarea";
 import { useTheme } from "@/hooks/useTheme";
 import { useToast } from "@/hooks/useToast";
 import { formatAiError } from "@/utils/aiError";
+import {
+  deriveSessionTitle,
+  deriveSummaryTitle,
+  mergeSameSessionUpdate,
+  normalizeSessionSummary,
+  sessionHasContent,
+  summarizeAskAiSession,
+} from "@/utils/askAiSession";
 import { copyTextReliable } from "@/utils/clipboard";
+import {
+  extractClipboardImageFiles,
+  isSupportedImageFile,
+  MAX_PENDING_IMAGES,
+  normalizeImageFileToDataUrl,
+} from "@/utils/imagePaste";
+import { createSerialLatestQueue, type SerialLatestQueue } from "@/utils/serialQueue";
 import { cn } from "@/lib/utils";
 import type {
   AiError,
   AiStreamEvent,
   AppConfig,
   AskAiSessionState,
+  AskAiSessionSummary,
   AskAiTurn,
   QuickPrompt,
 } from "../../types";
@@ -93,6 +110,14 @@ function normalizeSession(
   raw: AskAiSessionState,
   fallbackPinned: boolean
 ): AskAiSessionState {
+  const turns: AskAiTurn[] = Array.isArray(raw.turns)
+    ? raw.turns.map((t) => {
+        const cleanedImgs = Array.isArray(t.images)
+          ? t.images.filter((u): u is string => typeof u === "string" && u.trim().length > 0)
+          : [];
+        return cleanedImgs.length > 0 ? { ...t, images: cleanedImgs } : { ...t, images: undefined };
+      })
+    : [];
   return {
     sessionId: typeof raw.sessionId === "string" ? raw.sessionId : "",
     selectedText:
@@ -107,39 +132,10 @@ function normalizeSession(
         : undefined,
     title:
       typeof raw.title === "string" && raw.title.trim() ? raw.title : undefined,
-    turns: Array.isArray(raw.turns) ? raw.turns : [],
+    turns,
     pinned: typeof raw.pinned === "boolean" ? raw.pinned : fallbackPinned,
     updatedAt: typeof raw.updatedAt === "number" ? raw.updatedAt : undefined,
   };
-}
-
-function truncateLine(raw: string, maxLen: number): string {
-  const firstLine = raw
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .find((l) => l.length > 0);
-  if (!firstLine) return "";
-  if (firstLine.length <= maxLen) return firstLine;
-  return `${firstLine.slice(0, maxLen)}…`;
-}
-
-function deriveSessionTitle(s: AskAiSessionState): string {
-  if (s.title && s.title.trim()) {
-    return truncateLine(s.title, 34);
-  }
-  const firstUser = s.turns.find(
-    (t) => t.role === "user" && t.content.trim().length > 0
-  );
-  if (firstUser) {
-    return truncateLine(firstUser.content, 34);
-  }
-  if (typeof s.selectedText === "string" && s.selectedText.trim()) {
-    return `引用: ${truncateLine(s.selectedText, 28)}`;
-  }
-  if (typeof s.imageDataUrl === "string" && s.imageDataUrl.trim()) {
-    return "截图提问";
-  }
-  return "新会话";
 }
 
 function formatRelativeTime(ts?: number): string {
@@ -177,7 +173,7 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
     pinned: false,
     updatedAt: undefined,
   });
-  const [historyList, setHistoryList] = useState<AskAiSessionState[]>([]);
+  const [historyList, setHistoryList] = useState<AskAiSessionSummary[]>([]);
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem(SIDEBAR_STORAGE_KEY) !== "false";
@@ -187,6 +183,9 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
   });
   const [quickPrompts, setQuickPrompts] = useState<QuickPrompt[]>([]);
   const [input, setInput] = useState("");
+  const [pendingImages, setPendingImages] = useState<string[]>([]);
+  const [attachingImages, setAttachingImages] = useState(false);
+  const [previewImageUrl, setPreviewImageUrl] = useState<string | null>(null);
   const [streaming, setStreaming] = useState(false);
   const [streamDraft, setStreamDraft] = useState("");
   const [reasoningDraft, setReasoningDraft] = useState("");
@@ -205,7 +204,12 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
   const streamMetaRef = useRef<ActiveStreamMeta | null>(null);
   const sessionRef = useRef<AskAiSessionState>(session);
   sessionRef.current = session;
+  const pendingImagesRef = useRef<string[]>(pendingImages);
+  pendingImagesRef.current = pendingImages;
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const copiedTimerRef = useRef<number | null>(null);
+  const quotePersistTimerRef = useRef<number | null>(null);
+  const persistQueueRef = useRef<SerialLatestQueue<AskAiSessionState> | null>(null);
   const isNearBottomRef = useRef<boolean>(true);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -222,24 +226,76 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
     });
   }, []);
 
-  const persistSession = useCallback((next: AskAiSessionState): Promise<void> => {
-    return invoke("save_ask_ai_session", { session: next })
-      .then(() => undefined)
-      .catch(() => undefined);
+  const cancelPendingQuotePersist = useCallback(() => {
+    if (quotePersistTimerRef.current !== null) {
+      window.clearTimeout(quotePersistTimerRef.current);
+      quotePersistTimerRef.current = null;
+    }
   }, []);
+
+  const getPersistQueue = useCallback((): SerialLatestQueue<AskAiSessionState> => {
+    if (!persistQueueRef.current) {
+      persistQueueRef.current = createSerialLatestQueue<AskAiSessionState>(async (target) => {
+        if (!target.sessionId) return true;
+        try {
+          await invoke("save_ask_ai_session", { session: target });
+          return true;
+        } catch {
+          return false;
+        }
+      });
+    }
+    return persistQueueRef.current;
+  }, []);
+
+  const persistSession = useCallback(
+    (next: AskAiSessionState): Promise<void> => {
+      cancelPendingQuotePersist();
+      const queue = getPersistQueue();
+      if (!next.sessionId) {
+        return queue.drain();
+      }
+      return queue.enqueue(next).then(() => undefined);
+    },
+    [cancelPendingQuotePersist, getPersistQueue]
+  );
+
+  const flushPendingQuotePersist = useCallback(async (): Promise<void> => {
+    const queue = getPersistQueue();
+    while (quotePersistTimerRef.current !== null || queue.isBusy()) {
+      if (quotePersistTimerRef.current !== null) {
+        await persistSession(sessionRef.current);
+      } else {
+        await queue.drain();
+      }
+    }
+  }, [getPersistQueue, persistSession]);
+
+  const scheduleQuotePersist = useCallback(() => {
+    if (quotePersistTimerRef.current !== null) {
+      window.clearTimeout(quotePersistTimerRef.current);
+    }
+    quotePersistTimerRef.current = window.setTimeout(() => {
+      quotePersistTimerRef.current = null;
+      void persistSession(sessionRef.current);
+    }, 300);
+  }, [persistSession]);
 
   const refreshHistory = useCallback(() => {
     if (!isFormal) return;
-    invoke<AskAiSessionState[]>("get_ask_ai_history")
+    invoke<AskAiSessionSummary[]>("get_ask_ai_history")
       .then((list) => {
         if (Array.isArray(list)) {
-          setHistoryList(list.map((item) => normalizeSession(item, false)));
+          setHistoryList(list.map(normalizeSessionSummary));
         }
       })
       .catch(() => {});
   }, [isFormal]);
 
   const clearDraftState = useCallback(() => {
+    pendingImagesRef.current = [];
+    setPendingImages([]);
+    setPreviewImageUrl(null);
     setStreamDraft("");
     setReasoningDraft("");
     setReasoningOpen(false);
@@ -249,6 +305,86 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
     setEditingQuote(false);
     setCopiedIdx(null);
   }, []);
+
+  const attachImageFiles = useCallback(
+    async (rawFiles: File[]) => {
+      const supported = rawFiles.filter((f) => isSupportedImageFile(f));
+      if (supported.length === 0) return;
+
+      const remaining = MAX_PENDING_IMAGES - pendingImagesRef.current.length;
+      if (remaining <= 0) {
+        showToast(`每条消息最多附加 ${MAX_PENDING_IMAGES} 张图片`, "warning");
+        return;
+      }
+
+      const toProcess = supported.slice(0, remaining);
+      if (supported.length > remaining) {
+        showToast(
+          `每条消息最多附加 ${MAX_PENDING_IMAGES} 张图片，已忽略多余的 ${
+            supported.length - remaining
+          } 张`,
+          "warning"
+        );
+      }
+
+      setAttachingImages(true);
+      try {
+        const added: string[] = [];
+        for (const file of toProcess) {
+          try {
+            const dataUrl = await normalizeImageFileToDataUrl(file);
+            if (dataUrl) {
+              added.push(dataUrl);
+            }
+          } catch (err) {
+            showToast(
+              `添加图片失败：${err instanceof Error ? err.message : String(err)}`,
+              "error"
+            );
+          }
+        }
+        if (added.length > 0) {
+          setPendingImages((prev) => {
+            const merged = [...prev];
+            for (const url of added) {
+              if (merged.length >= MAX_PENDING_IMAGES) break;
+              if (!merged.includes(url)) {
+                merged.push(url);
+              }
+            }
+            pendingImagesRef.current = merged;
+            return merged;
+          });
+          inputRef.current?.focus();
+        }
+      } finally {
+        setAttachingImages(false);
+      }
+    },
+    [showToast]
+  );
+
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const imageFiles = extractClipboardImageFiles(e.clipboardData);
+      if (imageFiles.length === 0) return;
+
+      const plainText = e.clipboardData?.getData("text/plain") ?? "";
+      const activeEl = document.activeElement;
+      const inQuoteEditor =
+        activeEl instanceof HTMLElement &&
+        activeEl.getAttribute("aria-label") === "编辑引用文本";
+      if (inQuoteEditor && plainText.trim().length > 0) {
+        return;
+      }
+      if (plainText.trim().length === 0) {
+        e.preventDefault();
+      }
+      void attachImageFiles(imageFiles);
+    };
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, [attachImageFiles]);
 
   const commitInterruptedIfNeeded = useCallback(
     async (reqId: string, preservePartial: boolean): Promise<void> => {
@@ -330,109 +466,196 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
   }, [input, adjustTextareaHeight]);
 
   useEffect(() => {
+    let cancelled = false;
+    let receivedLiveSessionUpdate = false;
+    let closingWithFlush = false;
+    let unlistenSessionFn: (() => void) | null = null;
+    let unlistenHistoryFn: (() => void) | null = null;
+    let unlistenTitleFn: (() => void) | null = null;
+    let unlistenConfigFn: (() => void) | null = null;
+    let unlistenCloseFn: (() => void) | null = null;
+
     invoke<AppConfig>("get_app_config")
       .then((cfg) => {
+        if (cancelled) return;
         setQuickPrompts(cfg.quickPrompts);
         setModelId((prev) => prev ?? (cfg.bindings?.askAi?.model?.trim() || null));
       })
       .catch(() => {});
 
-    const pinPromise = isQuick
-      ? invoke<boolean>("get_window_pinned", { label: "quick-ask-ai" }).catch(
-          () => false
-        )
-      : Promise.resolve(false);
-
-    Promise.all([
-      invoke<AskAiSessionState | null>("get_ask_ai_session", { windowLabel }),
-      pinPromise,
-    ])
-      .then(([s, isPinned]) => {
-        if (s) {
-          setSession(normalizeSession(s, isPinned));
-        } else {
-          setSession((prev) => ({ ...prev, pinned: isPinned }));
-        }
-      })
-      .catch(console.error);
-
-    refreshHistory();
-
     const updateEventName = isQuick
       ? "quick-ask-ai-session-update"
       : "ask-ai-session-update";
-    const unlistenSession = listen<AskAiSessionState>(updateEventName, (ev) => {
-      const incoming = normalizeSession(ev.payload, sessionRef.current.pinned);
-      if (incoming.sessionId && incoming.sessionId === sessionRef.current.sessionId) {
-        setSession((prev) => ({
-          ...prev,
-          title: incoming.title ?? prev.title,
-          pinned: isQuick ? incoming.pinned : false,
-        }));
+
+    // Register listeners BEFORE fetching initial session so rapid promote/selection updates are never missed or overwritten.
+    void (async () => {
+      const fnSession = await listen<AskAiSessionState>(updateEventName, (ev) => {
+        if (cancelled) return;
+        receivedLiveSessionUpdate = true;
+        const incoming = normalizeSession(ev.payload, sessionRef.current.pinned);
+        if (incoming.sessionId && incoming.sessionId === sessionRef.current.sessionId) {
+          setSession((prev) => {
+            const merged = mergeSameSessionUpdate(prev, incoming, {
+              isQuick,
+              isStreaming: Boolean(activeRequestIdRef.current),
+              hasPendingLocalQuoteEdit: quotePersistTimerRef.current !== null,
+            });
+            sessionRef.current = merged;
+            return merged;
+          });
+          window.setTimeout(() => inputRef.current?.focus(), 60);
+          return;
+        }
+        cancelPendingQuotePersist();
+        void cancelActiveStream(false);
+        clearDraftState();
+        setInput("");
+        setSession((prev) => {
+          const next: AskAiSessionState = {
+            ...incoming,
+            pinned: isQuick
+              ? typeof ev.payload.pinned === "boolean"
+                ? ev.payload.pinned
+                : prev.pinned
+              : false,
+          };
+          sessionRef.current = next;
+          return next;
+        });
+        refreshHistory();
         window.setTimeout(() => inputRef.current?.focus(), 60);
+      });
+      if (cancelled) {
+        fnSession();
         return;
       }
-      void cancelActiveStream(false);
-      clearDraftState();
-      setInput("");
-      setSession((prev) => ({
-        ...incoming,
-        pinned: isQuick
-          ? typeof ev.payload.pinned === "boolean"
-            ? ev.payload.pinned
-            : prev.pinned
-          : false,
-      }));
+      unlistenSessionFn = fnSession;
+
+      const pinPromise = isQuick
+        ? invoke<boolean>("get_window_pinned", { label: "quick-ask-ai" }).catch(() => false)
+        : Promise.resolve(false);
+
+      Promise.all([
+        invoke<AskAiSessionState | null>("get_ask_ai_session", { windowLabel }),
+        pinPromise,
+      ])
+        .then(([s, isPinned]) => {
+          if (cancelled || receivedLiveSessionUpdate) return;
+          if (s) {
+            const normalized = normalizeSession(s, isPinned);
+            sessionRef.current = normalized;
+            setSession(normalized);
+          } else {
+            setSession((prev) => {
+              const next = { ...prev, pinned: isPinned };
+              sessionRef.current = next;
+              return next;
+            });
+          }
+        })
+        .catch(console.error);
+
       refreshHistory();
-      window.setTimeout(() => inputRef.current?.focus(), 60);
+    })();
+
+    if (isFormal) {
+      void listen("ask-ai-history-updated", () => {
+        if (!cancelled) refreshHistory();
+      }).then((fn) => {
+        if (cancelled) fn();
+        else unlistenHistoryFn = fn;
+      });
+    }
+
+    void listen<{ sessionId: string; title: string }>("ask-ai-title-updated", (ev) => {
+      if (cancelled) return;
+      const targetId = ev.payload?.sessionId;
+      const nextTitle = ev.payload?.title?.trim();
+      if (!targetId || !nextTitle) return;
+      if (sessionRef.current.sessionId === targetId) {
+        const updated = { ...sessionRef.current, title: nextTitle };
+        sessionRef.current = updated;
+        setSession(updated);
+      }
+      if (isFormal) {
+        setHistoryList((prev) =>
+          prev.map((item) =>
+            item.sessionId === targetId ? { ...item, title: nextTitle } : item
+          )
+        );
+      }
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlistenTitleFn = fn;
     });
 
-    const unlistenHistory = isFormal
-      ? listen("ask-ai-history-updated", () => {
-          refreshHistory();
-        })
-      : null;
-
-    const unlistenTitle = listen<{ sessionId: string; title: string }>(
-      "ask-ai-title-updated",
-      (ev) => {
-        const targetId = ev.payload?.sessionId;
-        const nextTitle = ev.payload?.title?.trim();
-        if (!targetId || !nextTitle) return;
-        if (sessionRef.current.sessionId === targetId) {
-          const updated = { ...sessionRef.current, title: nextTitle };
-          sessionRef.current = updated;
-          setSession(updated);
-        }
-        if (isFormal) {
-          setHistoryList((prev) =>
-            prev.map((item) =>
-              item.sessionId === targetId ? { ...item, title: nextTitle } : item
-            )
-          );
-        }
-      }
-    );
-
-    const unlistenConfig = listen<AppConfig>("config-updated", (ev) => {
+    void listen<AppConfig>("config-updated", (ev) => {
+      if (cancelled) return;
       setQuickPrompts(ev.payload.quickPrompts);
       if (!activeRequestIdRef.current) {
         setModelId(ev.payload.bindings?.askAi?.model?.trim() || null);
       }
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlistenConfigFn = fn;
     });
+
+    void getCurrentWindow()
+      .onCloseRequested((event) => {
+        if (closingWithFlush) {
+          event.preventDefault();
+          return;
+        }
+        if (quotePersistTimerRef.current !== null || getPersistQueue().isBusy()) {
+          closingWithFlush = true;
+          event.preventDefault();
+          void flushPendingQuotePersist().finally(() => {
+            void getCurrentWindow().destroy();
+          });
+        }
+      })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlistenCloseFn = fn;
+      });
 
     window.setTimeout(() => inputRef.current?.focus(), 60);
     return () => {
+      cancelled = true;
       if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
-      void unlistenSession.then((fn) => fn());
-      if (unlistenHistory) {
-        void unlistenHistory.then((fn) => fn());
+      if (quotePersistTimerRef.current !== null) {
+        window.clearTimeout(quotePersistTimerRef.current);
+        quotePersistTimerRef.current = null;
+        if (sessionRef.current.sessionId) {
+          void invoke("save_ask_ai_session", { session: sessionRef.current }).catch(() => {});
+        }
+      } else {
+        const pending = getPersistQueue().peekPending();
+        if (pending) {
+          getPersistQueue().clearPending();
+          if (pending.sessionId) {
+            void invoke("save_ask_ai_session", { session: pending }).catch(() => {});
+          }
+        }
       }
-      void unlistenTitle.then((fn) => fn());
-      void unlistenConfig.then((fn) => fn());
+      if (unlistenSessionFn) unlistenSessionFn();
+      if (unlistenHistoryFn) unlistenHistoryFn();
+      if (unlistenTitleFn) unlistenTitleFn();
+      if (unlistenConfigFn) unlistenConfigFn();
+      if (unlistenCloseFn) unlistenCloseFn();
       void cancelActiveStream(false);
     };
-  }, [cancelActiveStream, clearDraftState, isFormal, isQuick, refreshHistory, windowLabel]);
+  }, [
+    cancelActiveStream,
+    cancelPendingQuotePersist,
+    clearDraftState,
+    flushPendingQuotePersist,
+    getPersistQueue,
+    isFormal,
+    isQuick,
+    refreshHistory,
+    windowLabel,
+  ]);
 
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;
@@ -459,6 +682,7 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
 
   const handleNewSession = useCallback(async () => {
     if (!isFormal) return;
+    await flushPendingQuotePersist();
     await cancelActiveStream(true);
     try {
       const created = await invoke<AskAiSessionState>("create_new_ask_ai_session");
@@ -472,13 +696,21 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
     } catch (e) {
       showToast(`新建会话失败：${String(e)}`, "error");
     }
-  }, [cancelActiveStream, clearDraftState, isFormal, refreshHistory, showToast]);
+  }, [
+    cancelActiveStream,
+    clearDraftState,
+    flushPendingQuotePersist,
+    isFormal,
+    refreshHistory,
+    showToast,
+  ]);
 
   const handleSwitchHistory = useCallback(
     async (targetSessionId: string) => {
       if (!targetSessionId || targetSessionId === sessionRef.current.sessionId) {
         return;
       }
+      await flushPendingQuotePersist();
       await cancelActiveStream(true);
       try {
         const nextRaw = await invoke<AskAiSessionState>("switch_ask_ai_session", {
@@ -494,15 +726,21 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
         showToast(`切换会话失败：${String(e)}`, "error");
       }
     },
-    [cancelActiveStream, clearDraftState, refreshHistory, showToast]
+    [cancelActiveStream, clearDraftState, flushPendingQuotePersist, refreshHistory, showToast]
   );
 
   const handleDeleteSession = useCallback(
     async (targetSessionId: string) => {
+      const queue = getPersistQueue();
       const deletingActive = targetSessionId === sessionRef.current.sessionId;
       if (deletingActive) {
+        cancelPendingQuotePersist();
+        queue.clearPending((s) => s.sessionId === targetSessionId);
         await cancelActiveStream(false);
+      } else {
+        queue.clearPending((s) => s.sessionId === targetSessionId);
       }
+      await queue.drain();
       try {
         const nextRaw = await invoke<AskAiSessionState>("delete_ask_ai_session", {
           sessionId: targetSessionId,
@@ -520,11 +758,12 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
         showToast(`删除会话失败：${String(e)}`, "error");
       }
     },
-    [cancelActiveStream, clearDraftState, refreshHistory, showToast]
+    [cancelActiveStream, cancelPendingQuotePersist, clearDraftState, getPersistQueue, refreshHistory, showToast]
   );
 
   const handlePromoteToFormal = useCallback(async () => {
     const targetId = sessionRef.current.sessionId;
+    await flushPendingQuotePersist();
     await cancelActiveStream(true);
     try {
       await invoke("promote_quick_ask_to_formal", {
@@ -533,10 +772,15 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
     } catch (e) {
       showToast(`打开完整会话窗口失败：${String(e)}`, "error");
     }
-  }, [cancelActiveStream, showToast]);
+  }, [cancelActiveStream, flushPendingQuotePersist, showToast]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && previewImageUrl) {
+        e.preventDefault();
+        setPreviewImageUrl(null);
+        return;
+      }
       const key = e.key.toLowerCase();
       if (isFormal) {
         if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && key === "n") {
@@ -555,23 +799,42 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
         if (streaming) {
           void cancelActiveStream(true);
         } else {
-          void getCurrentWindow().close();
+          void flushPendingQuotePersist().finally(() => {
+            void getCurrentWindow().close();
+          });
         }
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [streaming, isFormal, cancelActiveStream, handleNewSession, toggleSidebar]);
+  }, [
+    previewImageUrl,
+    streaming,
+    isFormal,
+    cancelActiveStream,
+    flushPendingQuotePersist,
+    handleNewSession,
+    toggleSidebar,
+  ]);
 
   const sendQuestion = useCallback(
-    async (questionText: string, baseTurns?: AskAiTurn[]) => {
+    async (questionText: string, baseTurns?: AskAiTurn[], imagesOverride?: string[]) => {
       const q = questionText.trim();
-      if (!q || streaming) return;
+      const imgs = (imagesOverride ?? pendingImagesRef.current).filter(
+        (u) => typeof u === "string" && u.trim().length > 0
+      );
+      if ((!q && imgs.length === 0) || streaming || attachingImages) return;
 
-      const priorTurns = baseTurns ?? session.turns;
-      const withUser: AskAiTurn[] = [...priorTurns, { role: "user", content: q }];
+      const currentSession = sessionRef.current;
+      if (!currentSession.sessionId) return;
+      const priorTurns = baseTurns ?? currentSession.turns;
+      const newTurn: AskAiTurn =
+        imgs.length > 0
+          ? { role: "user", content: q, images: imgs }
+          : { role: "user", content: q };
+      const withUser: AskAiTurn[] = [...priorTurns, newTurn];
       const nextSession: AskAiSessionState = {
-        ...session,
+        ...currentSession,
         turns: withUser,
         updatedAt: Math.floor(Date.now() / 1000),
       };
@@ -579,6 +842,8 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
       setSession(nextSession);
       void persistSession(nextSession).then(refreshHistory);
       setInput("");
+      pendingImagesRef.current = [];
+      setPendingImages([]);
       setError(null);
       setStreamDraft("");
       setReasoningDraft("");
@@ -678,17 +943,18 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
       try {
         await invoke("start_ask_ai_stream", {
           requestId: reqId,
-          sessionId: session.sessionId?.trim() ? session.sessionId : null,
+          sessionId: currentSession.sessionId?.trim() ? currentSession.sessionId : null,
           selectedText:
-            typeof session.selectedText === "string" && session.selectedText.trim()
-              ? session.selectedText
+            typeof currentSession.selectedText === "string" && currentSession.selectedText.trim()
+              ? currentSession.selectedText
               : null,
           imageDataUrl:
-            typeof session.imageDataUrl === "string" && session.imageDataUrl.trim()
-              ? session.imageDataUrl
+            typeof currentSession.imageDataUrl === "string" && currentSession.imageDataUrl.trim()
+              ? currentSession.imageDataUrl
               : null,
           history: priorTurns,
           question: q,
+          questionImages: imgs.length > 0 ? imgs : null,
           streamScope,
           channel,
         });
@@ -706,7 +972,7 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
         }
       }
     },
-    [commitInterruptedIfNeeded, persistSession, refreshHistory, session, showToast, streamScope, streaming]
+    [attachingImages, commitInterruptedIfNeeded, persistSession, refreshHistory, showToast, streamScope, streaming]
   );
 
   const handleRegenerateLast = () => {
@@ -717,7 +983,7 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
     }
     const lastUser = turns.pop();
     if (!lastUser || lastUser.role !== "user") return;
-    void sendQuestion(lastUser.content, turns);
+    void sendQuestion(lastUser.content, turns, lastUser.images);
   };
 
   const handleRetryFailed = () => {
@@ -726,7 +992,7 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
     const last = turns[turns.length - 1];
     if (last?.role === "user") {
       turns.pop();
-      void sendQuestion(last.content, turns);
+      void sendQuestion(last.content, turns, last.images);
     } else {
       handleRegenerateLast();
     }
@@ -758,18 +1024,16 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
     });
   };
 
-  const sidebarSessions = useMemo(() => {
-    const hasMessages = (item: AskAiSessionState) =>
-      item.turns.some((t) => t.content.trim().length > 0);
+  const sidebarSessions = useMemo<AskAiSessionSummary[]>(() => {
     const seen = new Set<string>();
-    const list: AskAiSessionState[] = [];
-    if (session.sessionId && hasMessages(session)) {
+    const list: AskAiSessionSummary[] = [];
+    if (session.sessionId && sessionHasContent(session)) {
       seen.add(session.sessionId);
-      list.push(session);
+      list.push(summarizeAskAiSession(session));
     }
     for (const item of historyList) {
       if (!item.sessionId || seen.has(item.sessionId)) continue;
-      if (!hasMessages(item)) continue;
+      if (item.turnCount <= 0) continue;
       seen.add(item.sessionId);
       list.push(item);
     }
@@ -834,7 +1098,7 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
             )}
             {sidebarSessions.map((item) => {
               const isActive = item.sessionId === session.sessionId;
-              const title = deriveSessionTitle(item);
+              const title = deriveSummaryTitle(item);
               const relTime = formatRelativeTime(item.updatedAt);
               return (
                 <div
@@ -869,7 +1133,7 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
                         {title}
                       </div>
                       <div className="mt-0.5 flex items-center gap-1.5 truncate text-[10px] text-muted-foreground">
-                        <span>{item.turns.length} 条</span>
+                        <span>{item.turnCount} 条</span>
                         {relTime && <span>· {relTime}</span>}
                         {item.sourceApp && (
                           <span className="truncate font-mono opacity-80">
@@ -1024,7 +1288,11 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
                 type="button"
                 variant="ghost"
                 size="icon-sm"
-                onClick={() => void getCurrentWindow().close()}
+                onClick={() => {
+                  void flushPendingQuotePersist().finally(() => {
+                    void getCurrentWindow().close();
+                  });
+                }}
                 aria-label="关闭窗口"
                 title="关闭窗口"
                 className="text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
@@ -1064,7 +1332,12 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
                 variant="ghost"
                 size="sm"
                 onClick={() => {
-                  const next = { ...session, imageDataUrl: undefined };
+                  const next = {
+                    ...sessionRef.current,
+                    imageDataUrl: undefined,
+                    updatedAt: Math.floor(Date.now() / 1000),
+                  };
+                  sessionRef.current = next;
                   setSession(next);
                   void persistSession(next).then(refreshHistory);
                   setImageExpanded(false);
@@ -1126,6 +1399,9 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
                   variant="ghost"
                   size="sm"
                   onClick={() => {
+                    if (editingQuote) {
+                      void flushPendingQuotePersist();
+                    }
                     setQuoteOpen(true);
                     setEditingQuote((v) => !v);
                   }}
@@ -1139,7 +1415,12 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
                   variant="ghost"
                   size="sm"
                   onClick={() => {
-                    const next = { ...session, selectedText: undefined };
+                    const next = {
+                      ...sessionRef.current,
+                      selectedText: undefined,
+                      updatedAt: Math.floor(Date.now() / 1000),
+                    };
+                    sessionRef.current = next;
                     setSession(next);
                     void persistSession(next).then(refreshHistory);
                     setEditingQuote(false);
@@ -1157,9 +1438,17 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
                 <Textarea
                   value={session.selectedText}
                   onChange={(e) => {
-                    const next = { ...session, selectedText: e.target.value };
+                    const next = {
+                      ...sessionRef.current,
+                      selectedText: e.target.value,
+                      updatedAt: Math.floor(Date.now() / 1000),
+                    };
+                    sessionRef.current = next;
                     setSession(next);
-                    void persistSession(next);
+                    scheduleQuotePersist();
+                  }}
+                  onBlur={() => {
+                    void flushPendingQuotePersist();
                   }}
                   rows={4}
                   aria-label="编辑引用文本"
@@ -1228,32 +1517,62 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
                     <span className="font-medium">
                       {turn.role === "user" ? "你" : "AI 助手"}
                     </span>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => handleCopyMessage(turn.content, idx)}
-                      aria-label="复制此条消息"
-                      className="h-6 gap-1 px-2 text-xs font-normal text-muted-foreground hover:text-foreground"
-                    >
-                      {copiedIdx === idx ? (
-                        <>
-                          <Check className="size-3 text-emerald-600 dark:text-emerald-400" />
-                          <span className="text-emerald-600 dark:text-emerald-400">
-                            已复制
-                          </span>
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="size-3" />
-                          <span>复制</span>
-                        </>
-                      )}
-                    </Button>
+                    {!(turn.role === "user" && !turn.content.trim()) && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => handleCopyMessage(turn.content, idx)}
+                        aria-label="复制此条消息"
+                        className="h-6 gap-1 px-2 text-xs font-normal text-muted-foreground hover:text-foreground"
+                      >
+                        {copiedIdx === idx ? (
+                          <>
+                            <Check className="size-3 text-emerald-600 dark:text-emerald-400" />
+                            <span className="text-emerald-600 dark:text-emerald-400">
+                              已复制
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="size-3" />
+                            <span>复制</span>
+                          </>
+                        )}
+                      </Button>
+                    )}
                   </div>
                   {turn.role === "user" ? (
-                    <div className="whitespace-pre-wrap select-text">
-                      {turn.content}
+                    <div className="space-y-2">
+                      {turn.images && turn.images.length > 0 && (
+                        <div className="flex flex-wrap gap-2">
+                          {turn.images.map((imgUrl, imgIdx) => (
+                            <button
+                              key={`${idx}-img-${imgIdx}`}
+                              type="button"
+                              title="点击查看大图"
+                              onClick={() => setPreviewImageUrl(imgUrl)}
+                              className="block cursor-pointer overflow-hidden rounded-md border border-border bg-background/80 p-0.5 transition-opacity hover:opacity-90"
+                            >
+                              <img
+                                src={imgUrl}
+                                alt={`用户附加图片 ${imgIdx + 1}`}
+                                className={cn(
+                                  "block rounded-sm",
+                                  turn.images && turn.images.length === 1
+                                    ? "max-h-48 max-w-full object-contain"
+                                    : "h-24 w-24 object-cover"
+                                )}
+                              />
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      {turn.content.trim().length > 0 && (
+                        <div className="whitespace-pre-wrap select-text">
+                          {turn.content}
+                        </div>
+                      )}
                     </div>
                   ) : (
                     <>
@@ -1435,7 +1754,76 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
               );
             })()}
 
+            {(pendingImages.length > 0 || attachingImages) && (
+              <div className="mb-2 flex flex-wrap items-center gap-2">
+                {pendingImages.map((imgUrl, imgIdx) => (
+                  <div key={`pending-${imgIdx}`} className="group relative">
+                    <button
+                      type="button"
+                      title="点击查看大图"
+                      onClick={() => setPreviewImageUrl(imgUrl)}
+                      className="block size-14 cursor-pointer overflow-hidden rounded-md border border-border bg-muted/40 transition-opacity hover:opacity-90"
+                    >
+                      <img
+                        src={imgUrl}
+                        alt={`待发送图片 ${imgIdx + 1}`}
+                        className="size-full object-cover"
+                      />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="移除已粘贴图片"
+                      title="移除图片"
+                      onClick={() => {
+                        setPendingImages((prev) => {
+                          const next = prev.filter((_, i) => i !== imgIdx);
+                          pendingImagesRef.current = next;
+                          return next;
+                        });
+                      }}
+                      className="absolute -top-1.5 -right-1.5 flex size-4 cursor-pointer items-center justify-center rounded-full border border-border bg-background text-muted-foreground shadow-sm transition-colors hover:bg-destructive hover:text-destructive-foreground"
+                    >
+                      <X className="size-2.5" />
+                    </button>
+                  </div>
+                ))}
+                {attachingImages && (
+                  <div className="inline-flex h-14 items-center gap-1.5 rounded-md border border-dashed border-border px-2.5 text-xs text-muted-foreground">
+                    <Loader2 className="size-3.5 animate-spin" />
+                    <span>正在处理图片...</span>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/gif,image/bmp"
+              multiple
+              className="hidden"
+              onChange={(e) => {
+                const files = e.target.files ? Array.from(e.target.files) : [];
+                e.target.value = "";
+                if (files.length > 0) {
+                  void attachImageFiles(files);
+                }
+              }}
+            />
+
             <div className="flex items-end gap-2">
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                disabled={streaming || attachingImages || pendingImages.length >= MAX_PENDING_IMAGES}
+                onClick={() => fileInputRef.current?.click()}
+                aria-label="附加图片"
+                title="粘贴图片 (Ctrl+V) 或选择图片"
+                className="size-9 shrink-0 text-muted-foreground hover:text-foreground"
+              >
+                <ImagePlus className="size-4" />
+              </Button>
               <Textarea
                 ref={inputRef}
                 value={input}
@@ -1449,7 +1837,11 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
                 }}
                 rows={1}
                 aria-label="输入问题"
-                placeholder="输入你的问题... (Enter 发送，Shift+Enter 换行)"
+                placeholder={
+                  isQuick
+                    ? "输入问题或 Ctrl+V 粘贴图片..."
+                    : "输入你的问题，支持 Ctrl+V 粘贴图片... (Enter 发送，Shift+Enter 换行)"
+                }
                 className="min-h-9 max-h-[132px] flex-1 resize-none px-3 py-2 text-[13px] leading-snug"
               />
               {streaming ? (
@@ -1466,7 +1858,7 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
               ) : (
                 <Button
                   type="button"
-                  disabled={!input.trim()}
+                  disabled={(!input.trim() && pendingImages.length === 0) || attachingImages}
                   onClick={() => void sendQuestion(input)}
                   aria-label="发送问题"
                   className="h-9 shrink-0 px-3.5 text-[13px]"
@@ -1479,6 +1871,36 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
           </div>
         </div>
       </div>
+
+      {previewImageUrl && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="图片预览"
+          onClick={() => setPreviewImageUrl(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-6 backdrop-blur-xs"
+        >
+          <Button
+            type="button"
+            variant="secondary"
+            size="icon-sm"
+            aria-label="关闭预览"
+            onClick={(e) => {
+              e.stopPropagation();
+              setPreviewImageUrl(null);
+            }}
+            className="absolute top-4 right-4 rounded-full"
+          >
+            <X className="size-4" />
+          </Button>
+          <img
+            src={previewImageUrl}
+            alt="大图预览"
+            onClick={(e) => e.stopPropagation()}
+            className="max-h-full max-w-full rounded-lg object-contain shadow-2xl"
+          />
+        </div>
+      )}
 
       <Toast toast={toast} />
     </div>

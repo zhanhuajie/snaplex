@@ -476,18 +476,9 @@ impl ConfigStore {
     }
 
     pub fn save(&self, cfg: &AppConfig) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp_path = self.path.with_extension("json.tmp");
         let json = serde_json::to_string_pretty(cfg)
             .map_err(|e| SnaplexError::Storage(format!("serialize config: {e}")))?;
-        std::fs::write(&tmp_path, json)?;
-        if self.path.exists() {
-            let _ = std::fs::remove_file(&self.path);
-        }
-        std::fs::rename(&tmp_path, &self.path)?;
-        Ok(())
+        crate::storage::atomic_write_file(&self.path, json.as_bytes())
     }
 }
 

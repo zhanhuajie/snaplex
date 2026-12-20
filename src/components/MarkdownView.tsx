@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { invoke } from "@tauri-apps/api/core";
 import { Check, Copy, ExternalLink } from "lucide-react";
@@ -21,7 +21,7 @@ const TOKEN_STYLE: Record<CodeToken["kind"], string | undefined> = {
   type: "text-[var(--syn-type)]",
 };
 
-const CodeBlock: React.FC<{ language?: string; code: string }> = ({ language, code }) => {
+const CodeBlock: React.FC<{ language?: string; code: string }> = React.memo(({ language, code }) => {
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<number | null>(null);
 
@@ -79,7 +79,9 @@ const CodeBlock: React.FC<{ language?: string; code: string }> = ({ language, co
       </pre>
     </div>
   );
-};
+});
+
+const REMARK_PLUGINS = [remarkGfm];
 
 function extractText(node: React.ReactNode): string {
   if (typeof node === "string" || typeof node === "number") return String(node);
@@ -90,97 +92,98 @@ function extractText(node: React.ReactNode): string {
   return "";
 }
 
-export const MarkdownView: React.FC<MarkdownViewProps> = ({ content, className = "" }) => {
-  return (
-    <div
-      className={`text-sm leading-[1.7] text-foreground select-text break-words ${className}`}
-    >
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        components={{
-          h1: ({ children }) => (
-            <h1 className="mb-2 mt-4 text-base font-semibold tracking-tight text-foreground first:mt-0">
-              {children}
-            </h1>
-          ),
-          h2: ({ children }) => (
-            <h2 className="mb-1.5 mt-4 border-b border-border pb-1 text-[15px] font-semibold tracking-tight text-foreground first:mt-0">
-              {children}
-            </h2>
-          ),
-          h3: ({ children }) => (
-            <h3 className="mb-1 mt-3 text-sm font-semibold text-foreground first:mt-0">
-              {children}
-            </h3>
-          ),
-          p: ({ children }) => <p className="mb-2.5 last:mb-0">{children}</p>,
-          ul: ({ children }) => <ul className="mb-2.5 list-disc space-y-1 pl-5">{children}</ul>,
-          ol: ({ children }) => <ol className="mb-2.5 list-decimal space-y-1 pl-5">{children}</ol>,
-          li: ({ children }) => <li className="text-foreground/90">{children}</li>,
-          strong: ({ children }) => (
-            <strong className="font-semibold text-foreground">{children}</strong>
-          ),
-          a: ({ href, children }) => {
-            const safeHref = href || "";
-            return (
-              <a
-                href={safeHref}
-                title={safeHref ? `在默认浏览器中打开：${safeHref}` : undefined}
-                onClick={(e) => {
-                  e.preventDefault();
-                  if (safeHref) {
-                    void invoke("open_external_url", { url: safeHref }).catch(() => {});
-                  }
-                }}
-                className="inline font-medium text-foreground underline decoration-muted-foreground/60 underline-offset-4 transition-colors hover:decoration-foreground"
-              >
-                {children}
-                <ExternalLink className="ml-0.5 inline size-3 align-text-bottom opacity-70" />
-              </a>
-            );
-          },
-          blockquote: ({ children }) => (
-            <blockquote className="my-2.5 rounded-r-md border-l-2 border-border bg-muted/40 py-1.5 pl-3.5 pr-3 text-muted-foreground">
-              {children}
-            </blockquote>
-          ),
-          hr: () => <hr className="my-4 border-border" />,
-          table: ({ children }) => (
-            <div className="my-2.5 overflow-x-auto rounded-lg border border-border">
-              <table className="w-full border-collapse text-left text-[13px]">{children}</table>
-            </div>
-          ),
-          thead: ({ children }) => (
-            <thead className="bg-muted/60 text-foreground">{children}</thead>
-          ),
-          th: ({ children }) => (
-            <th className="border-b border-border px-3 py-2 font-medium text-muted-foreground">
-              {children}
-            </th>
-          ),
-          td: ({ children }) => (
-            <td className="border-b border-border/60 px-3 py-2 text-foreground/90 last:border-b-0">
-              {children}
-            </td>
-          ),
-          pre: ({ children }) => {
-            const child = React.Children.toArray(children)[0];
-            if (React.isValidElement<{ className?: string; children?: React.ReactNode }>(child)) {
-              const match = /language-([\w#+.-]+)/.exec(child.props.className || "");
-              const raw = extractText(child.props.children).replace(/\n$/, "");
-              return <CodeBlock language={match?.[1]} code={raw} />;
-            }
-            return <CodeBlock code={extractText(children).replace(/\n$/, "")} />;
-          },
-          code: ({ children }) => (
-            <code className="rounded-sm border border-border bg-muted px-1.5 py-0.5 font-mono text-[13px] text-foreground">
-              {children}
-            </code>
-          ),
+const MARKDOWN_COMPONENTS: Components = {
+  h1: ({ children }) => (
+    <h1 className="mb-2 mt-4 text-base font-semibold tracking-tight text-foreground first:mt-0">
+      {children}
+    </h1>
+  ),
+  h2: ({ children }) => (
+    <h2 className="mb-1.5 mt-4 border-b border-border pb-1 text-[15px] font-semibold tracking-tight text-foreground first:mt-0">
+      {children}
+    </h2>
+  ),
+  h3: ({ children }) => (
+    <h3 className="mb-1 mt-3 text-sm font-semibold text-foreground first:mt-0">
+      {children}
+    </h3>
+  ),
+  p: ({ children }) => <p className="mb-2.5 last:mb-0">{children}</p>,
+  ul: ({ children }) => <ul className="mb-2.5 list-disc space-y-1 pl-5">{children}</ul>,
+  ol: ({ children }) => <ol className="mb-2.5 list-decimal space-y-1 pl-5">{children}</ol>,
+  li: ({ children }) => <li className="text-foreground/90">{children}</li>,
+  strong: ({ children }) => (
+    <strong className="font-semibold text-foreground">{children}</strong>
+  ),
+  a: ({ href, children }) => {
+    const safeHref = href || "";
+    return (
+      <a
+        href={safeHref}
+        title={safeHref ? `在默认浏览器中打开：${safeHref}` : undefined}
+        onClick={(e) => {
+          e.preventDefault();
+          if (safeHref) {
+            void invoke("open_external_url", { url: safeHref }).catch(() => {});
+          }
         }}
+        className="inline font-medium text-foreground underline decoration-muted-foreground/60 underline-offset-4 transition-colors hover:decoration-foreground"
       >
-        {content}
-      </ReactMarkdown>
+        {children}
+        <ExternalLink className="ml-0.5 inline size-3 align-text-bottom opacity-70" />
+      </a>
+    );
+  },
+  blockquote: ({ children }) => (
+    <blockquote className="my-2.5 rounded-r-md border-l-2 border-border bg-muted/40 py-1.5 pl-3.5 pr-3 text-muted-foreground">
+      {children}
+    </blockquote>
+  ),
+  hr: () => <hr className="my-4 border-border" />,
+  table: ({ children }) => (
+    <div className="my-2.5 overflow-x-auto rounded-lg border border-border">
+      <table className="w-full border-collapse text-left text-[13px]">{children}</table>
     </div>
-  );
+  ),
+  thead: ({ children }) => (
+    <thead className="bg-muted/60 text-foreground">{children}</thead>
+  ),
+  th: ({ children }) => (
+    <th className="border-b border-border px-3 py-2 font-medium text-muted-foreground">
+      {children}
+    </th>
+  ),
+  td: ({ children }) => (
+    <td className="border-b border-border/60 px-3 py-2 text-foreground/90 last:border-b-0">
+      {children}
+    </td>
+  ),
+  pre: ({ children }) => {
+    const child = React.Children.toArray(children)[0];
+    if (React.isValidElement<{ className?: string; children?: React.ReactNode }>(child)) {
+      const match = /language-([\w#+.-]+)/.exec(child.props.className || "");
+      const raw = extractText(child.props.children).replace(/\n$/, "");
+      return <CodeBlock language={match?.[1]} code={raw} />;
+    }
+    return <CodeBlock code={extractText(children).replace(/\n$/, "")} />;
+  },
+  code: ({ children }) => (
+    <code className="rounded-sm border border-border bg-muted px-1.5 py-0.5 font-mono text-[13px] text-foreground">
+      {children}
+    </code>
+  ),
 };
+
+export const MarkdownView: React.FC<MarkdownViewProps> = React.memo(
+  ({ content, className = "" }) => {
+    return (
+      <div
+        className={`text-sm leading-[1.7] text-foreground select-text break-words ${className}`}
+      >
+        <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={MARKDOWN_COMPONENTS}>
+          {content}
+        </ReactMarkdown>
+      </div>
+    );
+  }
+);

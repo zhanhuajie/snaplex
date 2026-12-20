@@ -261,6 +261,9 @@ impl RapidOcrManager {
 }
 
 pub fn bgra_to_rgb_image(width: u32, height: u32, bgra: &[u8]) -> Result<image::RgbImage> {
+    if width == 0 || height == 0 {
+        return Err(SnaplexError::Ocr("empty image dimensions".into()));
+    }
     let expected = (width as usize)
         .checked_mul(height as usize)
         .and_then(|n| n.checked_mul(4))
@@ -268,7 +271,7 @@ pub fn bgra_to_rgb_image(width: u32, height: u32, bgra: &[u8]) -> Result<image::
     if bgra.len() < expected {
         return Err(SnaplexError::Ocr("bgra buffer too small".into()));
     }
-    let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+    let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
     for px in bgra[..expected].chunks_exact(4) {
         rgb.push(px[2]);
         rgb.push(px[1]);

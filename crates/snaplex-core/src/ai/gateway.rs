@@ -12,8 +12,10 @@ use futures_util::StreamExt;
 use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::imageops::FilterType;
 use image::{ColorType, ImageEncoder, RgbaImage};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -254,15 +256,71 @@ pub struct FetchModelsResult {
     pub endpoint: String,
 }
 
-pub fn build_http_client(
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HttpClientCacheKey {
+    mode: ProxyMode,
+    proxy_url: String,
+    timeout_ms: Option<u64>,
+    follow_redirects: bool,
+}
+
+const HTTP_CLIENT_CACHE_CAPACITY: usize = 12;
+const SYSTEM_PROXY_CLIENT_TTL: Duration = Duration::from_secs(60);
+
+fn http_client_cache() -> &'static Mutex<Vec<(HttpClientCacheKey, Instant, reqwest::Client)>> {
+    static CACHE: OnceLock<Mutex<Vec<(HttpClientCacheKey, Instant, reqwest::Client)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub fn build_http_client_with_redirects(
     proxy: &ProxyConfig,
     timeout: Option<Duration>,
+    follow_redirects: bool,
 ) -> std::result::Result<reqwest::Client, AiError> {
+    let trimmed_url = match proxy.mode {
+        ProxyMode::Custom => proxy.url.trim().to_string(),
+        ProxyMode::System => crate::storage::system_proxy_signature(),
+        ProxyMode::None => String::new(),
+    };
+    if proxy.mode == ProxyMode::Custom && trimmed_url.is_empty() {
+        return Err(AiError::new(
+            AiErrorKind::ProxyFailed,
+            "已选择自定义代理，但代理地址为空",
+        ));
+    }
+
+    let key = HttpClientCacheKey {
+        mode: proxy.mode,
+        proxy_url: trimmed_url.clone(),
+        timeout_ms: timeout.map(|d| d.as_millis() as u64),
+        follow_redirects,
+    };
+
+    {
+        let mut cache = http_client_cache().lock();
+        if let Some(pos) = cache.iter().position(|(k, _, _)| *k == key) {
+            let expired =
+                proxy.mode == ProxyMode::System && cache[pos].1.elapsed() >= SYSTEM_PROXY_CLIENT_TTL;
+            if !expired {
+                let entry = cache.remove(pos);
+                let client = entry.2.clone();
+                cache.push(entry);
+                return Ok(client);
+            }
+            cache.remove(pos);
+        }
+    }
+
     let mut builder = reqwest::Client::builder()
         .user_agent(concat!("Snaplex/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(15));
+        .connect_timeout(Duration::from_secs(15))
+        .pool_idle_timeout(Duration::from_secs(90));
     if let Some(t) = timeout {
         builder = builder.timeout(t);
+    }
+    if !follow_redirects {
+        builder = builder.redirect(reqwest::redirect::Policy::none());
     }
 
     match proxy.mode {
@@ -273,29 +331,39 @@ pub fn build_http_client(
             // reqwest reads system/env proxies by default
         }
         ProxyMode::Custom => {
-            let trimmed = proxy.url.trim();
-            if trimmed.is_empty() {
-                return Err(AiError::new(
-                    AiErrorKind::ProxyFailed,
-                    "已选择自定义代理，但代理地址为空",
-                ));
-            }
-            let p = reqwest::Proxy::all(trimmed).map_err(|e| {
+            let p = reqwest::Proxy::all(&trimmed_url).map_err(|e| {
                 AiError::new(
                     AiErrorKind::ProxyFailed,
-                    format!("自定义代理地址无效 ({trimmed}): {e}"),
+                    format!("自定义代理地址无效 ({trimmed_url}): {e}"),
                 )
             })?;
             builder = builder.proxy(p);
         }
     }
 
-    builder.build().map_err(|e| {
+    let client = builder.build().map_err(|e| {
         AiError::new(
             AiErrorKind::Network,
             format!("初始化 HTTP 客户端失败: {e}"),
         )
-    })
+    })?;
+
+    let mut cache = http_client_cache().lock();
+    if let Some(pos) = cache.iter().position(|(k, _, _)| *k == key) {
+        cache.remove(pos);
+    }
+    if cache.len() >= HTTP_CLIENT_CACHE_CAPACITY {
+        cache.remove(0);
+    }
+    cache.push((key, Instant::now(), client.clone()));
+    Ok(client)
+}
+
+pub fn build_http_client(
+    proxy: &ProxyConfig,
+    timeout: Option<Duration>,
+) -> std::result::Result<reqwest::Client, AiError> {
+    build_http_client_with_redirects(proxy, timeout, true)
 }
 
 /// Convert cropped BGRA pixels to an opaque PNG byte buffer,
@@ -399,26 +467,35 @@ pub struct SseLineParser {
     finished: bool,
 }
 
+const MAX_SSE_LINE_BUFFER_BYTES: usize = 4 * 1024 * 1024; // 4 MiB hard cap per buffered SSE line
+
 impl SseLineParser {
     pub fn push_bytes(&mut self, chunk: &[u8]) -> std::result::Result<Vec<SseParsedEvent>, AiError> {
         if self.finished {
             return Ok(Vec::new());
         }
+        if self.buf.len().saturating_add(chunk.len()) > MAX_SSE_LINE_BUFFER_BYTES {
+            return Err(AiError::new(
+                AiErrorKind::InvalidResponse,
+                "上游 SSE 单行响应体积超出安全上限",
+            ));
+        }
         self.buf.extend_from_slice(chunk);
         let mut events = Vec::new();
+        let mut consumed = 0usize;
 
-        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
-            let mut line_bytes: Vec<u8> = self.buf.drain(..=pos).collect();
-            if line_bytes.ends_with(b"\n") {
-                line_bytes.pop();
+        while let Some(rel_pos) = self.buf[consumed..].iter().position(|&b| b == b'\n') {
+            let mut end = consumed + rel_pos;
+            let next_start = end + 1;
+            if end > consumed && self.buf[end - 1] == b'\r' {
+                end -= 1;
             }
-            if line_bytes.ends_with(b"\r") {
-                line_bytes.pop();
-            }
+            let line_bytes = &self.buf[consumed..end];
+            consumed = next_start;
             if line_bytes.is_empty() {
                 continue;
             }
-            let line = String::from_utf8_lossy(&line_bytes);
+            let line = String::from_utf8_lossy(line_bytes);
             let parsed = parse_sse_data_line(line.trim())?;
             let mut hit_done = false;
             for ev in parsed {
@@ -432,6 +509,9 @@ impl SseLineParser {
                 break;
             }
         }
+        if consumed > 0 {
+            self.buf.drain(..consumed);
+        }
         Ok(events)
     }
 
@@ -442,6 +522,43 @@ impl SseLineParser {
         let line_bytes = std::mem::take(&mut self.buf);
         let line = String::from_utf8_lossy(&line_bytes);
         parse_sse_data_line(line.trim())
+    }
+}
+
+fn extract_upstream_error(val: &Value, default_msg: &str) -> Option<AiError> {
+    let err_val = val.get("error")?;
+    match err_val {
+        Value::Null | Value::Bool(false) => None,
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(AiError::new(AiErrorKind::InvalidResponse, trimmed.to_string()))
+            }
+        }
+        Value::Object(map) => {
+            if map.is_empty() {
+                return None;
+            }
+            let msg = map
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    map.get("error")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or(default_msg);
+            Some(AiError::new(AiErrorKind::InvalidResponse, msg.to_string()))
+        }
+        _ => Some(AiError::new(
+            AiErrorKind::InvalidResponse,
+            default_msg.to_string(),
+        )),
     }
 }
 
@@ -467,12 +584,8 @@ fn parse_sse_data_line(trimmed: &str) -> std::result::Result<Vec<SseParsedEvent>
         )
     })?;
 
-    if let Some(err_obj) = val.get("error") {
-        let msg = err_obj
-            .get("message")
-            .and_then(|v| v.as_str())
-            .unwrap_or("上游返回流式错误");
-        return Err(AiError::new(AiErrorKind::InvalidResponse, msg.to_string()));
+    if let Some(err) = extract_upstream_error(&val, "上游返回流式错误") {
+        return Err(err);
     }
 
     Ok(extract_choice_events(&val))
@@ -867,6 +980,10 @@ pub fn parse_models_response(
         )
     })?;
 
+    if let Some(err) = extract_upstream_error(&val, "上游返回错误") {
+        return Err(err);
+    }
+
     let items = if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
         arr
     } else if let Some(arr) = val.get("models").and_then(|v| v.as_array()) {
@@ -1017,6 +1134,97 @@ fn extract_provider_model_capabilities(
     (!caps.is_empty()).then_some(caps)
 }
 
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+const MAX_NON_STREAM_JSON_BYTES: usize = 8 * 1024 * 1024;
+
+async fn read_body_capped(
+    resp: reqwest::Response,
+    cancel_token: &CancellationToken,
+    timeout: Duration,
+    max_bytes: usize,
+    fail_on_truncation: bool,
+    proxy: Option<&ProxyConfig>,
+) -> std::result::Result<String, AiError> {
+    let mut out = Vec::new();
+    let mut stream = resp.bytes_stream();
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining_time = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining_time.is_zero() {
+            if fail_on_truncation {
+                return Err(AiError::new(
+                    AiErrorKind::Timeout,
+                    "读取非流式响应超时",
+                ));
+            }
+            break;
+        }
+        let next = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {
+                return Err(AiError::new(AiErrorKind::Cancelled, "已停止生成"));
+            }
+            item = tokio::time::timeout(remaining_time, stream.next()) => {
+                match item {
+                    Ok(opt) => opt,
+                    Err(_) => {
+                        if fail_on_truncation {
+                            return Err(AiError::new(
+                                AiErrorKind::Timeout,
+                                "读取非流式响应超时",
+                            ));
+                        }
+                        break;
+                    }
+                }
+            }
+        };
+        let Some(chunk_res) = next else {
+            break;
+        };
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                if let Some(p) = proxy {
+                    return Err(classify_reqwest_error(e, p));
+                }
+                break;
+            }
+        };
+        let remaining_bytes = max_bytes.saturating_sub(out.len());
+        if remaining_bytes == 0 || chunk.len() > remaining_bytes {
+            if fail_on_truncation {
+                return Err(AiError::new(
+                    AiErrorKind::InvalidResponse,
+                    "上游响应体体积超出安全上限",
+                ));
+            }
+            if remaining_bytes > 0 {
+                out.extend_from_slice(&chunk[..remaining_bytes]);
+            }
+            break;
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+async fn read_error_body_capped(
+    resp: reqwest::Response,
+    cancel_token: &CancellationToken,
+    timeout: Duration,
+) -> std::result::Result<String, AiError> {
+    read_body_capped(
+        resp,
+        cancel_token,
+        timeout,
+        MAX_ERROR_BODY_BYTES,
+        false,
+        None,
+    )
+    .await
+}
+
 /// Stream an OpenAI-Compatible Chat Completion request with instant `CancellationToken` support,
 /// reasoning delta streaming, finish_reason tracking, and per-chunk idle timeouts.
 pub async fn stream_chat_completion<F>(
@@ -1094,7 +1302,8 @@ where
     let status = resp.status();
     if !status.is_success() {
         let code = status.as_u16();
-        let err_body = resp.text().await.unwrap_or_default();
+        let err_body =
+            read_error_body_capped(resp, &cancel_token, Duration::from_secs(15)).await?;
         return Err(classify_http_error(code, &err_body));
     }
 
@@ -1107,28 +1316,24 @@ where
 
     // Graceful non-streaming JSON fallback if an OpenAI-compatible gateway ignores `stream: true`
     if content_type.contains("application/json") {
-        let raw_json = tokio::select! {
-            _ = cancel_token.cancelled() => {
-                return Err(AiError::new(AiErrorKind::Cancelled, "已停止生成"));
-            }
-            res = tokio::time::timeout(Duration::from_secs(60), resp.text()) => {
-                match res {
-                    Ok(inner) => inner.map_err(|e| classify_reqwest_error(e, &cfg.proxy))?,
-                    Err(_) => {
-                        return Err(AiError::new(
-                            AiErrorKind::Timeout,
-                            "读取非流式 JSON 响应超时 (60s)",
-                        ));
-                    }
-                }
-            }
-        };
+        let raw_json = read_body_capped(
+            resp,
+            &cancel_token,
+            Duration::from_secs(60),
+            MAX_NON_STREAM_JSON_BYTES,
+            true,
+            Some(&cfg.proxy),
+        )
+        .await?;
         let val: Value = serde_json::from_str(&raw_json).map_err(|e| {
             AiError::new(
                 AiErrorKind::InvalidResponse,
                 format!("解析非流式 JSON 响应失败: {e}"),
             )
         })?;
+        if let Some(err) = extract_upstream_error(&val, "上游返回错误") {
+            return Err(err);
+        }
         let out = extract_completion_from_json(&val);
         if !out.reasoning.is_empty() {
             on_chunk(StreamChunk::Reasoning(&out.reasoning));
@@ -1308,6 +1513,9 @@ pub async fn test_provider_connection(
             format!("连接返回非标准 JSON: {e}"),
         )
     })?;
+    if let Some(err) = extract_upstream_error(&val, "上游返回错误") {
+        return Err(err);
+    }
     let parsed = extract_completion_from_json(&val);
     let reply = if !parsed.content.trim().is_empty() {
         parsed.content.trim().to_string()
@@ -1341,8 +1549,40 @@ pub async fn test_provider_connection(
         v_req = attach_provider_headers(v_req, &url, Some(&test_session_id));
         match v_req.send().await {
             Ok(vr) if vr.status().is_success() => {
-                vision_ok = Some(true);
-                vision_note = Some("多模态图像输入支持正常".into());
+                let no_cancel = CancellationToken::new();
+                let v_raw = read_body_capped(
+                    vr,
+                    &no_cancel,
+                    Duration::from_secs(15),
+                    256 * 1024,
+                    false,
+                    None,
+                )
+                .await
+                .unwrap_or_default();
+                match serde_json::from_str::<Value>(&v_raw) {
+                    Ok(v_val) => {
+                        if let Some(err) = extract_upstream_error(&v_val, "视觉测试返回错误") {
+                            vision_ok = Some(false);
+                            vision_note = Some(format!("视觉测试失败: {}", err.message));
+                        } else if v_val
+                            .get("choices")
+                            .and_then(Value::as_array)
+                            .map(|arr| !arr.is_empty())
+                            .unwrap_or(false)
+                        {
+                            vision_ok = Some(true);
+                            vision_note = Some("多模态图像输入支持正常".into());
+                        } else {
+                            vision_ok = Some(false);
+                            vision_note = Some("视觉测试返回响应缺少有效 choices 字段".into());
+                        }
+                    }
+                    Err(e) => {
+                        vision_ok = Some(false);
+                        vision_note = Some(format!("视觉测试返回非标准 JSON: {e}"));
+                    }
+                }
             }
             Ok(vr) => {
                 let code = vr.status().as_u16();
@@ -2187,5 +2427,283 @@ mod tests {
         assert_eq!(out.citations.len(), 1);
         assert_eq!(out.citations[0].url, "https://rust-lang.org");
         assert_eq!(out.citations[0].title, "Rust");
+    }
+
+    #[tokio::test]
+    async fn non_streaming_json_error_body_with_200_surfaces_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"error":{"message":"upstream quota exhausted"}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let cfg = AiEndpointConfig {
+            base_url: format!("http://{addr}/v1"),
+            api_key: None,
+            model: "test-model".into(),
+            temperature: None,
+            max_tokens: None,
+            reasoning_param: None,
+            tools: None,
+            tool_choice: None,
+            proxy: ProxyConfig {
+                mode: ProxyMode::None,
+                url: String::new(),
+            },
+            session_id: None,
+        };
+        let err = stream_chat_completion(
+            &cfg,
+            &[ChatMessage::user("hi")],
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .expect_err("must surface JSON error");
+        assert_eq!(err.kind, AiErrorKind::InvalidResponse);
+        assert!(err.message.contains("upstream quota exhausted"));
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn non_streaming_json_null_error_field_succeeds_and_string_error_surfaces() {
+        // Case 1: {"error": null, "choices": [...]} must succeed (not fail with bogus error)
+        let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = listener1.local_addr().unwrap();
+        let s1 = tokio::spawn(async move {
+            let (mut sock, _) = listener1.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"error":null,"choices":[{"message":{"content":"ok response"},"finish_reason":"stop"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let cfg1 = AiEndpointConfig {
+            base_url: format!("http://{addr1}/v1"),
+            api_key: None,
+            model: "test-model".into(),
+            temperature: None,
+            max_tokens: None,
+            reasoning_param: None,
+            tools: None,
+            tool_choice: None,
+            proxy: ProxyConfig {
+                mode: ProxyMode::None,
+                url: String::new(),
+            },
+            session_id: None,
+        };
+        let out = stream_chat_completion(
+            &cfg1,
+            &[ChatMessage::user("hi")],
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .expect("error:null must not fail valid completion");
+        assert_eq!(out.content, "ok response");
+        let _ = s1.await;
+
+        // Case 2: {"error": "string error message"} must surface message
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let s2 = tokio::spawn(async move {
+            let (mut sock, _) = listener2.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"error":"rate limit hit"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let mut cfg2 = cfg1;
+        cfg2.base_url = format!("http://{addr2}/v1");
+        let err = stream_chat_completion(
+            &cfg2,
+            &[ChatMessage::user("hi")],
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .expect_err("string error must fail");
+        assert_eq!(err.kind, AiErrorKind::InvalidResponse);
+        assert!(err.message.contains("rate limit hit"));
+        let _ = s2.await;
+
+        // Case 3: SSE line with "error": null must succeed
+        let mut parser = SseLineParser::default();
+        let evs = parser
+            .push_bytes(
+                b"data: {\"error\":null,\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+            )
+            .expect("SSE error:null must not fail");
+        assert_eq!(evs, vec![SseParsedEvent::Delta("hi".into())]);
+    }
+
+    #[tokio::test]
+    async fn stream_error_body_respects_cancel_and_test_connection_rejects_200_error_json() {
+        // 1. Stalled HTTP 502 error body must abort promptly on cancel_token
+        let listener_err = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_err = listener_err.local_addr().unwrap();
+        let server_err = tokio::spawn(async move {
+            let (mut sock, _) = listener_err.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: 4096\r\n\r\npartial")
+                .await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+
+        let cancel = CancellationToken::new();
+        let cancel_bg = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            cancel_bg.cancel();
+        });
+
+        let cfg = AiEndpointConfig {
+            base_url: format!("http://{addr_err}/v1"),
+            api_key: None,
+            model: "test-model".into(),
+            temperature: None,
+            max_tokens: None,
+            reasoning_param: None,
+            tools: None,
+            tool_choice: None,
+            proxy: ProxyConfig {
+                mode: ProxyMode::None,
+                url: String::new(),
+            },
+            session_id: None,
+        };
+        let t0 = Instant::now();
+        let err = stream_chat_completion(&cfg, &[ChatMessage::user("hi")], cancel, |_| {})
+            .await
+            .expect_err("stalled 502 body must cancel");
+        assert_eq!(err.kind, AiErrorKind::Cancelled);
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        server_err.abort();
+
+        // 2. test_provider_connection must reject HTTP 200 with {"error": ...}
+        let listener_conn = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_conn = listener_conn.local_addr().unwrap();
+        let server_conn = tokio::spawn(async move {
+            let (mut sock, _) = listener_conn.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"error":{"message":"invalid token"}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let provider = ProviderConfig {
+            id: "mock".into(),
+            name: "Mock".into(),
+            base_url: format!("http://{addr_conn}/v1"),
+            models: vec!["m".into()],
+            requires_api_key: false,
+            supports_vision: false,
+            enabled: true,
+            is_builtin: false,
+            key_ref: "mock".into(),
+        };
+        let conn_err = test_provider_connection(
+            &provider,
+            None,
+            "m",
+            &ProxyConfig {
+                mode: ProxyMode::None,
+                url: String::new(),
+            },
+            false,
+        )
+        .await
+        .expect_err("HTTP 200 error payload must fail connection test");
+        assert_eq!(conn_err.kind, AiErrorKind::InvalidResponse);
+        assert!(conn_err.message.contains("invalid token"));
+        let _ = server_conn.await;
+
+        // 3. Vision probe returning HTTP 200 HTML (non-JSON) must report vision_ok = Some(false)
+        let listener_vis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_vis = listener_vis.local_addr().unwrap();
+        let server_vis = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut sock, _) = listener_vis.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let (ct, body) = if idx == 0 {
+                    (
+                        "application/json",
+                        r#"{"choices":[{"message":{"content":"OK"},"finish_reason":"stop"}]}"#,
+                    )
+                } else {
+                    ("text/html", "<html><body>502 Bad Gateway</body></html>")
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let mut p_vis = provider.clone();
+        p_vis.base_url = format!("http://{addr_vis}/v1");
+        let vis_res = test_provider_connection(
+            &p_vis,
+            None,
+            "m",
+            &ProxyConfig {
+                mode: ProxyMode::None,
+                url: String::new(),
+            },
+            true,
+        )
+        .await
+        .expect("text probe ok, vision probe reports failure");
+        assert!(vis_res.ok);
+        assert!(vis_res.vision_tested);
+        assert_eq!(
+            vis_res.vision_ok,
+            Some(false),
+            "non-JSON HTTP 200 vision response must NOT report vision_ok=true"
+        );
+        let _ = server_vis.await;
+
+        // 4. parse_models_response surfaces HTTP 200 upstream error JSON
+        let m_err = parse_models_response(r#"{"error":{"message":"model list forbidden"}}"#, false)
+            .expect_err("models 200 error JSON must fail");
+        assert!(m_err.message.contains("model list forbidden"));
+
+        // 5. SseLineParser rejects oversized unterminated line without unbounded growth
+        let mut big_parser = SseLineParser::default();
+        let big_chunk = vec![b'a'; MAX_SSE_LINE_BUFFER_BYTES + 1];
+        let sse_err = big_parser
+            .push_bytes(&big_chunk)
+            .expect_err("oversized SSE buffer must fail");
+        assert_eq!(sse_err.kind, AiErrorKind::InvalidResponse);
     }
 }

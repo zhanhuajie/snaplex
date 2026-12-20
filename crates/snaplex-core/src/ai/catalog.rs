@@ -514,18 +514,10 @@ impl ModelCatalog {
     }
 
     pub fn save_cache(&mut self, next: ModelsDevCache) -> std::result::Result<(), String> {
-        if let Some(parent) = self.cache_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("创建缓存目录失败: {e}"))?;
-        }
-        let tmp_path = self.cache_path.with_extension("json.tmp");
         let json =
             serde_json::to_string(&next).map_err(|e| format!("序列化模型元数据缓存失败: {e}"))?;
-        std::fs::write(&tmp_path, json).map_err(|e| format!("写入模型元数据缓存失败: {e}"))?;
-        if self.cache_path.exists() {
-            let _ = std::fs::remove_file(&self.cache_path);
-        }
-        std::fs::rename(&tmp_path, &self.cache_path)
-            .map_err(|e| format!("替换模型元数据缓存失败: {e}"))?;
+        crate::storage::atomic_write_file(&self.cache_path, json.as_bytes())
+            .map_err(|e| format!("写入模型元数据缓存失败: {e}"))?;
         self.cache = next;
         Ok(())
     }

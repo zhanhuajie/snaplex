@@ -2,7 +2,11 @@
 //! Used by `NativeOverlay`, `NativeActionBar`, and `NativeToast` to draw crisp,
 //! rounded-cap monochrome icons instead of aliased 1-bit GDI line primitives.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UiIcon {
     Copy,
     Globe,
@@ -250,8 +254,30 @@ pub fn rasterize_icon_alpha(icon: UiIcon, size_px: u32) -> Vec<u8> {
     out
 }
 
+type IconAlphaCache = HashMap<(UiIcon, u32), Arc<Vec<u8>>>;
+
+fn cached_icon_alpha(icon: UiIcon, size_px: u32) -> Arc<Vec<u8>> {
+    static CACHE: OnceLock<Mutex<IconAlphaCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().get(&(icon, size_px)).cloned() {
+        return hit;
+    }
+    let rendered = Arc::new(rasterize_icon_alpha(icon, size_px));
+    let mut guard = cache.lock();
+    if guard.len() >= 128 {
+        guard.clear();
+    }
+    guard
+        .entry((icon, size_px))
+        .or_insert_with(|| rendered.clone())
+        .clone()
+}
+
 /// Draw `icon` centered at `(cx, cy)` onto `hdc` with true per-pixel alpha blending
 /// via `GdiAlphaBlend` (`AC_SRC_ALPHA`).
+///
+/// # Safety
+/// `hdc` must be a valid Win32 GDI device context handle for the duration of the call.
 #[cfg(windows)]
 pub unsafe fn draw_ui_icon(
     hdc: windows::Win32::Graphics::Gdi::HDC,
@@ -270,7 +296,7 @@ pub unsafe fn draw_ui_icon(
     };
 
     let sz = size_px.max(8) as u32;
-    let alpha_mask = rasterize_icon_alpha(icon, sz);
+    let alpha_mask = cached_icon_alpha(icon, sz);
 
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {

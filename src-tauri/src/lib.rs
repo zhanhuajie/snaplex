@@ -663,8 +663,18 @@ pub fn run() {
             // 6. Register configured global shortcuts asynchronously after event loop starts
             let app_for_hk = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                let conflicts = register_configured_hotkeys(&app_for_hk);
-                *app_for_hk.state::<AppState>().hotkey_conflicts.lock() = conflicts.clone();
+                let app_blocking = app_for_hk.clone();
+                let Ok(conflicts) = tokio::task::spawn_blocking(move || {
+                    let st = app_blocking.state::<AppState>();
+                    let _save_guard = st.config_save_lock.lock();
+                    let conflicts = register_configured_hotkeys(&app_blocking);
+                    *st.hotkey_conflicts.lock() = conflicts.clone();
+                    conflicts
+                })
+                .await
+                else {
+                    return;
+                };
                 let _ = app_for_hk.emit("hotkey-conflicts-updated", &conflicts);
                 if !conflicts.is_empty() {
                     let msg = conflicts
@@ -928,6 +938,7 @@ mod tests {
             turns: vec![snaplex_core::ai::AskAiTurn {
                 role: "user".into(),
                 content: "explain".into(),
+                images: Vec::new(),
                 sources: Vec::new(),
             }],
             pinned: false,
@@ -966,6 +977,7 @@ mod tests {
             turns: vec![snaplex_core::ai::AskAiTurn {
                 role: "user".into(),
                 content: "question A".into(),
+                images: Vec::new(),
                 sources: Vec::new(),
             }],
             pinned: true,
@@ -980,6 +992,7 @@ mod tests {
             turns: vec![snaplex_core::ai::AskAiTurn {
                 role: "user".into(),
                 content: "question B".into(),
+                images: Vec::new(),
                 sources: Vec::new(),
             }],
             pinned: false,
@@ -1010,6 +1023,7 @@ mod tests {
         stale_a.turns.push(snaplex_core::ai::AskAiTurn {
             role: "assistant".into(),
             content: "partial reply\n\n*(已中断)*".into(),
+            images: Vec::new(),
             sources: Vec::new(),
         });
         state.save_ask_ai_session_state(stale_a);
@@ -1077,6 +1091,7 @@ mod tests {
         with_turn.turns.push(snaplex_core::ai::AskAiTurn {
             role: "user".into(),
             content: "first question".into(),
+            images: Vec::new(),
             sources: Vec::new(),
         });
         st.save_ask_ai_session_state(with_turn.clone());
@@ -1093,6 +1108,7 @@ mod tests {
         second_turn.turns.push(snaplex_core::ai::AskAiTurn {
             role: "user".into(),
             content: "second question".into(),
+            images: Vec::new(),
             sources: Vec::new(),
         });
         st.save_ask_ai_session_state(second_turn.clone());
@@ -1167,6 +1183,7 @@ mod tests {
         s2.turns.push(snaplex_core::ai::AskAiTurn {
             role: "user".into(),
             content: "explain this".into(),
+            images: Vec::new(),
             sources: Vec::new(),
         });
         state.save_ask_ai_session_state(s2.clone());
@@ -1212,6 +1229,7 @@ mod tests {
         s1.turns.push(snaplex_core::ai::AskAiTurn {
             role: "user".into(),
             content: "什么是 Rust 的所有权".into(),
+            images: Vec::new(),
             sources: Vec::new(),
         });
         state.save_ask_ai_session_state(s1.clone());
@@ -1231,6 +1249,7 @@ mod tests {
         stale_s1.turns.push(snaplex_core::ai::AskAiTurn {
             role: "assistant".into(),
             content: "所有权是 Rust 管理内存的核心机制。".into(),
+            images: Vec::new(),
             sources: Vec::new(),
         });
         state.save_ask_ai_session_state(stale_s1);
@@ -1248,6 +1267,7 @@ mod tests {
         s2.turns.push(snaplex_core::ai::AskAiTurn {
             role: "user".into(),
             content: "解释异步 runtime".into(),
+            images: Vec::new(),
             sources: Vec::new(),
         });
         state.save_ask_ai_session_state(s2.clone());
@@ -1279,6 +1299,835 @@ mod tests {
         assert!(!state.set_ask_ai_session_title("non-existent-id", "无效标题".into()));
 
         state.shutdown();
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn concurrent_ask_ai_persistence_and_switching_never_corrupts_or_deadlocks() {
+        let data_dir =
+            std::env::temp_dir().join(format!("snaplex_conc_test_{}", uuid::Uuid::new_v4()));
+        let frames = Arc::new(FrameStore::new(2));
+        let ocr_worker = Arc::new(OcrWorkerClient::new(
+            PathBuf::from("cmd.exe"),
+            vec!["/C".into(), "exit".into()],
+            Duration::from_secs(60),
+        ));
+        let watchdog_stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let state = Arc::new(AppState::with_data_dir(
+            data_dir.clone(),
+            frames,
+            ocr_worker,
+            PathBuf::from("models/ppocrv5"),
+            watchdog_stop,
+        ));
+
+        let mut s1 = state.create_new_ask_ai_session_state(false);
+        s1.turns.push(snaplex_core::ai::AskAiTurn {
+            role: "user".into(),
+            content: "Question 1".into(),
+            images: Vec::new(),
+            sources: Vec::new(),
+        });
+        state.save_ask_ai_session_state(s1.clone());
+
+        let mut s2 = state.create_new_ask_ai_session_state(false);
+        s2.turns.push(snaplex_core::ai::AskAiTurn {
+            role: "user".into(),
+            content: "Question 2".into(),
+            images: Vec::new(),
+            sources: Vec::new(),
+        });
+        state.save_ask_ai_session_state(s2.clone());
+
+        let mut handles = Vec::new();
+        for t in 0..4 {
+            let st = state.clone();
+            let id1 = s1.session_id.clone();
+            let id2 = s2.session_id.clone();
+            let mut copy1 = s1.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..20 {
+                    if t % 2 == 0 {
+                        let _ = st.switch_ask_ai_session_state(
+                            if i % 2 == 0 { &id1 } else { &id2 },
+                            false,
+                        );
+                    } else {
+                        copy1.title = Some(format!("Title {t}-{i}"));
+                        st.save_ask_ai_session_state(copy1.clone());
+                        let _ = st.set_ask_ai_session_title(&id2, format!("Hist {t}-{i}"));
+                    }
+                    let _ = st.has_any_usable_provider();
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("worker thread completed without panic or deadlock");
+        }
+
+        let raw = std::fs::read_to_string(data_dir.join("ask_ai_sessions.json"))
+            .expect("sessions file exists");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&raw).expect("sessions json must remain valid after concurrent writes");
+        assert!(parsed.is_object());
+
+        state.shutdown();
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn concurrent_ask_ai_switches_never_lose_sessions() {
+        let data_dir =
+            std::env::temp_dir().join(format!("snaplex_switch_test_{}", uuid::Uuid::new_v4()));
+        let frames = Arc::new(FrameStore::new(2));
+        let ocr_worker = Arc::new(OcrWorkerClient::new(
+            PathBuf::from("cmd.exe"),
+            vec!["/C".into(), "exit".into()],
+            Duration::from_secs(60),
+        ));
+        let watchdog_stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let state = Arc::new(AppState::with_data_dir(
+            data_dir.clone(),
+            frames,
+            ocr_worker,
+            PathBuf::from("models/ppocrv5"),
+            watchdog_stop,
+        ));
+
+        let mut ids = Vec::new();
+        for idx in 0..3 {
+            let mut s = state.create_new_ask_ai_session_state(false);
+            s.turns.push(snaplex_core::ai::AskAiTurn {
+                role: "user".into(),
+                content: format!("Session {idx} question"),
+                images: Vec::new(),
+                sources: Vec::new(),
+            });
+            state.save_ask_ai_session_state(s.clone());
+            ids.push(s.session_id);
+        }
+
+        let mut handles = Vec::new();
+        for t in 0..6 {
+            let st = state.clone();
+            let ids_clone = ids.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..30 {
+                    let target = &ids_clone[(t + i) % ids_clone.len()];
+                    let switched = st.switch_ask_ai_session_state(target, false);
+                    assert!(
+                        switched.is_ok(),
+                        "atomic switch must never lose session {target}: {switched:?}"
+                    );
+                    let titled = st.set_ask_ai_session_title(
+                        &ids_clone[(t + i + 1) % ids_clone.len()],
+                        format!("T-{t}-{i}"),
+                    );
+                    assert!(
+                        titled,
+                        "atomic title update must never miss an existing session during switches"
+                    );
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("thread finished cleanly");
+        }
+
+        let all = state.get_all_ask_ai_sessions();
+        assert_eq!(
+            all.len(),
+            3,
+            "all 3 non-empty sessions must survive concurrent switching"
+        );
+        for id in &ids {
+            assert!(
+                all.iter().any(|s| &s.session_id == id),
+                "missing session {id} after concurrent switches"
+            );
+        }
+
+        state.shutdown();
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn prepare_result_card_cancels_stale_stream_without_cancelling_new_vlm_ocr_stream() {
+        let data_dir =
+            std::env::temp_dir().join(format!("snaplex_vlm_ocr_test_{}", uuid::Uuid::new_v4()));
+        let frames = Arc::new(FrameStore::new(2));
+        let ocr_worker = Arc::new(OcrWorkerClient::new(
+            PathBuf::from("cmd.exe"),
+            vec!["/C".into(), "exit".into()],
+            Duration::from_secs(60),
+        ));
+        let watchdog_stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let state = AppState::with_data_dir(
+            data_dir.clone(),
+            frames,
+            ocr_worker,
+            PathBuf::from("models/ppocrv5"),
+            watchdog_stop,
+        );
+
+        let stale_card_tok = state.register_stream("stale-card-stream", state::StreamScope::ResultCard);
+        let ask_ai_tok = state.register_stream("active-ask-ai", state::StreamScope::AskAi);
+
+        let placeholder = ResultCardInitPayload {
+            task_id: "placeholder-1".into(),
+            kind: ResultCardKind::ScreenshotOcrRecognizing,
+            payload: None,
+            image_data_url: None,
+            target_lang: "简体中文".into(),
+            requested_mode: IntensiveMode::Auto,
+            status_message: Some("正在识别截图文字...".into()),
+        };
+        state.prepare_result_card_task(&placeholder);
+
+        assert!(stale_card_tok.is_cancelled(), "stale ResultCard stream must be cancelled");
+        assert!(!ask_ai_tok.is_cancelled(), "AskAi stream must not be affected");
+
+        // Now register the new VLM OCR stream after prepare_result_card_task
+        let new_vlm_tok = state.register_stream("vlm-ocr-frame1", state::StreamScope::ResultCard);
+        assert!(
+            !new_vlm_tok.is_cancelled(),
+            "newly registered VLM OCR stream must remain active"
+        );
+        assert_eq!(
+            state
+                .pending_card_task
+                .lock()
+                .as_ref()
+                .map(|t| t.task_id.as_str()),
+            Some("placeholder-1")
+        );
+
+        state.shutdown();
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn open_external_url_validation_rejects_control_chars_and_bad_schemes() {
+        assert!(commands::validate_external_url("https://example.com/docs?q=1").is_ok());
+        assert!(commands::validate_external_url("http://example.org/").is_ok());
+        assert!(commands::validate_external_url("mailto:hello@example.com").is_ok());
+        assert!(commands::validate_external_url("file:///C:/Windows/win.ini").is_err());
+        assert!(commands::validate_external_url("javascript:alert(1)").is_err());
+        assert!(commands::validate_external_url("https://example.com/\0bad").is_err());
+        assert!(commands::validate_external_url("https://example.com/\r\nbad").is_err());
+        assert!(commands::validate_external_url("https://").is_err());
+    }
+
+    #[test]
+    fn read_log_tail_handles_large_files_and_utf8_boundaries() {
+        let dir = std::env::temp_dir().join(format!("snaplex_log_tail_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("snaplex.log");
+
+        let mut content = String::new();
+        for i in 0..10_000 {
+            content.push_str(&format!("2026-01-01 INFO 日志条目 number={i} 中文测试\n"));
+        }
+        assert!(content.len() > 300 * 1024);
+        std::fs::write(&log_path, &content).unwrap();
+
+        let tail = commands::read_log_tail(&log_path, 25).expect("tail read");
+        let lines: Vec<&str> = tail.lines().collect();
+        assert_eq!(lines.len(), 25);
+        assert!(lines.last().unwrap().contains("number=9999"));
+        assert!(lines.first().unwrap().contains("number=9975"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ask_ai_session_image_offload_hydration_migration_and_orphan_cleanup() {
+        use base64::Engine as _;
+
+        let data_dir =
+            std::env::temp_dir().join(format!("snaplex_img_offload_{}", uuid::Uuid::new_v4()));
+        let make_state = || {
+            AppState::with_data_dir(
+                data_dir.clone(),
+                Arc::new(FrameStore::new(1)),
+                Arc::new(OcrWorkerClient::new(
+                    PathBuf::from("cmd.exe"),
+                    vec!["/C".into(), "exit".into()],
+                    Duration::from_secs(60),
+                )),
+                PathBuf::from("models/ppocrv5"),
+                Arc::new((Mutex::new(false), Condvar::new())),
+            )
+        };
+
+        let png_bytes_a = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+        let img_a = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&png_bytes_a)
+        );
+        let png_bytes_b = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 9, 8, 7, 6];
+        let img_b = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&png_bytes_b)
+        );
+
+        let list_session_images = || -> Vec<String> {
+            let dir = data_dir.join("session_images");
+            let Ok(rd) = std::fs::read_dir(dir) else {
+                return Vec::new();
+            };
+            let mut names: Vec<String> = rd
+                .flatten()
+                .filter(|e| e.path().is_file())
+                .filter_map(|e| e.file_name().into_string().ok())
+                .collect();
+            names.sort();
+            names
+        };
+
+        // 1. Offload image on start_image_ask_ai_session and verify JSON has no inline base64
+        let st = make_state();
+        let mut s1 = st.start_image_ask_ai_session(img_a.clone(), "屏幕截图".into(), false);
+        s1.turns.push(snaplex_core::ai::AskAiTurn {
+            role: "user".into(),
+            content: "分析这张截图里的报错信息".into(),
+            images: Vec::new(),
+            sources: Vec::new(),
+        });
+        st.save_ask_ai_session_state(s1.clone());
+
+        let json_raw = std::fs::read_to_string(data_dir.join("ask_ai_sessions.json")).unwrap();
+        assert!(
+            !json_raw.contains("data:image/png;base64,"),
+            "ask_ai_sessions.json must not inline base64 image data: {json_raw}"
+        );
+        assert!(json_raw.contains("\"imageFile\""));
+        let imgs = list_session_images();
+        assert_eq!(imgs.len(), 1);
+        assert!(imgs[0].ends_with(".png"));
+
+        // 2. Archive s1 by starting s2 with img_b; archived s1 image is evicted from RAM but preserved on disk
+        let mut s2 = st.start_image_ask_ai_session(img_b.clone(), "屏幕截图".into(), false);
+        s2.turns.push(snaplex_core::ai::AskAiTurn {
+            role: "user".into(),
+            content: "翻译图中的英文段落".into(),
+            images: Vec::new(),
+            sources: Vec::new(),
+        });
+        s2.turns.push(snaplex_core::ai::AskAiTurn {
+            role: "assistant".into(),
+            content: "这是非常长的 Markdown 回复内容...".repeat(200),
+            images: Vec::new(),
+            sources: Vec::new(),
+        });
+        st.save_ask_ai_session_state(s2.clone());
+        assert_eq!(list_session_images().len(), 2);
+        assert!(
+            st.ask_ai_history.lock()[0].image_data_url.is_none(),
+            "archived history entry should evict in-memory base64 blob after offload"
+        );
+
+        // 3. Lightweight history summaries expose title/preview/turnCount/hasImage without heavy blobs
+        let summaries = st.get_ask_ai_history_summaries();
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0].session_id, s2.session_id);
+        assert_eq!(summaries[0].turn_count, 2);
+        assert!(summaries[0].has_image);
+        assert_eq!(summaries[0].source_app.as_deref(), Some("屏幕截图"));
+        assert_eq!(summaries[0].preview, "翻译图中的英文段落");
+        assert_eq!(summaries[1].session_id, s1.session_id);
+        assert_eq!(summaries[1].turn_count, 1);
+        assert!(summaries[1].has_image);
+        let summary_json = serde_json::to_string(&summaries).unwrap();
+        assert!(!summary_json.contains("data:image/"));
+        assert!(!summary_json.contains("这是非常长的 Markdown"));
+
+        // 4. Reload from disk and verify active hydration + lazy switch hydration
+        st.shutdown();
+        drop(st);
+        let reloaded = make_state();
+        let active_reloaded = reloaded
+            .get_session_by_id_or_active(None)
+            .expect("active session restored");
+        assert_eq!(active_reloaded.session_id, s2.session_id);
+        assert_eq!(active_reloaded.image_data_url.as_deref(), Some(img_b.as_str()));
+
+        let switched = reloaded
+            .switch_ask_ai_session_state(&s1.session_id, false)
+            .expect("switch to s1");
+        assert_eq!(switched.image_data_url.as_deref(), Some(img_a.as_str()));
+
+        // 5. Deleting s1 promotes s2 (hydrating img_b) and cleans up orphaned img_a file
+        let after_del = reloaded.delete_ask_ai_session_state(&s1.session_id, false);
+        assert_eq!(after_del.session_id, s2.session_id);
+        assert_eq!(after_del.image_data_url.as_deref(), Some(img_b.as_str()));
+        assert_eq!(
+            list_session_images().len(),
+            1,
+            "deleted session image must be cleaned up"
+        );
+
+        // 6. Removing image from active session cleans up its image file too
+        let mut s2_no_img = after_del.clone();
+        s2_no_img.image_data_url = None;
+        reloaded.save_ask_ai_session_state(s2_no_img);
+        assert!(
+            list_session_images().is_empty(),
+            "removed image must be cleaned up from session_images"
+        );
+
+        // 7. Eviction past MAX_ASK_AI_HISTORY (50) cleans up evicted session's image file
+        let mut evicted_sess = reloaded.start_image_ask_ai_session(img_a.clone(), "屏幕截图".into(), false);
+        evicted_sess.turns.push(snaplex_core::ai::AskAiTurn {
+            role: "user".into(),
+            content: "will be evicted".into(),
+            images: Vec::new(),
+            sources: Vec::new(),
+        });
+        reloaded.save_ask_ai_session_state(evicted_sess);
+        assert_eq!(list_session_images().len(), 1);
+        for i in 0..51 {
+            let mut filler = reloaded.create_new_ask_ai_session_state(false);
+            filler.turns.push(snaplex_core::ai::AskAiTurn {
+                role: "user".into(),
+                content: format!("filler turn {i}"),
+                images: Vec::new(),
+                sources: Vec::new(),
+            });
+            reloaded.save_ask_ai_session_state(filler);
+        }
+        assert!(
+            list_session_images().is_empty(),
+            "evicted session image beyond MAX_ASK_AI_HISTORY must be cleaned up"
+        );
+
+        reloaded.shutdown();
+        drop(reloaded);
+
+        // 8. Backward-compatible migration of legacy inline `ask_ai_sessions.json`
+        let legacy_json = serde_json::json!({
+            "active": {
+                "sessionId": "legacy-active",
+                "imageDataUrl": img_a,
+                "sourceApp": "屏幕截图",
+                "turns": [{ "role": "user", "content": "legacy active q" }],
+                "pinned": false,
+                "updatedAt": 1700000002
+            },
+            "history": [{
+                "sessionId": "legacy-hist",
+                "imageDataUrl": img_b,
+                "sourceApp": "屏幕截图",
+                "turns": [{ "role": "user", "content": "legacy hist q" }],
+                "pinned": false,
+                "updatedAt": 1700000001
+            }]
+        });
+        std::fs::write(
+            data_dir.join("ask_ai_sessions.json"),
+            serde_json::to_string_pretty(&legacy_json).unwrap(),
+        )
+        .unwrap();
+
+        let migrated = make_state();
+        let migrated_raw =
+            std::fs::read_to_string(data_dir.join("ask_ai_sessions.json")).unwrap();
+        assert!(
+            !migrated_raw.contains("data:image/png;base64,"),
+            "legacy inline imageDataUrl must be migrated out of ask_ai_sessions.json on load"
+        );
+        assert_eq!(list_session_images().len(), 2);
+
+        let mig_active = migrated.get_session_by_id_or_active(None).unwrap();
+        assert_eq!(mig_active.session_id, "legacy-active");
+        assert_eq!(mig_active.image_data_url.as_deref(), Some(img_a.as_str()));
+
+        let mig_hist = migrated
+            .switch_ask_ai_session_state("legacy-hist", false)
+            .expect("switch to migrated history session");
+        assert_eq!(mig_hist.image_data_url.as_deref(), Some(img_b.as_str()));
+
+        migrated.shutdown();
+        drop(migrated);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn concurrent_image_session_switches_replacements_and_gc_never_lose_images() {
+        use base64::Engine as _;
+
+        let data_dir =
+            std::env::temp_dir().join(format!("snaplex_img_race_{}", uuid::Uuid::new_v4()));
+        let state = Arc::new(AppState::with_data_dir(
+            data_dir.clone(),
+            Arc::new(FrameStore::new(1)),
+            Arc::new(OcrWorkerClient::new(
+                PathBuf::from("cmd.exe"),
+                vec!["/C".into(), "exit".into()],
+                Duration::from_secs(60),
+            )),
+            PathBuf::from("models/ppocrv5"),
+            Arc::new((Mutex::new(false), Condvar::new())),
+        ));
+
+        let make_png = |tag: u8| -> String {
+            let bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, tag, tag ^ 0x55];
+            format!(
+                "data:image/png;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(&bytes)
+            )
+        };
+        let img1 = make_png(1);
+        let img2 = make_png(2);
+        let img3 = make_png(3);
+
+        // 1. Replacing an existing session's image then archiving must never revert to the old image
+        let mut s_rep = state.start_image_ask_ai_session(img1.clone(), "屏幕截图".into(), false);
+        s_rep.turns.push(snaplex_core::ai::AskAiTurn {
+            role: "user".into(),
+            content: "first image".into(),
+            images: Vec::new(),
+            sources: Vec::new(),
+        });
+        state.save_ask_ai_session_state(s_rep.clone());
+        s_rep.image_data_url = Some(img2.clone());
+        state.save_ask_ai_session_state(s_rep.clone());
+
+        let mut s_other = state.start_image_ask_ai_session(img3.clone(), "屏幕截图".into(), false);
+        s_other.turns.push(snaplex_core::ai::AskAiTurn {
+            role: "user".into(),
+            content: "other image".into(),
+            images: Vec::new(),
+            sources: Vec::new(),
+        });
+        state.save_ask_ai_session_state(s_other.clone());
+
+        let switched_back = state
+            .switch_ask_ai_session_state(&s_rep.session_id, false)
+            .expect("switch back to replaced-image session");
+        assert_eq!(
+            switched_back.image_data_url.as_deref(),
+            Some(img2.as_str()),
+            "replaced image img2 must survive archiving and re-hydration without reverting to img1"
+        );
+
+        // 2. Concurrent switches + saves + persists across threads must NEVER drop a live session's image
+        let mut handles = Vec::new();
+        for t in 0..6 {
+            let st = state.clone();
+            let id_a = s_rep.session_id.clone();
+            let id_b = s_other.session_id.clone();
+            let expected_a = img2.clone();
+            let expected_b = img3.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..25 {
+                    let (target_id, expected_img) = if (t + i) % 2 == 0 {
+                        (&id_a, &expected_a)
+                    } else {
+                        (&id_b, &expected_b)
+                    };
+                    let switched = st
+                        .switch_ask_ai_session_state(target_id, false)
+                        .expect("concurrent switch must succeed");
+                    assert_eq!(
+                        switched.image_data_url.as_deref(),
+                        Some(expected_img.as_str()),
+                        "concurrent switch must never lose hydrated image for {target_id}"
+                    );
+                    if i % 3 == 0 {
+                        st.persist_ask_ai_sessions();
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("stress worker finished cleanly");
+        }
+
+        // Verify both sessions still hydrate their exact expected images and no orphaned img1 file exists
+        let final_a = state
+            .get_session_by_id_or_active(Some(&s_rep.session_id))
+            .expect("s_rep exists");
+        let final_b = state
+            .get_session_by_id_or_active(Some(&s_other.session_id))
+            .expect("s_other exists");
+        assert_eq!(final_a.image_data_url.as_deref(), Some(img2.as_str()));
+        assert_eq!(final_b.image_data_url.as_deref(), Some(img3.as_str()));
+
+        let img_files: Vec<String> = std::fs::read_dir(data_dir.join("session_images"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().is_file())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        assert_eq!(
+            img_files.len(),
+            2,
+            "only img2 and img3 should remain on disk; old img1 must be GC'd, got: {img_files:?}"
+        );
+
+        state.shutdown();
+        drop(state);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn ask_ai_turn_images_offload_hydrate_preserve_image_only_and_gc() {
+        use base64::Engine;
+        let data_dir =
+            std::env::temp_dir().join(format!("snaplex_turn_img_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let make_state = || {
+            let frames = Arc::new(FrameStore::new(4));
+            let ocr_worker = Arc::new(OcrWorkerClient::new(
+                PathBuf::from("nonexistent-worker.exe"),
+                Vec::new(),
+                Duration::from_secs(30),
+            ));
+            let wd_stop = Arc::new((Mutex::new(false), Condvar::new()));
+            AppState::with_data_dir(
+                data_dir.clone(),
+                frames,
+                ocr_worker,
+                PathBuf::from("models/ppocrv5"),
+                wd_stop,
+            )
+        };
+        let make_png = |tag: u8| -> String {
+            let bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, tag, tag ^ 0xAA];
+            format!(
+                "data:image/png;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(&bytes)
+            )
+        };
+        let list_images = || -> Vec<String> {
+            let Ok(rd) = std::fs::read_dir(data_dir.join("session_images")) else {
+                return Vec::new();
+            };
+            rd.flatten()
+                .filter(|e| e.path().is_file())
+                .filter_map(|e| e.file_name().into_string().ok())
+                .collect()
+        };
+
+        let img_a = make_png(11);
+        let img_b = make_png(22);
+        let img_c = make_png(33);
+
+        // 1. Save an image-only first user turn + follow-up turn with a pasted image
+        let state = make_state();
+        let mut s_img = state.create_new_ask_ai_session_state(false);
+        s_img.turns.push(snaplex_core::ai::AskAiTurn {
+            role: "user".into(),
+            content: "".into(),
+            images: vec![img_a.clone(), img_b.clone()],
+            sources: Vec::new(),
+        });
+        s_img.turns.push(snaplex_core::ai::AskAiTurn {
+            role: "assistant".into(),
+            content: "分析完成。".into(),
+            images: Vec::new(),
+            sources: Vec::new(),
+        });
+        s_img.turns.push(snaplex_core::ai::AskAiTurn {
+            role: "user".into(),
+            content: "再看这一张".into(),
+            images: vec![img_c.clone()],
+            sources: Vec::new(),
+        });
+        state.save_ask_ai_session_state(s_img.clone());
+
+        let json_raw = std::fs::read_to_string(data_dir.join("ask_ai_sessions.json")).unwrap();
+        assert!(
+            !json_raw.contains("data:image/"),
+            "ask_ai_sessions.json must offload turn images instead of inlining base64: {json_raw}"
+        );
+        assert!(json_raw.contains("\"imageFiles\""));
+        assert_eq!(list_images().len(), 3);
+
+        // 2. Archive the session; verify RAM eviction & that image-only session stays alive in summaries
+        let mut s_text = state.create_new_ask_ai_session_state(false);
+        s_text.turns.push(snaplex_core::ai::AskAiTurn {
+            role: "user".into(),
+            content: "普通文本会话".into(),
+            images: Vec::new(),
+            sources: Vec::new(),
+        });
+        state.save_ask_ai_session_state(s_text.clone());
+
+        {
+            let hist = state.ask_ai_history.lock();
+            assert_eq!(hist.len(), 1);
+            assert!(
+                hist[0].turns.iter().all(|t| t.images.is_empty()),
+                "archived turn images should be evicted from RAM after offload"
+            );
+        }
+
+        // Extra persist must NOT drop the archived session or GC its images
+        state.persist_ask_ai_sessions();
+        assert_eq!(list_images().len(), 3);
+        let summaries = state.get_ask_ai_history_summaries();
+        assert_eq!(summaries.len(), 2);
+        let img_summary = summaries
+            .iter()
+            .find(|s| s.session_id == s_img.session_id)
+            .expect("archived turn-image session preserved");
+        assert!(img_summary.has_image);
+        assert_eq!(img_summary.turn_count, 3);
+
+        // 3. Reload from disk, switch back to s_img, verify all 3 turn images hydrate intact
+        state.shutdown();
+        drop(state);
+        let reloaded = make_state();
+        let hydrated = reloaded
+            .switch_ask_ai_session_state(&s_img.session_id, false)
+            .expect("switch back to reloaded turn-image session");
+        assert_eq!(hydrated.turns.len(), 3);
+        assert_eq!(hydrated.turns[0].images, vec![img_a.clone(), img_b.clone()]);
+        assert_eq!(hydrated.turns[2].images, vec![img_c.clone()]);
+
+        // 4. Delete session and verify all 3 image files are GC'd
+        reloaded.delete_ask_ai_session_state(&s_img.session_id, false);
+        assert!(
+            list_images().is_empty(),
+            "all turn image blobs must be cleaned up on session delete"
+        );
+
+        // 5. Image-only session with ONLY an image-only user turn (no assistant reply) survives archive & reload
+        let mut s_only = reloaded.create_new_ask_ai_session_state(false);
+        s_only.turns.push(snaplex_core::ai::AskAiTurn {
+            role: "user".into(),
+            content: "   ".into(),
+            images: vec![img_a.clone()],
+            sources: Vec::new(),
+        });
+        reloaded.save_ask_ai_session_state(s_only.clone());
+        let mut s_next = reloaded.create_new_ask_ai_session_state(false);
+        s_next.turns.push(snaplex_core::ai::AskAiTurn {
+            role: "user".into(),
+            content: "next".into(),
+            images: Vec::new(),
+            sources: Vec::new(),
+        });
+        reloaded.save_ask_ai_session_state(s_next);
+        reloaded.persist_ask_ai_sessions();
+        let sums2 = reloaded.get_ask_ai_history_summaries();
+        let only_sum = sums2
+            .iter()
+            .find(|s| s.session_id == s_only.session_id)
+            .expect("image-only single-turn session must not be dropped after RAM eviction");
+        assert!(only_sum.has_image);
+        assert_eq!(only_sum.preview, "截图提问");
+
+        reloaded.shutdown();
+        drop(reloaded);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn deleted_ask_ai_session_cannot_be_resurrected_by_stale_save_and_clears_quick_ref() {
+        let data_dir =
+            std::env::temp_dir().join(format!("snaplex_tombstone_test_{}", uuid::Uuid::new_v4()));
+        let state = AppState::with_data_dir(
+            data_dir.clone(),
+            Arc::new(FrameStore::new(1)),
+            Arc::new(OcrWorkerClient::new(
+                PathBuf::from("cmd.exe"),
+                vec!["/C".into(), "exit".into()],
+                Duration::from_secs(60),
+            )),
+            PathBuf::from("models/ppocrv5"),
+            Arc::new((Mutex::new(false), Condvar::new())),
+        );
+
+        let mut s1 = state.start_selection_ask_ai_session(
+            snaplex_core::models::TextPayload {
+                text: "selected".into(),
+                surrounding_sentence: None,
+                source_app: "Code.exe".into(),
+                source_type: snaplex_core::models::SourceType::Selection,
+            },
+            false,
+        );
+        s1.turns.push(snaplex_core::ai::AskAiTurn {
+            role: "user".into(),
+            content: "Explain this".into(),
+            images: Vec::new(),
+            sources: Vec::new(),
+        });
+        state.save_ask_ai_session_state(s1.clone());
+        assert_eq!(
+            state.quick_ask_ai_session_id.lock().as_deref(),
+            Some(s1.session_id.as_str())
+        );
+
+        // Register active QuickAskAi + background title-gen streams for s1 before deleting it;
+        // deleting s1 must cancel both and clear quick_ask_ai_session_id.
+        let quick_tok = state.register_stream("quick-req-s1", state::StreamScope::QuickAskAi);
+        let title_tok =
+            state.register_stream(&format!("title-gen-{}", s1.session_id), state::StreamScope::Background);
+
+        // Delete s1, then replay a stale late save for s1 (e.g. from debounced timer or quick window)
+        let after = state.delete_ask_ai_session_state(&s1.session_id, false);
+        assert_ne!(after.session_id, s1.session_id);
+        assert!(
+            state.quick_ask_ai_session_id.lock().is_none(),
+            "deleting quick session must clear quick_ask_ai_session_id"
+        );
+        assert!(
+            quick_tok.is_cancelled(),
+            "deleting active quick session must cancel QuickAskAi stream"
+        );
+        assert!(
+            title_tok.is_cancelled(),
+            "deleting session must cancel its in-flight title-gen stream"
+        );
+
+        let mut stale_save = s1.clone();
+        stale_save.turns.push(snaplex_core::ai::AskAiTurn {
+            role: "assistant".into(),
+            content: "late reply".into(),
+            images: Vec::new(),
+            sources: Vec::new(),
+        });
+        state.save_ask_ai_session_state(stale_save);
+
+        assert!(
+            state
+                .get_all_ask_ai_sessions()
+                .iter()
+                .all(|s| s.session_id != s1.session_id),
+            "late save must never resurrect a deleted session"
+        );
+
+        // Verify finish_stream_with_id from a superseded older stream never evicts a newer stream
+        let (old_id, old_tok) = state.register_stream_with_id("reused-req", state::StreamScope::AskAi);
+        let (new_id, new_tok) = state.register_stream_with_id("reused-req", state::StreamScope::AskAi);
+        assert!(old_tok.is_cancelled(), "superseded stream must be cancelled");
+        assert!(!new_tok.is_cancelled());
+        state.finish_stream_with_id("reused-req", old_id);
+        assert!(
+            state.cancel_stream("reused-req"),
+            "finishing stale stream_id must not evict replacement stream"
+        );
+        assert!(new_tok.is_cancelled());
+        state.finish_stream_with_id("reused-req", new_id);
+
+        // Also verify StreamScope::Background survives AskAi cancel but cancels on shutdown
+        let bg_tok = state.register_stream("title-gen-s1", state::StreamScope::Background);
+        state.cancel_streams_in_scope(state::StreamScope::AskAi);
+        assert!(!bg_tok.is_cancelled());
+        state.shutdown();
+        assert!(bg_tok.is_cancelled());
+
         drop(state);
         let _ = std::fs::remove_dir_all(&data_dir);
     }

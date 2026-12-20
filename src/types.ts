@@ -322,6 +322,7 @@ export type AiStreamEvent =
 export interface AskAiTurn {
   role: "user" | "assistant";
   content: string;
+  images?: string[];
   sources?: WebSearchSource[];
 }
 
@@ -333,6 +334,16 @@ export interface AskAiSessionState {
   title?: string;
   turns: AskAiTurn[];
   pinned: boolean;
+  updatedAt?: number;
+}
+
+export interface AskAiSessionSummary {
+  sessionId: string;
+  title?: string;
+  preview: string;
+  sourceApp?: string;
+  turnCount: number;
+  hasImage: boolean;
   updatedAt?: number;
 }
 

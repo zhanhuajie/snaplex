@@ -1,16 +1,16 @@
 use crate::state::{
     close_overlay_and_resume, dismiss_result_card_if_matching, emit_toast, open_ask_ai_window,
     open_or_focus_settings_window, open_quick_ask_ai_window, open_quick_ask_ai_window_with_image,
-    open_result_card_window, promote_quick_ask_to_formal_window, reveal_overlay_impl,
-    start_screenshot_overlay_impl, sync_all_themes, sync_tray_menu_labels,
-    transition_result_card_task, AiStreamEvent, AppState, AskAiSessionState,
+    open_result_card_window, present_result_card_window, promote_quick_ask_to_formal_window,
+    reveal_overlay_impl, start_screenshot_overlay_impl, sync_all_themes, sync_tray_menu_labels,
+    transition_result_card_task, AiStreamEvent, AppState, AskAiSessionState, AskAiSessionSummary,
     AskAiTitleUpdatedPayload, FeatureSlot, HotkeyConflict, ResultCardInitPayload, ResultCardKind,
     SaveConfigResult, StreamScope,
 };
 use snaplex_core::ai::{
-    build_ask_ai_messages_with_media, build_intensive_messages, build_quick_translate_messages,
-    build_session_title_messages, build_vlm_ocr_messages, build_vlm_translate_messages,
-    builtin_provider_presets, deepseek_native_search_tools, dsml_prefix_guard_len,
+    build_ask_ai_messages_with_attachments, build_intensive_messages,
+    build_quick_translate_messages, build_session_title_messages, build_vlm_ocr_messages,
+    build_vlm_translate_messages, builtin_provider_presets, deepseek_native_search_tools, dsml_prefix_guard_len,
     encode_bgra_for_vlm, encode_bgra_to_png_bytes, execute_read_url, execute_web_search,
     fetch_provider_models as core_fetch_provider_models, find_dsml_start,
     format_fetch_result_for_tool, format_search_results_for_tool, is_deepseek_official_url,
@@ -18,9 +18,9 @@ use snaplex_core::ai::{
     open_url_in_default_browser, openai_web_search_tools, parse_dsml_tool_calls,
     perform_reverse_image_search, refresh_models_dev_catalog, resolve_intensive_mode,
     sanitize_generated_title, stream_chat_completion, strip_dsml_markup,
-    test_provider_connection as core_test_provider, AiError, AiErrorKind, AskAiTurn, ChatMessage,
-    ConnectionTestResult, FetchModelsResult, IntensiveMode, ModelCapabilities, ProviderPreset,
-    StreamChunk, StreamCompletionResult, WebSearchSource,
+    test_provider_connection as core_test_provider, validate_browser_url, AiError, AiErrorKind,
+    AskAiTurn, ChatMessage, ConnectionTestResult, FetchModelsResult, IntensiveMode,
+    ModelCapabilities, ProviderPreset, StreamChunk, StreamCompletionResult, WebSearchSource,
 };
 use std::collections::HashMap;
 use snaplex_core::capture::clipboard::{write_clipboard_unicode_text, write_image_dual_format};
@@ -171,10 +171,11 @@ async fn run_ocr_on_crop(
         .await
         .map_err(|e| format!("vlm encode join error: {e}"))??;
         let msgs = build_vlm_ocr_messages(&data_url, merge_paragraphs);
-        let tok = tokio_util::sync::CancellationToken::new();
-        let out = stream_chat_completion(&endpoint, &msgs, tok, |_| {})
-            .await
-            .map_err(|e| e.message)?;
+        let req_id = format!("vlm-ocr-{frame_id}");
+        let (stream_id, tok) = state.register_stream_with_id(&req_id, StreamScope::ResultCard);
+        let _stream_guard = StreamGuard::new(state, &req_id, stream_id);
+        let res = stream_chat_completion(&endpoint, &msgs, tok, |_| {}).await;
+        let out = res.map_err(|e| e.message)?;
         let cleaned = out.content.trim().to_string();
         return Ok(OcrOutput {
             raw_text: cleaned.clone(),
@@ -252,7 +253,10 @@ pub(crate) async fn execute_ocr_cropped_frame(
         requested_mode: IntensiveMode::Auto,
         status_message: Some("正在识别截图文字...".into()),
     };
-    let open_handle = tauri::async_runtime::spawn(open_result_card_window(
+    // Cancel stale ResultCard streams & set pending task synchronously BEFORE spawning UI or VLM OCR,
+    // so presenting the window can never cancel the newly registered `vlm-ocr-{frame_id}` stream.
+    state.prepare_result_card_task(&placeholder_task);
+    let open_handle = tauri::async_runtime::spawn(present_result_card_window(
         app.clone(),
         placeholder_task,
         Some(cursor),
@@ -363,7 +367,8 @@ pub(crate) async fn execute_translate_cropped_frame(
             .into(),
         ),
     };
-    let open_handle = tauri::async_runtime::spawn(open_result_card_window(
+    state.prepare_result_card_task(&placeholder_task);
+    let open_handle = tauri::async_runtime::spawn(present_result_card_window(
         app.clone(),
         placeholder_task,
         Some(cursor),
@@ -735,6 +740,38 @@ pub async fn open_result_card(app: AppHandle, task: ResultCardInitPayload) -> Re
     open_result_card_window(app, task, None).await
 }
 
+struct StreamGuard<'a> {
+    state: &'a AppState,
+    request_id: String,
+    stream_id: u64,
+    finished: bool,
+}
+
+impl<'a> StreamGuard<'a> {
+    fn new(state: &'a AppState, request_id: impl Into<String>, stream_id: u64) -> Self {
+        Self {
+            state,
+            request_id: request_id.into(),
+            stream_id,
+            finished: false,
+        }
+    }
+
+    fn finish(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            self.state
+                .finish_stream_with_id(&self.request_id, self.stream_id);
+        }
+    }
+}
+
+impl Drop for StreamGuard<'_> {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
 fn empty_response_error(out: &StreamCompletionResult) -> AiError {
     let reason = out.finish_reason.as_deref();
     let has_reasoning = !out.reasoning.trim().is_empty();
@@ -926,7 +963,9 @@ pub async fn start_translate_stream(
     endpoint.session_id = Some(format!("snaplex-tr-{request_id}"));
     let lang = target_lang.unwrap_or_else(|| state.config.lock().screenshot.target_language.clone());
     let msgs = build_quick_translate_messages(&payload.text, &lang);
-    let cancel_token = state.register_stream(&request_id, StreamScope::ResultCard);
+    let (stream_id, cancel_token) =
+        state.register_stream_with_id(&request_id, StreamScope::ResultCard);
+    let _stream_guard = StreamGuard::new(&state, &request_id, stream_id);
 
     let _ = channel.send(AiStreamEvent::Started {
         request_id: request_id.clone(),
@@ -942,7 +981,6 @@ pub async fn start_translate_stream(
     })
     .await;
 
-    state.finish_stream(&request_id);
     match res {
         Ok(out) => {
             if out.content.trim().is_empty() {
@@ -986,6 +1024,7 @@ pub async fn start_translate_stream(
 
 #[tauri::command]
 pub async fn start_intensive_stream(
+    app: AppHandle,
     state: State<'_, AppState>,
     request_id: String,
     payload: TextPayload,
@@ -1003,7 +1042,21 @@ pub async fn start_intensive_stream(
     );
 
     if !bypass_cache {
-        if let Ok(Some(hit)) = state.cache.lock().get(&cache_key) {
+        let app_cache = app.clone();
+        let key_bg = cache_key.clone();
+        let hit_opt = tokio::task::spawn_blocking(move || {
+            app_cache
+                .state::<AppState>()
+                .cache
+                .lock()
+                .get(&key_bg)
+                .ok()
+                .flatten()
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(hit) = hit_opt {
             let _ = channel.send(AiStreamEvent::Started {
                 request_id: request_id.clone(),
                 model_id: hit.model_id,
@@ -1038,7 +1091,9 @@ pub async fn start_intensive_stream(
     };
     endpoint.session_id = Some(format!("snaplex-int-{request_id}"));
     let msgs = build_intensive_messages(&payload, resolved_mode);
-    let cancel_token = state.register_stream(&request_id, StreamScope::ResultCard);
+    let (stream_id, cancel_token) =
+        state.register_stream_with_id(&request_id, StreamScope::ResultCard);
+    let _stream_guard = StreamGuard::new(&state, &request_id, stream_id);
 
     let _ = channel.send(AiStreamEvent::Started {
         request_id: request_id.clone(),
@@ -1054,7 +1109,6 @@ pub async fn start_intensive_stream(
     })
     .await;
 
-    state.finish_stream(&request_id);
     match res {
         Ok(out) => {
             if out.content.trim().is_empty() {
@@ -1077,14 +1131,24 @@ pub async fn start_intensive_stream(
                         "intensive stream truncated by length limit; skipping cache write"
                     );
                 } else {
-                    let _ = state.cache.lock().put(
-                        &cache_key,
-                        &norm,
-                        resolved_mode.as_str(),
-                        payload.surrounding_sentence.as_deref(),
-                        &endpoint.model,
-                        &out.content,
-                    );
+                    let app_cache = app.clone();
+                    let cache_key_bg = cache_key.clone();
+                    let norm_bg = norm.clone();
+                    let mode_str = resolved_mode.as_str();
+                    let ctx_bg = payload.surrounding_sentence.clone();
+                    let model_bg = endpoint.model.clone();
+                    let content_bg = out.content.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = app_cache.state::<AppState>().cache.lock().put(
+                            &cache_key_bg,
+                            &norm_bg,
+                            mode_str,
+                            ctx_bg.as_deref(),
+                            &model_bg,
+                            &content_bg,
+                        );
+                    })
+                    .await;
                 }
                 let _ = channel.send(AiStreamEvent::Done {
                     request_id,
@@ -1128,7 +1192,9 @@ pub async fn start_vlm_translate_stream(
     endpoint.session_id = Some(format!("snaplex-vlm-{request_id}"));
     let lang = target_lang.unwrap_or_else(|| state.config.lock().screenshot.target_language.clone());
     let msgs = build_vlm_translate_messages(&image_data_url, &lang);
-    let cancel_token = state.register_stream(&request_id, StreamScope::ResultCard);
+    let (stream_id, cancel_token) =
+        state.register_stream_with_id(&request_id, StreamScope::ResultCard);
+    let _stream_guard = StreamGuard::new(&state, &request_id, stream_id);
 
     let _ = channel.send(AiStreamEvent::Started {
         request_id: request_id.clone(),
@@ -1144,7 +1210,6 @@ pub async fn start_vlm_translate_stream(
     })
     .await;
 
-    state.finish_stream(&request_id);
     match res {
         Ok(out) => {
             if out.content.trim().is_empty() {
@@ -1236,7 +1301,8 @@ fn maybe_spawn_session_title_generation(
         .iter()
         .find(|t| t.role == "user" && !t.content.trim().is_empty())
         .map(|t| t.content.as_str())
-        .unwrap_or(question);
+        .or_else(|| (!question.trim().is_empty()).then_some(question))
+        .unwrap_or(if has_image { "图片提问" } else { question });
     let msgs = build_session_title_messages(first_question, answer, selected_text, has_image);
 
     let app_handle = app.clone();
@@ -1246,7 +1312,11 @@ fn maybe_spawn_session_title_generation(
             app: app_handle.clone(),
             session_id: sid_owned.clone(),
         };
-        let cancel = tokio_util::sync::CancellationToken::new();
+        let title_req_id = format!("title-gen-{sid_owned}");
+        let st = app_handle.state::<AppState>();
+        let (title_stream_id, cancel) =
+            st.register_stream_with_id(&title_req_id, StreamScope::Background);
+        let _stream_guard = StreamGuard::new(&st, &title_req_id, title_stream_id);
         let res = tokio::time::timeout(
             Duration::from_secs(25),
             stream_chat_completion(&endpoint, &msgs, cancel, |_| {}),
@@ -1255,11 +1325,21 @@ fn maybe_spawn_session_title_generation(
 
         match res {
             Ok(Ok(out)) => {
+                if app_handle.state::<AppState>().is_shutting_down() {
+                    return;
+                }
                 if let Some(title) = sanitize_generated_title(&out.content) {
-                    if app_handle
-                        .state::<AppState>()
-                        .set_ask_ai_session_title(&sid_owned, title.clone())
-                    {
+                    let app_save = app_handle.clone();
+                    let sid_save = sid_owned.clone();
+                    let title_save = title.clone();
+                    let updated = tokio::task::spawn_blocking(move || {
+                        app_save
+                            .state::<AppState>()
+                            .set_ask_ai_session_title(&sid_save, title_save)
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if updated {
                         let payload = AskAiTitleUpdatedPayload {
                             session_id: sid_owned,
                             title,
@@ -1300,6 +1380,7 @@ fn maybe_spawn_session_title_generation(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn start_ask_ai_stream(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1309,15 +1390,27 @@ pub async fn start_ask_ai_stream(
     image_data_url: Option<String>,
     history: Vec<AskAiTurn>,
     question: String,
+    question_images: Option<Vec<String>>,
     stream_scope: Option<String>,
     channel: Channel<AiStreamEvent>,
 ) -> Result<(), String> {
     let t0 = Instant::now();
+    let clean_question_images: Vec<String> = question_images
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .take(8)
+        .collect();
     let has_image = image_data_url
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .is_some();
+        .is_some()
+        || !clean_question_images.is_empty()
+        || history
+            .iter()
+            .any(|t| t.images.iter().any(|u| !u.trim().is_empty()));
     let mut endpoint = match state.resolve_ask_ai_endpoint(has_image) {
         Ok(ep) => ep,
         Err(err) => {
@@ -1337,11 +1430,12 @@ pub async fn start_ask_ai_stream(
             .unwrap_or_else(|| format!("snaplex-ask-{request_id}")),
     );
     let search_backend = state.resolve_web_search_backend();
-    let mut msgs = build_ask_ai_messages_with_media(
+    let mut msgs = build_ask_ai_messages_with_attachments(
         selected_text.as_deref(),
         image_data_url.as_deref(),
         &history,
         &question,
+        &clean_question_images,
         true,
     );
     let scope = if stream_scope.as_deref() == Some("quick_ask_ai") {
@@ -1349,7 +1443,8 @@ pub async fn start_ask_ai_stream(
     } else {
         StreamScope::AskAi
     };
-    let cancel_token = state.register_stream(&request_id, scope);
+    let (stream_id, cancel_token) = state.register_stream_with_id(&request_id, scope);
+    let mut stream_guard = StreamGuard::new(&state, &request_id, stream_id);
 
     let _ = channel.send(AiStreamEvent::Started {
         request_id: request_id.clone(),
@@ -1379,7 +1474,7 @@ pub async fn start_ask_ai_stream(
                     f.flush(&channel, &request_id);
                 }
                 let clean_content = strip_dsml_markup(&out.content);
-                state.finish_stream(&request_id);
+                stream_guard.finish();
                 if clean_content.trim().is_empty() {
                     tracing::warn!(
                         model = %endpoint.model,
@@ -1428,7 +1523,7 @@ pub async fn start_ask_ai_stream(
                 );
             }
             Err(err) => {
-                state.finish_stream(&request_id);
+                stream_guard.finish();
                 let _ = channel.send(AiStreamEvent::Error {
                     request_id,
                     error: err,
@@ -1450,7 +1545,7 @@ pub async fn start_ask_ai_stream(
 
     for round in 0..=MAX_TOOL_ROUNDS {
         if cancel_token.is_cancelled() {
-            state.finish_stream(&request_id);
+            stream_guard.finish();
             let _ = channel.send(AiStreamEvent::Error {
                 request_id,
                 error: AiError::new(AiErrorKind::Cancelled, "已停止生成"),
@@ -1531,7 +1626,7 @@ pub async fn start_ask_ai_stream(
                         retry_out
                     }
                     Err(retry_err) => {
-                        state.finish_stream(&request_id);
+                        stream_guard.finish();
                         let _ = channel.send(AiStreamEvent::Error {
                             request_id,
                             error: retry_err,
@@ -1541,7 +1636,7 @@ pub async fn start_ask_ai_stream(
                 }
             }
             Err(err) => {
-                state.finish_stream(&request_id);
+                stream_guard.finish();
                 let _ = channel.send(AiStreamEvent::Error {
                     request_id,
                     error: err,
@@ -1576,7 +1671,7 @@ pub async fn start_ask_ai_stream(
 
             for tc in &effective_calls {
                 if cancel_token.is_cancelled() {
-                    state.finish_stream(&request_id);
+                    stream_guard.finish();
                     let _ = channel.send(AiStreamEvent::Error {
                         request_id,
                         error: AiError::new(AiErrorKind::Cancelled, "已停止生成"),
@@ -1641,7 +1736,7 @@ pub async fn start_ask_ai_stream(
                                 formatted
                             }
                             Err(err) if err == "cancelled" => {
-                                state.finish_stream(&request_id);
+                                stream_guard.finish();
                                 let _ = channel.send(AiStreamEvent::Error {
                                     request_id,
                                     error: AiError::new(AiErrorKind::Cancelled, "已停止生成"),
@@ -1695,7 +1790,7 @@ pub async fn start_ask_ai_stream(
                                 formatted
                             }
                             Err(err) if err == "cancelled" => {
-                                state.finish_stream(&request_id);
+                                stream_guard.finish();
                                 let _ = channel.send(AiStreamEvent::Error {
                                     request_id,
                                     error: AiError::new(AiErrorKind::Cancelled, "已停止生成"),
@@ -1732,11 +1827,12 @@ pub async fn start_ask_ai_stream(
             let synth_question = format!(
                 "{question}\n\n<web_search_context>\n{joined_notes}\n</web_search_context>\n\n请基于以上检索资料直接回答用户问题，不要调用任何工具或输出 DSML 标签。"
             );
-            let fallback_msgs = build_ask_ai_messages_with_media(
+            let fallback_msgs = build_ask_ai_messages_with_attachments(
                 selected_text.as_deref(),
                 image_data_url.as_deref(),
                 &history,
                 &synth_question,
+                &clean_question_images,
                 false,
             );
             endpoint.tools = None;
@@ -1753,7 +1849,7 @@ pub async fn start_ask_ai_stream(
                     }
                 })
                 .await;
-            state.finish_stream(&request_id);
+            stream_guard.finish();
             match synth_res {
                 Ok(synth_out) => {
                     if let Ok(mut f) = synth_filter.lock() {
@@ -1798,7 +1894,7 @@ pub async fn start_ask_ai_stream(
         if let Ok(mut f) = filter.lock() {
             f.flush(&channel, &request_id);
         }
-        state.finish_stream(&request_id);
+        stream_guard.finish();
         if clean_content.trim().is_empty() {
             tracing::warn!(
                 model = %endpoint.model,
@@ -1839,7 +1935,7 @@ pub async fn start_ask_ai_stream(
         return Ok(());
     }
 
-    state.finish_stream(&request_id);
+    stream_guard.finish();
     Ok(())
 }
 
@@ -1849,79 +1945,121 @@ pub fn cancel_ai_stream(state: State<'_, AppState>, request_id: String) -> bool 
 }
 
 #[tauri::command]
-pub fn get_ask_ai_session(
+pub async fn get_ask_ai_session(
     app: AppHandle,
-    state: State<'_, AppState>,
+    _state: State<'_, AppState>,
     window_label: Option<String>,
-) -> Option<AskAiSessionState> {
+) -> Result<Option<AskAiSessionState>, String> {
     if window_label.as_deref() == Some("quick-ask-ai") {
         let actual_pinned = app
             .get_webview_window("quick-ask-ai")
             .and_then(|w| w.is_always_on_top().ok())
-            .unwrap_or_else(|| state.is_window_pinned("quick-ask-ai"));
-        state.set_window_pinned_state("quick-ask-ai", actual_pinned);
-        let qid = state.quick_ask_ai_session_id.lock().clone();
-        return state.get_session_by_id_or_active(qid.as_deref()).map(|mut s| {
-            s.pinned = actual_pinned;
-            s
-        });
+            .unwrap_or_else(|| app.state::<AppState>().is_window_pinned("quick-ask-ai"));
+        let app_bg = app.clone();
+        return tokio::task::spawn_blocking(move || {
+            let state = app_bg.state::<AppState>();
+            state.set_window_pinned_state("quick-ask-ai", actual_pinned);
+            let qid = state.quick_ask_ai_session_id.lock().clone();
+            state.get_session_by_id_or_active(qid.as_deref()).map(|mut s| {
+                s.pinned = actual_pinned;
+                s
+            })
+        })
+        .await
+        .map_err(|e| format!("get_ask_ai_session join error: {e}"));
     }
-    state.ask_ai_session.lock().clone().map(|mut s| {
-        s.pinned = false;
-        s
+    let app_bg = app.clone();
+    tokio::task::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        state.get_session_by_id_or_active(None).map(|mut s| {
+            s.pinned = false;
+            s
+        })
     })
+    .await
+    .map_err(|e| format!("get_ask_ai_session join error: {e}"))
 }
 
 #[tauri::command]
-pub fn save_ask_ai_session(
+pub async fn save_ask_ai_session(
     app: AppHandle,
-    state: State<'_, AppState>,
+    _state: State<'_, AppState>,
     session: AskAiSessionState,
-) {
-    state.save_ask_ai_session_state(session);
+) -> Result<(), String> {
+    let app_bg = app.clone();
+    tokio::task::spawn_blocking(move || {
+        app_bg.state::<AppState>().save_ask_ai_session_state(session);
+    })
+    .await
+    .map_err(|e| format!("save_ask_ai_session join error: {e}"))?;
     if let Some(formal) = app.get_webview_window("ask-ai") {
         let _ = formal.emit("ask-ai-history-updated", ());
     }
+    Ok(())
 }
 
 #[tauri::command]
-pub fn get_ask_ai_history(state: State<'_, AppState>) -> Vec<AskAiSessionState> {
-    state.get_all_ask_ai_sessions()
+pub fn get_ask_ai_history(state: State<'_, AppState>) -> Vec<AskAiSessionSummary> {
+    state.get_ask_ai_history_summaries()
 }
 
 #[tauri::command]
-pub fn switch_ask_ai_session(
+pub async fn switch_ask_ai_session(
     app: AppHandle,
-    state: State<'_, AppState>,
+    _state: State<'_, AppState>,
     session_id: String,
 ) -> Result<AskAiSessionState, String> {
     let actual_pinned = app
         .get_webview_window("ask-ai")
         .and_then(|w| w.is_always_on_top().ok())
-        .unwrap_or_else(|| state.is_window_pinned("ask-ai"));
-    state.switch_ask_ai_session_state(&session_id, actual_pinned)
+        .unwrap_or_else(|| app.state::<AppState>().is_window_pinned("ask-ai"));
+    let app_bg = app.clone();
+    tokio::task::spawn_blocking(move || {
+        app_bg
+            .state::<AppState>()
+            .switch_ask_ai_session_state(&session_id, actual_pinned)
+    })
+    .await
+    .map_err(|e| format!("switch_ask_ai_session join error: {e}"))?
 }
 
 #[tauri::command]
-pub fn create_new_ask_ai_session(app: AppHandle, state: State<'_, AppState>) -> AskAiSessionState {
-    let actual_pinned = app
-        .get_webview_window("ask-ai")
-        .and_then(|w| w.is_always_on_top().ok())
-        .unwrap_or_else(|| state.is_window_pinned("ask-ai"));
-    state.create_new_ask_ai_session_state(actual_pinned)
-}
-
-#[tauri::command]
-pub fn delete_ask_ai_session(
+pub async fn create_new_ask_ai_session(
     app: AppHandle,
-    state: State<'_, AppState>,
-    session_id: String,
-) -> AskAiSessionState {
+    _state: State<'_, AppState>,
+) -> Result<AskAiSessionState, String> {
     let actual_pinned = app
         .get_webview_window("ask-ai")
         .and_then(|w| w.is_always_on_top().ok())
-        .unwrap_or_else(|| state.is_window_pinned("ask-ai"));
-    state.delete_ask_ai_session_state(&session_id, actual_pinned)
+        .unwrap_or_else(|| app.state::<AppState>().is_window_pinned("ask-ai"));
+    let app_bg = app.clone();
+    tokio::task::spawn_blocking(move || {
+        app_bg
+            .state::<AppState>()
+            .create_new_ask_ai_session_state(actual_pinned)
+    })
+    .await
+    .map_err(|e| format!("create_new_ask_ai_session join error: {e}"))
+}
+
+#[tauri::command]
+pub async fn delete_ask_ai_session(
+    app: AppHandle,
+    _state: State<'_, AppState>,
+    session_id: String,
+) -> Result<AskAiSessionState, String> {
+    let actual_pinned = app
+        .get_webview_window("ask-ai")
+        .and_then(|w| w.is_always_on_top().ok())
+        .unwrap_or_else(|| app.state::<AppState>().is_window_pinned("ask-ai"));
+    let app_bg = app.clone();
+    tokio::task::spawn_blocking(move || {
+        app_bg
+            .state::<AppState>()
+            .delete_ask_ai_session_state(&session_id, actual_pinned)
+    })
+    .await
+    .map_err(|e| format!("delete_ask_ai_session join error: {e}"))
 }
 
 #[tauri::command]
@@ -2026,89 +2164,130 @@ pub fn get_hotkey_conflicts(state: State<'_, AppState>) -> Vec<HotkeyConflict> {
 #[tauri::command]
 pub async fn save_app_config(
     app: AppHandle,
-    state: State<'_, AppState>,
+    _state: State<'_, AppState>,
     mut config: AppConfig,
 ) -> Result<SaveConfigResult, String> {
     config.ensure_defaults();
-    state
-        .config_store
-        .save(&config)
-        .map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || -> Result<SaveConfigResult, String> {
+        let state = app.state::<AppState>();
+        let _save_guard = state.config_save_lock.lock();
+        let prev_cfg = state.config.lock().clone();
+        state
+            .config_store
+            .save(&config)
+            .map_err(|e| e.to_string())?;
+        *state.config.lock() = config.clone();
 
-    if let Some(mon) = state.selection_monitor.lock().as_ref() {
-        mon.update_blacklist(SelectionBlacklist::with_custom(
-            &config.selection.custom_blacklist,
-        ));
-    }
-    state
-        .ocr_worker
-        .set_idle_timeout(std::time::Duration::from_secs(
-            config.screenshot.ocr_idle_unload_secs,
-        ));
+        if config.selection.custom_blacklist != prev_cfg.selection.custom_blacklist {
+            if let Some(mon) = state.selection_monitor.lock().as_ref() {
+                mon.update_blacklist(SelectionBlacklist::with_custom(
+                    &config.selection.custom_blacklist,
+                ));
+            }
+        }
+        if config.screenshot.ocr_idle_unload_secs != prev_cfg.screenshot.ocr_idle_unload_secs {
+            state
+                .ocr_worker
+                .set_idle_timeout(std::time::Duration::from_secs(
+                    config.screenshot.ocr_idle_unload_secs,
+                ));
+        }
 
-    if let Err(e) = set_launch_at_startup(config.general.launch_at_startup) {
-        tracing::warn!(error = %e, "failed to sync launch-at-startup registry entry");
-    }
+        if config.general.launch_at_startup != prev_cfg.general.launch_at_startup {
+            if let Err(e) = set_launch_at_startup(config.general.launch_at_startup) {
+                tracing::warn!(error = %e, "failed to sync launch-at-startup registry entry");
+            }
+        }
 
-    *state.config.lock() = config.clone();
+        if config.general.theme != prev_cfg.general.theme {
+            sync_all_themes(&app);
+        }
 
-    sync_all_themes(&app);
-    let hotkey_conflicts = crate::register_configured_hotkeys(&app);
-    *state.hotkey_conflicts.lock() = hotkey_conflicts.clone();
-    sync_tray_menu_labels(&app);
-    let _ = app.emit("config-updated", &config);
+        let has_hotkey_conflicts = !state.hotkey_conflicts.lock().is_empty();
+        let hotkey_conflicts = if config.hotkeys != prev_cfg.hotkeys || has_hotkey_conflicts {
+            let conflicts = crate::register_configured_hotkeys(&app);
+            *state.hotkey_conflicts.lock() = conflicts.clone();
+            sync_tray_menu_labels(&app);
+            conflicts
+        } else {
+            state.hotkey_conflicts.lock().clone()
+        };
+        let _ = app.emit("config-updated", &config);
 
-    Ok(SaveConfigResult {
-        config,
-        hotkey_conflicts,
+        Ok(SaveConfigResult {
+            config,
+            hotkey_conflicts,
+        })
     })
+    .await
+    .map_err(|e| format!("save_app_config task join error: {e}"))?
 }
 
 #[tauri::command]
-pub fn set_provider_api_key(
-    state: State<'_, AppState>,
+pub async fn set_provider_api_key(
+    app: AppHandle,
+    _state: State<'_, AppState>,
     provider_id: String,
     api_key: String,
 ) -> Result<(), String> {
-    let key_ref = {
-        let cfg = state.config.lock();
-        cfg.provider(&provider_id)
-            .map(|p| p.key_ref.clone())
-            .unwrap_or(provider_id)
-    };
-    state
-        .vault
-        .lock()
-        .set_secret(&key_ref, &api_key)
-        .map_err(|e| e.to_string())
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let state = app.state::<AppState>();
+        let key_ref = {
+            let cfg = state.config.lock();
+            cfg.provider(&provider_id)
+                .map(|p| p.key_ref.clone())
+                .unwrap_or(provider_id)
+        };
+        let res = state
+            .vault
+            .lock()
+            .set_secret(&key_ref, &api_key)
+            .map_err(|e| e.to_string());
+        res
+    })
+    .await
+    .map_err(|e| format!("set_provider_api_key join error: {e}"))?
 }
 
 #[tauri::command]
-pub fn delete_provider_api_key(
-    state: State<'_, AppState>,
+pub async fn delete_provider_api_key(
+    app: AppHandle,
+    _state: State<'_, AppState>,
     provider_id: String,
 ) -> Result<(), String> {
-    let key_ref = {
-        let cfg = state.config.lock();
-        cfg.provider(&provider_id)
-            .map(|p| p.key_ref.clone())
-            .unwrap_or(provider_id)
-    };
-    state
-        .vault
-        .lock()
-        .delete_secret(&key_ref)
-        .map_err(|e| e.to_string())
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let state = app.state::<AppState>();
+        let key_ref = {
+            let cfg = state.config.lock();
+            cfg.provider(&provider_id)
+                .map(|p| p.key_ref.clone())
+                .unwrap_or(provider_id)
+        };
+        let res = state
+            .vault
+            .lock()
+            .delete_secret(&key_ref)
+            .map_err(|e| e.to_string());
+        res
+    })
+    .await
+    .map_err(|e| format!("delete_provider_api_key join error: {e}"))?
 }
 
 #[tauri::command]
 pub fn get_configured_api_key_ids(state: State<'_, AppState>) -> Vec<String> {
+    let provider_refs: Vec<(String, String)> = {
+        let cfg = state.config.lock();
+        cfg.providers
+            .iter()
+            .map(|p| (p.id.clone(), p.key_ref.clone()))
+            .collect()
+    };
     let vault = state.vault.lock();
-    let cfg = state.config.lock();
-    cfg.providers
-        .iter()
-        .filter(|p| vault.has_secret(&p.key_ref))
-        .map(|p| p.id.clone())
+    provider_refs
+        .into_iter()
+        .filter(|(_, key_ref)| vault.has_secret(key_ref))
+        .map(|(id, _)| id)
         .collect()
 }
 
@@ -2122,7 +2301,7 @@ pub async fn test_provider_connection(
     model: String,
     test_vision: bool,
 ) -> Result<ConnectionTestResult, AiError> {
-    let (provider, proxy, stored_key) = {
+    let (provider, proxy) = {
         let cfg = state.config.lock();
         let p = match provider_override {
             Some(ov) => ov,
@@ -2133,20 +2312,21 @@ pub async fn test_provider_connection(
                 )
             })?,
         };
-        let key = state
-            .vault
-            .lock()
-            .get_secret(&p.key_ref)
-            .map_err(|e| AiError::new(AiErrorKind::MissingConfig, e.to_string()))?;
-        (p, proxy_override.unwrap_or_else(|| cfg.proxy.clone()), key)
+        (p, proxy_override.unwrap_or_else(|| cfg.proxy.clone()))
     };
+    let stored_key = state
+        .vault
+        .lock()
+        .get_secret(&provider.key_ref)
+        .map_err(|e| AiError::new(AiErrorKind::MissingConfig, e.to_string()))?;
 
-    let effective_key = api_key_override
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .or(stored_key);
+    let effective_key = match api_key_override {
+        Some(ov) => {
+            let trimmed = ov.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        None => stored_key,
+    };
 
     core_test_provider(&provider, effective_key.as_deref(), &model, &proxy, test_vision).await
 }
@@ -2159,7 +2339,7 @@ pub async fn fetch_provider_models(
     provider_override: Option<ProviderConfig>,
     proxy_override: Option<ProxyConfig>,
 ) -> Result<FetchModelsResult, AiError> {
-    let (provider, proxy, stored_key) = {
+    let (provider, proxy) = {
         let cfg = state.config.lock();
         let p = match provider_override {
             Some(ov) => ov,
@@ -2170,20 +2350,21 @@ pub async fn fetch_provider_models(
                 )
             })?,
         };
-        let key = state
-            .vault
-            .lock()
-            .get_secret(&p.key_ref)
-            .map_err(|e| AiError::new(AiErrorKind::MissingConfig, e.to_string()))?;
-        (p, proxy_override.unwrap_or_else(|| cfg.proxy.clone()), key)
+        (p, proxy_override.unwrap_or_else(|| cfg.proxy.clone()))
     };
+    let stored_key = state
+        .vault
+        .lock()
+        .get_secret(&provider.key_ref)
+        .map_err(|e| AiError::new(AiErrorKind::MissingConfig, e.to_string()))?;
 
-    let effective_key = api_key_override
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .or(stored_key);
+    let effective_key = match api_key_override {
+        Some(ov) => {
+            let trimmed = ov.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        None => stored_key,
+    };
 
     let mut result = core_fetch_provider_models(&provider, effective_key.as_deref(), &proxy).await?;
     let catalog = state.model_catalog.lock();
@@ -2239,6 +2420,7 @@ pub fn get_configured_model_capabilities(
 
 #[tauri::command]
 pub async fn refresh_model_catalog(
+    app: AppHandle,
     state: State<'_, AppState>,
     force: Option<bool>,
 ) -> Result<bool, String> {
@@ -2249,7 +2431,14 @@ pub async fn refresh_model_catalog(
     let fetched = refresh_models_dev_catalog(&proxy)
         .await
         .map_err(|e| e.message)?;
-    state.model_catalog.lock().save_cache(fetched)?;
+    tokio::task::spawn_blocking(move || {
+        app.state::<AppState>()
+            .model_catalog
+            .lock()
+            .save_cache(fetched)
+    })
+    .await
+    .map_err(|e| format!("refresh_model_catalog join error: {e}"))??;
     Ok(true)
 }
 
@@ -2258,17 +2447,14 @@ pub fn copy_text_to_clipboard(text: String) -> Result<(), String> {
     write_clipboard_unicode_text(&text).map_err(|e| e.to_string())
 }
 
+pub(crate) fn validate_external_url(raw: &str) -> Result<String, String> {
+    validate_browser_url(raw)
+}
+
 #[tauri::command]
 pub fn open_external_url(url: String) -> Result<(), String> {
-    let trimmed = url.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if !(lower.starts_with("https://")
-        || lower.starts_with("http://")
-        || lower.starts_with("mailto:"))
-    {
-        return Err("仅允许打开 http / https / mailto 外部链接".into());
-    }
-    open_url_in_default_browser(trimmed).map_err(|e| e.to_string())
+    let validated = validate_external_url(&url)?;
+    open_url_in_default_browser(&validated).map_err(|e| e.to_string())
 }
 
 #[derive(serde::Serialize)]
@@ -2285,23 +2471,50 @@ pub fn open_data_dir(state: State<'_, AppState>) -> Result<(), String> {
     open_path_in_explorer(&state.data_dir).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-pub fn get_recent_logs(state: State<'_, AppState>, max_lines: Option<usize>) -> LogInfo {
-    let log_path = state.data_dir.join("snaplex.log");
-    let limit = max_lines.unwrap_or(160).clamp(20, 1000);
-    let content = match std::fs::read_to_string(&log_path) {
-        Ok(raw) => {
-            let lines: Vec<&str> = raw.lines().collect();
-            let start = lines.len().saturating_sub(limit);
-            lines[start..].join("\n")
-        }
-        Err(_) => "暂无运行日志（日志文件将在运行过程中自动生成）。".into(),
-    };
-    LogInfo {
-        data_dir: state.data_dir.display().to_string(),
-        log_path: log_path.display().to_string(),
-        content,
+pub(crate) fn read_log_tail(path: &std::path::Path, max_lines: usize) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    const MAX_TAIL_BYTES: u64 = 256 * 1024;
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let truncated = len > MAX_TAIL_BYTES;
+    if truncated {
+        file.seek(SeekFrom::End(-(MAX_TAIL_BYTES as i64))).ok()?;
     }
+    let mut buf = Vec::with_capacity(len.min(MAX_TAIL_BYTES) as usize);
+    file.read_to_end(&mut buf).ok()?;
+    let raw = String::from_utf8_lossy(&buf);
+    // Drop a potentially half-sliced leading line when reading from an arbitrary byte offset
+    let slice = if truncated {
+        raw.split_once('\n').map(|(_, rest)| rest).unwrap_or(&raw)
+    } else {
+        &raw
+    };
+    let lines: Vec<&str> = slice.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    Some(lines[start..].join("\n"))
+}
+
+#[tauri::command]
+pub async fn get_recent_logs(
+    app: AppHandle,
+    _state: State<'_, AppState>,
+    max_lines: Option<usize>,
+) -> Result<LogInfo, String> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let log_path = state.data_dir.join("snaplex.log");
+        let limit = max_lines.unwrap_or(160).clamp(20, 1000);
+        let content = read_log_tail(&log_path, limit)
+            .unwrap_or_else(|| "暂无运行日志（日志文件将在运行过程中自动生成）。".into());
+        LogInfo {
+            data_dir: state.data_dir.display().to_string(),
+            log_path: log_path.display().to_string(),
+            content,
+        }
+    })
+    .await
+    .map_err(|e| format!("get_recent_logs join error: {e}"))
 }
 
 #[tauri::command]
@@ -2310,8 +2523,19 @@ pub fn get_cache_stats(state: State<'_, AppState>) -> Result<CacheStats, String>
 }
 
 #[tauri::command]
-pub fn clear_intensive_cache(state: State<'_, AppState>) -> Result<usize, String> {
-    state.cache.lock().clear().map_err(|e| e.to_string())
+pub async fn clear_intensive_cache(
+    app: AppHandle,
+    _state: State<'_, AppState>,
+) -> Result<usize, String> {
+    tokio::task::spawn_blocking(move || {
+        app.state::<AppState>()
+            .cache
+            .lock()
+            .clear()
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("clear_intensive_cache join error: {e}"))?
 }
 
 #[tauri::command]

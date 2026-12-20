@@ -22,7 +22,26 @@ import {
   getReasoningEffortOptions,
   normalizeReasoningEffort,
 } from "./modelCapabilities.ts";
-import type { AiErrorKind, ModelCapabilities } from "../types.ts";
+import {
+  deriveSessionTitle,
+  deriveSummaryTitle,
+  mergeSameSessionUpdate,
+  normalizeSessionSummary,
+  sessionHasContent,
+  summarizeAskAiSession,
+} from "./askAiSession.ts";
+import {
+  computeScaledDimensions,
+  extractClipboardImageFiles,
+  isSupportedImageFile,
+} from "./imagePaste.ts";
+import { createSerialLatestQueue } from "./serialQueue.ts";
+import type {
+  AiErrorKind,
+  AskAiSessionState,
+  AskAiSessionSummary,
+  ModelCapabilities,
+} from "../types.ts";
 
 describe("parseVlmTags", () => {
   it("hides incomplete opening/closing XML tag fragments while streaming", () => {
@@ -267,5 +286,435 @@ describe("modelCapabilities", () => {
     };
     assert.equal(getReasoningEffortOptions(nonReasoning).supported, false);
     assert.equal(normalizeReasoningEffort("high", nonReasoning), "auto");
+  });
+});
+
+describe("mergeSameSessionUpdate", () => {
+  const base: AskAiSessionState = {
+    sessionId: "s-1",
+    selectedText: "original quote",
+    turns: [{ role: "user", content: "q1" }],
+    pinned: false,
+    updatedAt: 200,
+    title: "Title A",
+  };
+
+  it("does not clobber unsaved local quote edits while debounce timer is pending", () => {
+    const prev: AskAiSessionState = { ...base, selectedText: "user typing..." };
+    const incoming: AskAiSessionState = {
+      ...base,
+      selectedText: "stale backend quote",
+      updatedAt: 205,
+    };
+    const merged = mergeSameSessionUpdate(prev, incoming, {
+      isQuick: false,
+      isStreaming: false,
+      hasPendingLocalQuoteEdit: true,
+    });
+    assert.equal(merged.selectedText, "user typing...");
+  });
+
+  it("does not revert to an older snapshot with the same turn count", () => {
+    const prev: AskAiSessionState = { ...base, selectedText: "newer edit", updatedAt: 200 };
+    const older: AskAiSessionState = { ...base, selectedText: "older quote", updatedAt: 150 };
+    const merged = mergeSameSessionUpdate(prev, older, {
+      isQuick: false,
+      isStreaming: false,
+      hasPendingLocalQuoteEdit: false,
+    });
+    assert.equal(merged.selectedText, "newer edit");
+    assert.equal(merged.updatedAt, 200);
+  });
+
+  it("syncs newer turns and same-second context edits when idle (quick -> formal promote)", () => {
+    const promoted: AskAiSessionState = {
+      ...base,
+      selectedText: "edited in quick",
+      turns: [
+        { role: "user", content: "q1" },
+        { role: "assistant", content: "a1" },
+      ],
+      updatedAt: 200,
+    };
+    const merged = mergeSameSessionUpdate(base, promoted, {
+      isQuick: false,
+      isStreaming: false,
+      hasPendingLocalQuoteEdit: false,
+    });
+    assert.equal(merged.selectedText, "edited in quick");
+    assert.equal(merged.turns.length, 2);
+    assert.equal(merged.pinned, false);
+
+    // Same-second quote edit with same turn count also syncs when idle
+    const sameSecQuote: AskAiSessionState = {
+      ...base,
+      selectedText: "edited within same second",
+      updatedAt: 200,
+    };
+    const merged2 = mergeSameSessionUpdate(base, sameSecQuote, {
+      isQuick: false,
+      isStreaming: false,
+      hasPendingLocalQuoteEdit: false,
+    });
+    assert.equal(merged2.selectedText, "edited within same second");
+  });
+
+  it("preserves streaming content while still updating title", () => {
+    const incoming: AskAiSessionState = {
+      ...base,
+      turns: [
+        { role: "user", content: "q1" },
+        { role: "assistant", content: "other" },
+      ],
+      title: "Generated Title",
+      updatedAt: 210,
+    };
+    const merged = mergeSameSessionUpdate(base, incoming, {
+      isQuick: false,
+      isStreaming: true,
+      hasPendingLocalQuoteEdit: false,
+    });
+    assert.equal(merged.turns.length, 1);
+    assert.equal(merged.title, "Generated Title");
+  });
+});
+
+describe("AskAiSessionSummary helpers", () => {
+  it("builds lightweight summary without leaking imageDataUrl or full markdown turns", () => {
+    const full: AskAiSessionState = {
+      sessionId: "sess-img-1",
+      selectedText: "some selected quote",
+      imageDataUrl: "data:image/png;base64,AAAA",
+      sourceApp: "屏幕截图",
+      title: undefined,
+      turns: [
+        { role: "user", content: "\n  第一行问题内容\n第二行详情" },
+        { role: "assistant", content: "超长 Markdown 回复内容".repeat(50) },
+      ],
+      pinned: false,
+      updatedAt: 1700000123,
+    };
+
+    const summary = summarizeAskAiSession(full);
+    assert.deepEqual(summary, {
+      sessionId: "sess-img-1",
+      title: undefined,
+      preview: "第一行问题内容",
+      sourceApp: "屏幕截图",
+      turnCount: 2,
+      hasImage: true,
+      updatedAt: 1700000123,
+    });
+    assert.equal("imageDataUrl" in summary, false);
+    assert.equal("turns" in summary, false);
+    assert.equal(deriveSummaryTitle(summary), "第一行问题内容");
+
+    const titled: AskAiSessionSummary = { ...summary, title: "  自定义标题  " };
+    assert.equal(deriveSummaryTitle(titled), "自定义标题");
+
+    const imageOnly: AskAiSessionSummary = normalizeSessionSummary({
+      sessionId: "img-only",
+      preview: "",
+      turnCount: -3,
+      hasImage: true,
+    });
+    assert.equal(imageOnly.turnCount, 0);
+    assert.equal(deriveSummaryTitle(imageOnly), "截图提问");
+
+    const turnImageOnly: AskAiSessionState = {
+      sessionId: "turn-img-only",
+      turns: [{ role: "user", content: "", images: ["data:image/png;base64,BBBB"] }],
+      pinned: false,
+      updatedAt: 1700000200,
+    };
+    assert.equal(sessionHasContent(turnImageOnly), true);
+    assert.equal(deriveSessionTitle(turnImageOnly), "截图提问");
+    const turnImgSummary = summarizeAskAiSession(turnImageOnly);
+    assert.equal(turnImgSummary.hasImage, true);
+    assert.equal(turnImgSummary.preview, "截图提问");
+    assert.equal(deriveSummaryTitle(turnImgSummary), "截图提问");
+
+    const emptySession: AskAiSessionState = {
+      sessionId: "empty-sess",
+      turns: [{ role: "user", content: "   ", images: [] }],
+      pinned: false,
+      updatedAt: 1700000300,
+    };
+    assert.equal(sessionHasContent(emptySession), false);
+    assert.equal(deriveSessionTitle(emptySession), "新会话");
+  });
+});
+
+describe("imagePaste helpers", () => {
+  it("detects supported image MIME types and filename extensions", () => {
+    assert.equal(isSupportedImageFile({ type: "image/png" }), true);
+    assert.equal(isSupportedImageFile({ type: "image/JPEG" }), true);
+    assert.equal(isSupportedImageFile({ type: "image/webp" }), true);
+    assert.equal(isSupportedImageFile({ type: "", name: "screenshot.bmp" }), true);
+    assert.equal(isSupportedImageFile({ type: "text/plain", name: "notes.txt" }), false);
+    assert.equal(isSupportedImageFile({ type: "application/pdf", name: "doc.pdf" }), false);
+    assert.equal(isSupportedImageFile({ type: "image/svg+xml", name: "vec.svg" }), false);
+  });
+
+  it("extracts clipboard images from items first and falls back to files", () => {
+    const pngFile = new File(["png"], "paste.png", { type: "image/png" });
+    const txtFile = new File(["txt"], "note.txt", { type: "text/plain" });
+
+    const fromItems = extractClipboardImageFiles({
+      items: [
+        { kind: "string", type: "text/plain", getAsFile: () => null },
+        { kind: "file", type: "text/plain", getAsFile: () => txtFile },
+        { kind: "file", type: "image/png", getAsFile: () => pngFile },
+      ],
+      files: [],
+    });
+    assert.equal(fromItems.length, 1);
+    assert.equal(fromItems[0], pngFile);
+
+    const fromFiles = extractClipboardImageFiles({
+      items: [{ kind: "string", type: "text/plain", getAsFile: () => null }],
+      files: [txtFile, pngFile],
+    });
+    assert.equal(fromFiles.length, 1);
+    assert.equal(fromFiles[0], pngFile);
+
+    assert.deepEqual(extractClipboardImageFiles(null), []);
+  });
+
+  it("scales dimensions proportionally only when exceeding maxEdge", () => {
+    assert.deepEqual(computeScaledDimensions(1280, 720, 2048), {
+      width: 1280,
+      height: 720,
+      scaled: false,
+    });
+    assert.deepEqual(computeScaledDimensions(4096, 2048, 2048), {
+      width: 2048,
+      height: 1024,
+      scaled: true,
+    });
+    assert.deepEqual(computeScaledDimensions(1000, 4000, 2000), {
+      width: 500,
+      height: 2000,
+      scaled: true,
+    });
+  });
+});
+
+describe("createSerialLatestQueue", () => {
+  it("coalesces superseded items and never resolves early across microtask boundaries", async () => {
+    const started: string[] = [];
+    const resolvers: Array<() => void> = [];
+
+    const q = createSerialLatestQueue<string>(async (item) => {
+      started.push(item);
+      await new Promise<void>((resolve) => {
+        resolvers.push(resolve);
+      });
+      return true;
+    });
+
+    // 1. Enqueue A (starts immediately), then B and C while A is in-flight -> B coalesced into C
+    const pA = q.enqueue("A");
+    const pB = q.enqueue("B");
+    const pC = q.enqueue("C");
+    assert.deepEqual(started, ["A"]);
+    assert.equal(q.isBusy(), true);
+
+    // Finish A -> C starts automatically inside the same loop
+    resolvers.shift()!();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.deepEqual(started, ["A", "C"]);
+
+    // 2. Microtask-boundary test: enqueue D inside .then() right as pC resolves.
+    // pD MUST wait for D to finish (NOT return the already-resolved pC promise!).
+    let dDone = false;
+    let pD: Promise<boolean> | null = null;
+    const chain = pC.then(() => {
+      pD = q.enqueue("D");
+      void pD.then(() => {
+        dDone = true;
+      });
+    });
+
+    // Finish C -> pA, pB, pC resolve and chain enqueues D
+    resolvers.shift()!();
+    await pA;
+    await pB;
+    await chain;
+    assert.ok(pD !== null, "pD must have been enqueued");
+    assert.deepEqual(started, ["A", "C", "D"]);
+    assert.equal(dDone, false, "pD must NOT resolve before worker('D') finishes");
+
+    resolvers.shift()!();
+    assert.equal(await pD, true);
+    assert.equal(dDone, true);
+    assert.equal(q.isBusy(), false);
+  });
+
+  it("continues draining queued items even if an earlier worker throws", async () => {
+    const seen: string[] = [];
+    const q = createSerialLatestQueue<string>(async (item) => {
+      seen.push(item);
+      await Promise.resolve();
+      if (item === "fail") {
+        throw new Error("boom");
+      }
+      return true;
+    });
+
+    const p1 = q.enqueue("fail");
+    const p2 = q.enqueue("recover");
+    const ok = await p1;
+    const ok2 = await p2;
+    assert.equal(ok, false);
+    assert.equal(ok2, true);
+    assert.deepEqual(seen, ["fail", "recover"]);
+    assert.equal(q.isBusy(), false);
+  });
+
+  it("recovers cleanly when worker throws synchronously before returning a Promise", async () => {
+    const seen: string[] = [];
+    const q = createSerialLatestQueue<string>((item) => {
+      seen.push(item);
+      if (item === "sync-throw") {
+        throw new Error("synchronous boom");
+      }
+      return Promise.resolve(true);
+    });
+
+    const p1 = q.enqueue("sync-throw");
+    assert.equal(q.isBusy(), false, "queue must not remain stuck busy after synchronous throw");
+    assert.equal(await p1, false);
+
+    const p2 = q.enqueue("after-sync-throw");
+    assert.equal(await p2, true);
+    assert.deepEqual(seen, ["sync-throw", "after-sync-throw"]);
+    assert.equal(q.isBusy(), false);
+  });
+
+  it("isolates per-item results so earlier failures do not poison later successful enqueues", async () => {
+    const started: string[] = [];
+    const resolvers: Array<(ok: boolean) => void> = [];
+    const q = createSerialLatestQueue<string>((item) => {
+      started.push(item);
+      return new Promise<boolean>((resolve) => {
+        resolvers.push(resolve);
+      });
+    });
+
+    // A fails while B and C are queued; B is superseded by C which succeeds.
+    const pA = q.enqueue("A");
+    const pB = q.enqueue("B");
+    const pC = q.enqueue("C");
+    assert.deepEqual(started, ["A"]);
+
+    resolvers.shift()!(false);
+    assert.equal(await pA, false);
+
+    // C runs next and succeeds; both B (superseded by C) and C receive true.
+    assert.deepEqual(started, ["A", "C"]);
+    resolvers.shift()!(true);
+    assert.equal(await pB, true);
+    assert.equal(await pC, true);
+    assert.equal(q.isBusy(), false);
+
+    // Reverse direction: D succeeds, while E fails -> D gets true, E gets false.
+    const pD = q.enqueue("D");
+    const pE = q.enqueue("E");
+    resolvers.shift()!(true);
+    assert.equal(await pD, true);
+    resolvers.shift()!(false);
+    assert.equal(await pE, false);
+    assert.equal(q.isBusy(), false);
+  });
+
+  it("settles dropped pending waiters when clearPending removes an unstarted item", async () => {
+    const resolvers: Array<(ok: boolean) => void> = [];
+    const q = createSerialLatestQueue<string>(() => {
+      return new Promise<boolean>((resolve) => {
+        resolvers.push(resolve);
+      });
+    });
+
+    const pInFlight = q.enqueue("active");
+    const pDropped = q.enqueue("pending-to-drop");
+    assert.equal(q.peekPending(), "pending-to-drop");
+
+    q.clearPending((item) => item === "pending-to-drop");
+    assert.equal(q.peekPending(), null);
+    assert.equal(await pDropped, false);
+
+    resolvers.shift()!(true);
+    assert.equal(await pInFlight, true);
+    assert.equal(q.isBusy(), false);
+  });
+
+  it("handles re-entrant enqueue inside worker (including before a synchronous throw) and drain()", async () => {
+    const seen: string[] = [];
+    let pReentrant: Promise<boolean> | null = null;
+    let releaseSecond!: (ok: boolean) => void;
+
+    const q = createSerialLatestQueue<string>((item) => {
+      seen.push(item);
+      if (item === "first-sync-throw") {
+        pReentrant = q.enqueue("second-async");
+        throw new Error("sync boom after re-entrant enqueue");
+      }
+      return new Promise<boolean>((resolve) => {
+        releaseSecond = resolve;
+      });
+    });
+
+    const p1 = q.enqueue("first-sync-throw");
+    assert.equal(await p1, false);
+    assert.ok(pReentrant !== null, "re-entrant enqueue must have been scheduled");
+    assert.equal(q.isBusy(), true, "queue must stay busy while re-entrant item runs");
+    assert.deepEqual(seen, ["first-sync-throw", "second-async"]);
+
+    let drained = false;
+    const drainPromise = q.drain().then(() => {
+      drained = true;
+    });
+    await Promise.resolve();
+    assert.equal(drained, false);
+
+    releaseSecond(true);
+    assert.equal(await pReentrant, true);
+    await drainPromise;
+    assert.equal(drained, true);
+    assert.equal(q.isBusy(), false);
+  });
+
+  it("does not drop a replacement item enqueued re-entrantly by clearPending predicate", async () => {
+    const resolvers: Array<(ok: boolean) => void> = [];
+    const seen: string[] = [];
+    const q = createSerialLatestQueue<string>((item) => {
+      seen.push(item);
+      return new Promise<boolean>((resolve) => {
+        resolvers.push(resolve);
+      });
+    });
+
+    const pActive = q.enqueue("active");
+    const pOld = q.enqueue("old");
+    let pReplacement: Promise<boolean> | null = null;
+
+    q.clearPending((item) => {
+      if (item === "old") {
+        pReplacement = q.enqueue("replacement");
+        return true;
+      }
+      return false;
+    });
+
+    assert.equal(q.peekPending(), "replacement");
+    resolvers.shift()!(true);
+    assert.equal(await pActive, true);
+    resolvers.shift()!(true);
+    assert.equal(await pOld, true);
+    assert.equal(await pReplacement!, true);
+    assert.deepEqual(seen, ["active", "replacement"]);
+    assert.equal(q.isBusy(), false);
   });
 });

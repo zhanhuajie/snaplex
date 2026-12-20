@@ -1247,10 +1247,10 @@ impl NativeOverlay {
             GetMessageW, GetWindowLongPtrW, PostQuitMessage, RegisterClassExW,
             SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, TranslateMessage,
             CREATESTRUCTW, CS_DBLCLKS, GWLP_USERDATA, HCURSOR, HWND_TOPMOST, MSG, SWP_SHOWWINDOW,
-            WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-            WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSCHAR,
-            WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-            WS_POPUP,
+            WM_CAPTURECHANGED, WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+            WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
+            WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST, WS_POPUP,
         };
 
         let pending = Arc::new(Mutex::new(None));
@@ -1619,11 +1619,28 @@ impl NativeOverlay {
                             }
                             LRESULT(0)
                         }
+                        WM_CAPTURECHANGED => {
+                            let ptr =
+                                GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut OverlayWindowState;
+                            if !ptr.is_null() {
+                                let st = &mut *ptr;
+                                if st.drag != DragKind::None || st.pressed_btn.is_some() {
+                                    st.drag = DragKind::None;
+                                    st.pressed_btn = None;
+                                    let _ = InvalidateRect(Some(hwnd), None, false);
+                                }
+                            }
+                            LRESULT(0)
+                        }
                         WM_APP_QUIT_OVERLAY => {
                             let _ = DestroyWindow(hwnd);
                             LRESULT(0)
                         }
                         WM_DESTROY => {
+                            let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                                Some(hwnd),
+                                OVERLAY_ESC_TIMER_ID,
+                            );
                             let ptr =
                                 GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut OverlayWindowState;
                             if !ptr.is_null() {
@@ -1709,7 +1726,7 @@ impl NativeOverlay {
                 let _ = ready_tx.send(Ok(hwnd.0 as isize));
 
                 let mut msg = MSG::default();
-                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }

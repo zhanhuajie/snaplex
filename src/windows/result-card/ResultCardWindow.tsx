@@ -250,17 +250,23 @@ export const ResultCardWindow: React.FC = () => {
   );
 
   useEffect(() => {
-    invoke<boolean>("get_window_pinned", { label: "result-card" })
-      .then(setPinned)
-      .catch(() => {});
-
     let cancelled = false;
+    let receivedLiveUpdate = false;
     let unlistenFn: (() => void) | null = null;
 
-    // Register listener BEFORE fetching pending task so fast transitions are never missed.
+    invoke<boolean>("get_window_pinned", { label: "result-card" })
+      .then((val) => {
+        if (!cancelled) setPinned(val);
+      })
+      .catch(() => {});
+
+    // Register listener BEFORE fetching pending task so fast transitions are never missed,
+    // and ignore stale initial fetch results if a live update already arrived.
     void (async () => {
       const fn = await listen<ResultCardInitPayload>("result-card-update", (ev) => {
-        if (!cancelled) loadTask(ev.payload);
+        if (cancelled) return;
+        receivedLiveUpdate = true;
+        loadTask(ev.payload);
       });
       if (cancelled) {
         fn();
@@ -269,7 +275,7 @@ export const ResultCardWindow: React.FC = () => {
       unlistenFn = fn;
       try {
         const pending = await invoke<ResultCardInitPayload | null>("get_pending_card_task");
-        if (!cancelled && pending) {
+        if (!cancelled && !receivedLiveUpdate && pending) {
           loadTask(pending);
         }
       } catch (e) {

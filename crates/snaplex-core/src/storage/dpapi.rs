@@ -134,8 +134,19 @@ impl SecretVault {
         }
         let cipher = protect_bytes(trimmed.as_bytes())?;
         let encoded = BASE64.encode(cipher);
-        self.entries.insert(key_ref.to_string(), encoded);
-        self.flush()
+        let prev = self.entries.insert(key_ref.to_string(), encoded);
+        if let Err(e) = self.flush() {
+            match prev {
+                Some(old) => {
+                    self.entries.insert(key_ref.to_string(), old);
+                }
+                None => {
+                    self.entries.remove(key_ref);
+                }
+            }
+            return Err(e);
+        }
+        Ok(())
     }
 
     pub fn get_secret(&self, key_ref: &str) -> Result<Option<String>> {
@@ -153,8 +164,11 @@ impl SecretVault {
     }
 
     pub fn delete_secret(&mut self, key_ref: &str) -> Result<()> {
-        if self.entries.remove(key_ref).is_some() {
-            self.flush()?;
+        if let Some(prev) = self.entries.remove(key_ref) {
+            if let Err(e) = self.flush() {
+                self.entries.insert(key_ref.to_string(), prev);
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -168,18 +182,9 @@ impl SecretVault {
     }
 
     fn flush(&self) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp_path = self.path.with_extension("json.tmp");
         let payload = serde_json::to_string_pretty(&self.entries)
             .map_err(|e| SnaplexError::Storage(format!("serialize secret vault: {e}")))?;
-        std::fs::write(&tmp_path, payload)?;
-        if self.path.exists() {
-            let _ = std::fs::remove_file(&self.path);
-        }
-        std::fs::rename(&tmp_path, &self.path)?;
-        Ok(())
+        crate::storage::atomic_write_file(&self.path, payload.as_bytes())
     }
 }
 

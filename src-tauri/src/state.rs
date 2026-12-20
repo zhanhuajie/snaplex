@@ -1,5 +1,7 @@
+use base64::Engine as _;
 use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use snaplex_core::action_bar::{
     apply_dwm_window_theme, attach_outside_deactivate_guard, clamp_window_near_cursor,
     is_hwnd_or_owned_foreground, monitor_scale_at_point, NativeActionBar, NativeToast,
@@ -23,12 +25,12 @@ use snaplex_core::ocr::worker::OcrWorkerClient;
 use snaplex_core::ocr::{trim_process_working_set, RapidOcrModelConfig};
 use snaplex_core::selection::{SelectionMonitor, SelectionTrace};
 use snaplex_core::storage::{
-    default_data_dir, resolve_theme_is_dark, AppConfig, ConfigStore, IntensiveCache,
-    OcrEngineMode, ScreenshotTranslateEngine, SecretVault,
+    atomic_write_file, default_data_dir, resolve_theme_is_dark, AppConfig, ConfigStore,
+    IntensiveCache, OcrEngineMode, ScreenshotTranslateEngine, SecretVault,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::menu::MenuItem;
@@ -52,6 +54,7 @@ pub enum StreamScope {
     ResultCard,
     AskAi,
     QuickAskAi,
+    Background,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,6 +84,8 @@ pub struct ResultCardInitPayload {
 }
 
 const MAX_ASK_AI_HISTORY: usize = 50;
+const MAX_DELETED_SESSION_TOMBSTONES: usize = 256;
+const SESSION_IMAGES_DIR: &str = "session_images";
 
 pub fn now_unix_secs() -> i64 {
     std::time::SystemTime::now()
@@ -107,17 +112,481 @@ pub struct AskAiSessionState {
     pub updated_at: i64,
 }
 
+/// Lightweight sidebar summary for Ask AI history IPC (omits multi-MB screenshots and full Markdown turns).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AskAiSessionSummary {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub preview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_app: Option<String>,
+    pub turn_count: usize,
+    pub has_image: bool,
+    pub updated_at: i64,
+}
+
+fn truncate_preview_line(raw: &str, max_chars: usize) -> String {
+    let Some(first_line) = raw.lines().map(str::trim).find(|l| !l.is_empty()) else {
+        return String::new();
+    };
+    let mut chars = first_line.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+impl AskAiSessionSummary {
+    pub fn from_session(s: &AskAiSessionState, has_offloaded_image: bool) -> Self {
+        let has_image = has_offloaded_image
+            || s.image_data_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .is_some()
+            || s.turns
+                .iter()
+                .any(|t| t.images.iter().any(|u| !u.trim().is_empty()));
+
+        let title = s
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string);
+
+        let preview = if let Some(first_user) = s
+            .turns
+            .iter()
+            .find(|t| t.role == "user" && !t.content.trim().is_empty())
+        {
+            truncate_preview_line(&first_user.content, 34)
+        } else if let Some(sel) = s
+            .selected_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            format!("引用: {}", truncate_preview_line(sel, 28))
+        } else if has_image {
+            "截图提问".to_string()
+        } else {
+            "新会话".to_string()
+        };
+
+        let source_app = s
+            .source_app
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .map(str::to_string);
+
+        Self {
+            session_id: s.session_id.clone(),
+            title,
+            preview,
+            source_app,
+            turn_count: s.turns.len(),
+            has_image,
+            updated_at: s.updated_at,
+        }
+    }
+}
+
+const MAX_IMAGES_PER_TURN: usize = 8;
+
 fn session_has_content(s: &AskAiSessionState) -> bool {
-    s.turns.iter().any(|t| !t.content.trim().is_empty())
+    s.turns
+        .iter()
+        .any(|t| !t.content.trim().is_empty() || t.images.iter().any(|u| !u.trim().is_empty()))
+}
+
+fn session_has_content_with_refs(s: &AskAiSessionState, refs: Option<&SessionImageRefs>) -> bool {
+    session_has_content(s) || refs.map(|r| r.has_turn_images()).unwrap_or(false)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionImageRef {
+    pub filename: String,
+    pub url_hash: Option<[u8; 32]>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionImageRefs {
+    pub header_image: Option<SessionImageRef>,
+    /// Offloaded image refs aligned by turn index (`turn_images[i]` corresponds to `turns[i].images`).
+    pub turn_images: Vec<Vec<SessionImageRef>>,
+}
+
+impl SessionImageRefs {
+    pub fn has_turn_images(&self) -> bool {
+        self.turn_images.iter().any(|imgs| !imgs.is_empty())
+    }
+
+    pub fn has_any_image(&self) -> bool {
+        self.header_image.is_some() || self.has_turn_images()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.has_any_image()
+    }
+
+    pub fn collect_filenames(&self, out: &mut HashSet<String>) {
+        if let Some(ref h) = self.header_image {
+            out.insert(h.filename.clone());
+        }
+        for turn_imgs in &self.turn_images {
+            for r in turn_imgs {
+                out.insert(r.filename.clone());
+            }
+        }
+    }
+}
+
+struct SessionHydrationPlan {
+    session_id: String,
+    header_file: Option<String>,
+    turn_files: Vec<(usize, Vec<String>)>,
+}
+
+impl SessionHydrationPlan {
+    fn is_empty(&self) -> bool {
+        self.header_file.is_none() && self.turn_files.is_empty()
+    }
+}
+
+struct LoadedImageBlob {
+    filename: String,
+    url: String,
+    hash: [u8; 32],
+}
+
+struct LoadedHydration {
+    session_id: String,
+    header: Option<LoadedImageBlob>,
+    turns: Vec<(usize, Vec<LoadedImageBlob>)>,
+}
+
+fn collect_hydration_plan(
+    sess: &AskAiSessionState,
+    refs: Option<&SessionImageRefs>,
+) -> SessionHydrationPlan {
+    let mut header_file = None;
+    let mut turn_files = Vec::new();
+    if let Some(r) = refs {
+        if sess.image_data_url.is_none() {
+            header_file = r.header_image.as_ref().map(|h| h.filename.clone());
+        }
+        for (idx, turn_refs) in r.turn_images.iter().enumerate() {
+            if turn_refs.is_empty() {
+                continue;
+            }
+            let needs_hydrate = sess
+                .turns
+                .get(idx)
+                .map(|t| t.images.is_empty())
+                .unwrap_or(false);
+            if needs_hydrate {
+                let files: Vec<String> = turn_refs.iter().map(|ir| ir.filename.clone()).collect();
+                turn_files.push((idx, files));
+            }
+        }
+    }
+    SessionHydrationPlan {
+        session_id: sess.session_id.clone(),
+        header_file,
+        turn_files,
+    }
+}
+
+fn load_hydration_plan(data_dir: &std::path::Path, plan: SessionHydrationPlan) -> LoadedHydration {
+    let header = plan.header_file.and_then(|filename| {
+        let url = load_session_image_blob(data_dir, &filename)?;
+        let hash = sha256_bytes(url.as_bytes());
+        Some(LoadedImageBlob {
+            filename,
+            url,
+            hash,
+        })
+    });
+    let mut turns = Vec::new();
+    for (idx, fnames) in plan.turn_files {
+        let mut loaded_imgs = Vec::new();
+        for filename in fnames {
+            if let Some(url) = load_session_image_blob(data_dir, &filename) {
+                let hash = sha256_bytes(url.as_bytes());
+                loaded_imgs.push(LoadedImageBlob {
+                    filename,
+                    url,
+                    hash,
+                });
+            }
+        }
+        if !loaded_imgs.is_empty() {
+            turns.push((idx, loaded_imgs));
+        }
+    }
+    LoadedHydration {
+        session_id: plan.session_id,
+        header,
+        turns,
+    }
+}
+
+fn apply_hydration_to_session(
+    sess: &mut AskAiSessionState,
+    active: &mut Option<AskAiSessionState>,
+    refs: &mut HashMap<String, SessionImageRefs>,
+    loaded: LoadedHydration,
+) {
+    if sess.session_id != loaded.session_id {
+        return;
+    }
+    let Some(entry) = refs.get_mut(&loaded.session_id) else {
+        return;
+    };
+
+    if let Some(blob) = loaded.header {
+        let matches = entry
+            .header_image
+            .as_ref()
+            .map(|r| r.filename == blob.filename)
+            .unwrap_or(false);
+        if matches {
+            if let Some(h) = entry.header_image.as_mut() {
+                h.url_hash = Some(blob.hash);
+            }
+            if sess.image_data_url.is_none() {
+                sess.image_data_url = Some(blob.url.clone());
+            }
+            if let Some(cur) = active
+                .as_mut()
+                .filter(|s| s.session_id == loaded.session_id && s.image_data_url.is_none())
+            {
+                cur.image_data_url = Some(blob.url);
+            }
+        }
+    }
+
+    for (idx, loaded_imgs) in loaded.turns {
+        let Some(turn_ref_slot) = entry.turn_images.get_mut(idx) else {
+            continue;
+        };
+        let matches = turn_ref_slot.len() == loaded_imgs.len()
+            && turn_ref_slot
+                .iter()
+                .zip(loaded_imgs.iter())
+                .all(|(r, blob)| r.filename == blob.filename);
+        if !matches {
+            continue;
+        }
+        let mut urls = Vec::with_capacity(loaded_imgs.len());
+        for (slot, blob) in turn_ref_slot.iter_mut().zip(loaded_imgs) {
+            slot.url_hash = Some(blob.hash);
+            urls.push(blob.url);
+        }
+        if let Some(turn) = sess.turns.get_mut(idx).filter(|t| t.images.is_empty()) {
+            turn.images = urls.clone();
+        }
+        if let Some(cur) = active.as_mut().filter(|s| s.session_id == loaded.session_id) {
+            if let Some(turn) = cur.turns.get_mut(idx).filter(|t| t.images.is_empty()) {
+                turn.images = urls;
+            }
+        }
+    }
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.finalize().into()
+}
+
+fn hex_lower_prefix(bytes: &[u8], max_bytes: usize) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let take = bytes.len().min(max_bytes);
+    let mut out = String::with_capacity(take * 2);
+    for &b in &bytes[..take] {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn is_safe_session_image_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('.')
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+}
+
+fn parse_base64_image_data_url(data_url: &str) -> Option<(&'static str, Vec<u8>)> {
+    let trimmed = data_url.trim();
+    let rest = trimmed.strip_prefix("data:")?;
+    let (meta, payload) = rest.split_once(',')?;
+    let mime = meta.strip_suffix(";base64")?.trim().to_ascii_lowercase();
+    let ext = match mime.as_str() {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/bmp" => "bmp",
+        _ => return None,
+    };
+    let clean_b64: String = payload.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(clean_b64.as_bytes())
+        .ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    Some((ext, bytes))
+}
+
+fn save_session_image_blob(data_dir: &std::path::Path, data_url: &str) -> Result<String, String> {
+    let trimmed = data_url.trim();
+    if trimmed.is_empty() {
+        return Err("empty image data url".into());
+    }
+    let (ext, payload_bytes) = match parse_base64_image_data_url(trimmed) {
+        Some((ext, bytes)) => (ext, bytes),
+        None => ("dataurl", trimmed.as_bytes().to_vec()),
+    };
+
+    let mut hasher = Sha256::new();
+    hasher.update(ext.as_bytes());
+    hasher.update(b":");
+    hasher.update(&payload_bytes);
+    let digest = hasher.finalize();
+    let filename = format!("img_{}.{ext}", hex_lower_prefix(&digest, 16));
+
+    let images_dir = data_dir.join(SESSION_IMAGES_DIR);
+    let target = images_dir.join(&filename);
+    if !target.exists() {
+        atomic_write_file(&target, &payload_bytes).map_err(|e| e.to_string())?;
+    }
+    Ok(filename)
+}
+
+fn load_session_image_blob(data_dir: &std::path::Path, filename: &str) -> Option<String> {
+    if !is_safe_session_image_filename(filename) {
+        return None;
+    }
+    let path = data_dir.join(SESSION_IMAGES_DIR).join(filename);
+    let bytes = std::fs::read(&path).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some(format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&bytes)
+        )),
+        "jpg" | "jpeg" => Some(format!(
+            "data:image/jpeg;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&bytes)
+        )),
+        "webp" => Some(format!(
+            "data:image/webp;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&bytes)
+        )),
+        "gif" => Some(format!(
+            "data:image/gif;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&bytes)
+        )),
+        "bmp" => Some(format!(
+            "data:image/bmp;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&bytes)
+        )),
+        "dataurl" => String::from_utf8(bytes)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct AskAiTurnDisk {
+    pub role: String,
+    pub content: String,
+    /// Legacy inline base64 image data URLs (migrated to `image_files` on load/save).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
+    /// Content-addressed filenames inside `data_dir/session_images/`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<WebSearchSource>,
+}
+
+impl AskAiTurnDisk {
+    fn has_content(&self) -> bool {
+        !self.content.trim().is_empty() || !self.images.is_empty() || !self.image_files.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct AskAiSessionDisk {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_text: Option<String>,
+    /// Legacy inline base64 data URL (migrated to `image_file` on load/save).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_data_url: Option<String>,
+    /// Content-addressed filename inside `data_dir/session_images/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub turns: Vec<AskAiTurnDisk>,
+    pub pinned: bool,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+impl AskAiSessionDisk {
+    fn has_content(&self) -> bool {
+        self.turns.iter().any(|t| t.has_content())
+    }
+
+    fn into_state(self, image_data_url: Option<String>, turns: Vec<AskAiTurn>) -> AskAiSessionState {
+        AskAiSessionState {
+            session_id: self.session_id,
+            selected_text: self.selected_text,
+            image_data_url,
+            source_app: self.source_app,
+            title: self.title,
+            turns,
+            pinned: self.pinned,
+            updated_at: self.updated_at,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct AskAiSessionsDisk {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    active: Option<AskAiSessionState>,
+    active: Option<AskAiSessionDisk>,
     #[serde(default)]
-    history: Vec<AskAiSessionState>,
+    history: Vec<AskAiSessionDisk>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -212,14 +681,19 @@ pub struct AppState {
     pub watchdog_stop: Arc<(Mutex<bool>, Condvar)>,
     pub watchdog_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
     pub config_store: ConfigStore,
+    pub config_save_lock: Mutex<()>,
     pub config: Mutex<AppConfig>,
     pub vault: Mutex<SecretVault>,
     pub cache: Mutex<IntensiveCache>,
     pub model_catalog: Mutex<ModelCatalog>,
-    pub active_streams: Mutex<HashMap<String, (StreamScope, CancellationToken)>>,
+    pub active_streams: Mutex<HashMap<String, (u64, StreamScope, CancellationToken)>>,
+    pub next_stream_id: AtomicU64,
     pub pending_card_task: Mutex<Option<ResultCardInitPayload>>,
     pub ask_ai_session: Mutex<Option<AskAiSessionState>>,
     pub ask_ai_history: Mutex<Vec<AskAiSessionState>>,
+    pub ask_ai_image_refs: Mutex<HashMap<String, SessionImageRefs>>,
+    pub deleted_ask_ai_session_ids: Mutex<VecDeque<String>>,
+    pub ask_ai_persist_lock: Mutex<()>,
     pub ask_ai_title_inflight: Mutex<HashSet<String>>,
     pub result_card_pinned: AtomicBool,
     pub ask_ai_pinned: AtomicBool,
@@ -280,20 +754,185 @@ impl AppState {
         let model_catalog = ModelCatalog::open(data_dir.join("models_catalog.json"));
 
         let sessions_path = data_dir.join("ask_ai_sessions.json");
+        let mut loaded_image_refs: HashMap<String, SessionImageRefs> = HashMap::new();
+        let mut needs_session_migration = false;
         let (loaded_active, loaded_history) = std::fs::read_to_string(&sessions_path)
             .ok()
             .and_then(|raw| serde_json::from_str::<AskAiSessionsDisk>(&raw).ok())
             .map(|disk| {
-                let mut hist = disk.history;
-                hist.retain(session_has_content);
-                if hist.len() > MAX_ASK_AI_HISTORY {
-                    hist.truncate(MAX_ASK_AI_HISTORY);
+                let active_state = disk.active.map(|mut d| {
+                    let mut sess_refs = SessionImageRefs::default();
+                    let inline_img = d
+                        .image_data_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let img_url = if let Some(inline) = inline_img {
+                        needs_session_migration = true;
+                        Some(inline)
+                    } else if let Some(fname) = d
+                        .image_file
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| is_safe_session_image_filename(s))
+                    {
+                        if let Some(loaded) = load_session_image_blob(&data_dir, fname) {
+                            let url_hash = Some(sha256_bytes(loaded.as_bytes()));
+                            sess_refs.header_image = Some(SessionImageRef {
+                                filename: fname.to_string(),
+                                url_hash,
+                            });
+                            Some(loaded)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    let mut turns_out = Vec::with_capacity(d.turns.len());
+                    let mut turn_refs_all = Vec::with_capacity(d.turns.len());
+                    for t in std::mem::take(&mut d.turns) {
+                        let inline_turn_imgs: Vec<String> = t
+                            .images
+                            .into_iter()
+                            .map(|u| u.trim().to_string())
+                            .filter(|u| !u.is_empty())
+                            .take(MAX_IMAGES_PER_TURN)
+                            .collect();
+                        let mut this_turn_refs = Vec::new();
+                        let turn_images = if !inline_turn_imgs.is_empty() {
+                            needs_session_migration = true;
+                            inline_turn_imgs
+                        } else {
+                            let mut hydrated = Vec::new();
+                            for fname in t
+                                .image_files
+                                .iter()
+                                .map(|s| s.trim())
+                                .filter(|s| is_safe_session_image_filename(s))
+                            {
+                                if let Some(loaded) = load_session_image_blob(&data_dir, fname) {
+                                    let url_hash = Some(sha256_bytes(loaded.as_bytes()));
+                                    this_turn_refs.push(SessionImageRef {
+                                        filename: fname.to_string(),
+                                        url_hash,
+                                    });
+                                    hydrated.push(loaded);
+                                }
+                            }
+                            hydrated
+                        };
+                        turn_refs_all.push(this_turn_refs);
+                        turns_out.push(AskAiTurn {
+                            role: t.role,
+                            content: t.content,
+                            images: turn_images,
+                            sources: t.sources,
+                        });
+                    }
+                    sess_refs.turn_images = turn_refs_all;
+                    if sess_refs.has_any_image() {
+                        loaded_image_refs.insert(d.session_id.clone(), sess_refs);
+                    }
+                    d.into_state(img_url, turns_out)
+                });
+
+                let mut raw_hist = disk.history;
+                let before_len = raw_hist.len();
+                raw_hist.retain(|d| d.has_content());
+                if raw_hist.len() > MAX_ASK_AI_HISTORY {
+                    raw_hist.truncate(MAX_ASK_AI_HISTORY);
+                    needs_session_migration = true;
+                } else if raw_hist.len() != before_len {
+                    needs_session_migration = true;
                 }
-                (disk.active, hist)
+
+                let hist_states: Vec<AskAiSessionState> = raw_hist
+                    .into_iter()
+                    .map(|mut d| {
+                        let mut sess_refs = SessionImageRefs::default();
+                        let inline_img = d
+                            .image_data_url
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let img_url = if let Some(inline) = inline_img {
+                            // Keep inline temporarily so `persist_ask_ai_sessions()` migrates it to disk and evicts from RAM.
+                            needs_session_migration = true;
+                            Some(inline)
+                        } else {
+                            if let Some(fname) = d
+                                .image_file
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| is_safe_session_image_filename(s))
+                            {
+                                let path = data_dir.join(SESSION_IMAGES_DIR).join(fname);
+                                if path.is_file() {
+                                    sess_refs.header_image = Some(SessionImageRef {
+                                        filename: fname.to_string(),
+                                        url_hash: None,
+                                    });
+                                }
+                            }
+                            None
+                        };
+
+                        let mut turns_out = Vec::with_capacity(d.turns.len());
+                        let mut turn_refs_all = Vec::with_capacity(d.turns.len());
+                        for t in std::mem::take(&mut d.turns) {
+                            let inline_turn_imgs: Vec<String> = t
+                                .images
+                                .into_iter()
+                                .map(|u| u.trim().to_string())
+                                .filter(|u| !u.is_empty())
+                                .take(MAX_IMAGES_PER_TURN)
+                                .collect();
+                            let mut this_turn_refs = Vec::new();
+                            let turn_images = if !inline_turn_imgs.is_empty() {
+                                needs_session_migration = true;
+                                inline_turn_imgs
+                            } else {
+                                for fname in t
+                                    .image_files
+                                    .iter()
+                                    .map(|s| s.trim())
+                                    .filter(|s| is_safe_session_image_filename(s))
+                                {
+                                    let path = data_dir.join(SESSION_IMAGES_DIR).join(fname);
+                                    if path.is_file() {
+                                        this_turn_refs.push(SessionImageRef {
+                                            filename: fname.to_string(),
+                                            url_hash: None,
+                                        });
+                                    }
+                                }
+                                Vec::new()
+                            };
+                            turn_refs_all.push(this_turn_refs);
+                            turns_out.push(AskAiTurn {
+                                role: t.role,
+                                content: t.content,
+                                images: turn_images,
+                                sources: t.sources,
+                            });
+                        }
+                        sess_refs.turn_images = turn_refs_all;
+                        if sess_refs.has_any_image() {
+                            loaded_image_refs.insert(d.session_id.clone(), sess_refs);
+                        }
+                        d.into_state(img_url, turns_out)
+                    })
+                    .collect();
+
+                (active_state, hist_states)
             })
             .unwrap_or((None, Vec::new()));
 
-        Self {
+        let state = Self {
             data_dir,
             frames,
             selection_monitor: Mutex::new(None),
@@ -309,14 +948,19 @@ impl AppState {
             watchdog_stop,
             watchdog_handle: Mutex::new(None),
             config_store,
+            config_save_lock: Mutex::new(()),
             config: Mutex::new(config),
             vault: Mutex::new(vault),
             cache: Mutex::new(cache),
             model_catalog: Mutex::new(model_catalog),
             active_streams: Mutex::new(HashMap::new()),
+            next_stream_id: AtomicU64::new(1),
             pending_card_task: Mutex::new(None),
             ask_ai_session: Mutex::new(loaded_active),
             ask_ai_history: Mutex::new(loaded_history),
+            ask_ai_image_refs: Mutex::new(loaded_image_refs),
+            deleted_ask_ai_session_ids: Mutex::new(VecDeque::new()),
+            ask_ai_persist_lock: Mutex::new(()),
             ask_ai_title_inflight: Mutex::new(HashSet::new()),
             result_card_pinned: AtomicBool::new(false),
             ask_ai_pinned: AtomicBool::new(false),
@@ -333,7 +977,11 @@ impl AppState {
             tray_items: Mutex::new(None),
             active_overlay: Mutex::new(None),
             overlay_capturing: AtomicBool::new(false),
+        };
+        if needs_session_migration {
+            state.persist_ask_ai_sessions();
         }
+        state
     }
 
     pub fn is_shutting_down(&self) -> bool {
@@ -346,7 +994,7 @@ impl AppState {
     }
 
     pub fn has_any_usable_provider(&self) -> bool {
-        let cfg = self.config.lock();
+        let cfg = self.config.lock().clone();
         let vault = self.vault.lock();
         cfg.has_any_usable_provider(&vault)
     }
@@ -376,53 +1024,391 @@ impl AppState {
         }
     }
 
+    /// Persist Ask AI sessions to `ask_ai_sessions.json`, offloading screenshot `imageDataUrl`
+    /// and per-turn `images` blobs into `data_dir/session_images/`, evicting offloaded images from
+    /// archived in-memory history entries, and cleaning up orphaned image files.
+    /// Lock order is strictly `ask_ai_persist_lock` -> `ask_ai_session` -> `ask_ai_history` -> `ask_ai_image_refs`.
     pub fn persist_ask_ai_sessions(&self) {
-        let active = self.ask_ai_session.lock().clone();
-        let mut history = self.ask_ai_history.lock().clone();
-        history.retain(session_has_content);
-        let disk = AskAiSessionsDisk { active, history };
+        let _persist_guard = self.ask_ai_persist_lock.lock();
+        let (active, mut history, image_refs_snapshot) = {
+            let active = self.ask_ai_session.lock();
+            let history = self.ask_ai_history.lock();
+            let image_refs = self.ask_ai_image_refs.lock();
+            (active.clone(), history.clone(), image_refs.clone())
+        };
+        history.retain(|s| session_has_content_with_refs(s, image_refs_snapshot.get(&s.session_id)));
+        if history.len() > MAX_ASK_AI_HISTORY {
+            history.truncate(MAX_ASK_AI_HISTORY);
+        }
+
+        let mut newly_offloaded_headers: Vec<(String, SessionImageRef, String)> = Vec::new();
+        let mut newly_offloaded_turns: Vec<(String, usize, Vec<SessionImageRef>, Vec<String>)> =
+            Vec::new();
+        let mut live_files: HashSet<String> = HashSet::new();
+        let images_dir = self.data_dir.join(SESSION_IMAGES_DIR);
+
+        let mut to_disk = |s: AskAiSessionState| -> AskAiSessionDisk {
+            let sid = s.session_id.clone();
+            let existing_sess_refs = image_refs_snapshot.get(&sid);
+
+            let inline_img = s
+                .image_data_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .map(str::to_string);
+
+            let (disk_inline, disk_file) = if let Some(url) = inline_img {
+                let url_hash = sha256_bytes(url.as_bytes());
+                let cached_existing = existing_sess_refs
+                    .and_then(|r| r.header_image.as_ref())
+                    .filter(|r| {
+                        r.url_hash == Some(url_hash)
+                            && is_safe_session_image_filename(&r.filename)
+                            && images_dir.join(&r.filename).is_file()
+                    })
+                    .map(|r| r.filename.clone());
+
+                if let Some(fname) = cached_existing {
+                    live_files.insert(fname.clone());
+                    newly_offloaded_headers.push((
+                        sid.clone(),
+                        SessionImageRef {
+                            filename: fname.clone(),
+                            url_hash: Some(url_hash),
+                        },
+                        url,
+                    ));
+                    (None, Some(fname))
+                } else {
+                    match save_session_image_blob(&self.data_dir, &url) {
+                        Ok(fname) => {
+                            live_files.insert(fname.clone());
+                            newly_offloaded_headers.push((
+                                sid.clone(),
+                                SessionImageRef {
+                                    filename: fname.clone(),
+                                    url_hash: Some(url_hash),
+                                },
+                                url,
+                            ));
+                            (None, Some(fname))
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "failed to offload session image; keeping inline fallback");
+                            (Some(url), None)
+                        }
+                    }
+                }
+            } else if let Some(existing_header) =
+                existing_sess_refs.and_then(|r| r.header_image.as_ref())
+            {
+                if is_safe_session_image_filename(&existing_header.filename) {
+                    live_files.insert(existing_header.filename.clone());
+                    (None, Some(existing_header.filename.clone()))
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            };
+
+            let mut disk_turns = Vec::with_capacity(s.turns.len());
+            for (idx, t) in s.turns.into_iter().enumerate() {
+                let inline_turn_imgs: Vec<String> = t
+                    .images
+                    .into_iter()
+                    .map(|u| u.trim().to_string())
+                    .filter(|u| !u.is_empty())
+                    .take(MAX_IMAGES_PER_TURN)
+                    .collect();
+                let existing_turn_refs = existing_sess_refs
+                    .and_then(|r| r.turn_images.get(idx))
+                    .map(|v| v.as_slice());
+
+                let (disk_turn_inline, disk_turn_files) = if !inline_turn_imgs.is_empty() {
+                    let mut offloaded_refs = Vec::with_capacity(inline_turn_imgs.len());
+                    let mut offloaded_files = Vec::with_capacity(inline_turn_imgs.len());
+                    let mut all_offloaded = true;
+                    for (img_i, url) in inline_turn_imgs.iter().enumerate() {
+                        let url_hash = sha256_bytes(url.as_bytes());
+                        let cached_fname = existing_turn_refs
+                            .and_then(|refs| refs.get(img_i))
+                            .filter(|r| {
+                                r.url_hash == Some(url_hash)
+                                    && is_safe_session_image_filename(&r.filename)
+                                    && images_dir.join(&r.filename).is_file()
+                            })
+                            .map(|r| r.filename.clone());
+                        let fname_res = match cached_fname {
+                            Some(f) => Ok(f),
+                            None => save_session_image_blob(&self.data_dir, url),
+                        };
+                        match fname_res {
+                            Ok(fname) => {
+                                live_files.insert(fname.clone());
+                                offloaded_files.push(fname.clone());
+                                offloaded_refs.push(SessionImageRef {
+                                    filename: fname,
+                                    url_hash: Some(url_hash),
+                                });
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = %e, "failed to offload turn image; keeping inline fallback");
+                                all_offloaded = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_offloaded {
+                        newly_offloaded_turns.push((
+                            sid.clone(),
+                            idx,
+                            offloaded_refs,
+                            inline_turn_imgs,
+                        ));
+                        (Vec::new(), offloaded_files)
+                    } else {
+                        (inline_turn_imgs, Vec::new())
+                    }
+                } else if let Some(refs) = existing_turn_refs.filter(|v| !v.is_empty()) {
+                    let mut kept_files = Vec::with_capacity(refs.len());
+                    for r in refs {
+                        if is_safe_session_image_filename(&r.filename) {
+                            live_files.insert(r.filename.clone());
+                            kept_files.push(r.filename.clone());
+                        }
+                    }
+                    (Vec::new(), kept_files)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+
+                disk_turns.push(AskAiTurnDisk {
+                    role: t.role,
+                    content: t.content,
+                    images: disk_turn_inline,
+                    image_files: disk_turn_files,
+                    sources: t.sources,
+                });
+            }
+
+            AskAiSessionDisk {
+                session_id: s.session_id,
+                selected_text: s.selected_text,
+                image_data_url: disk_inline,
+                image_file: disk_file,
+                source_app: s.source_app,
+                title: s.title,
+                turns: disk_turns,
+                pinned: s.pinned,
+                updated_at: s.updated_at,
+            }
+        };
+
+        let disk = AskAiSessionsDisk {
+            active: active.map(&mut to_disk),
+            history: history.into_iter().map(&mut to_disk).collect(),
+        };
+
         let Ok(json) = serde_json::to_string_pretty(&disk) else {
             return;
         };
         let path = self.data_dir.join("ask_ai_sessions.json");
-        let tmp = self.data_dir.join("ask_ai_sessions.json.tmp");
-        let _ = std::fs::create_dir_all(&self.data_dir);
-        if std::fs::write(&tmp, &json).is_ok() {
-            if std::fs::rename(&tmp, &path).is_err() {
-                let _ = std::fs::write(&path, &json);
-                let _ = std::fs::remove_file(&tmp);
+        if let Err(e) = atomic_write_file(&path, json.as_bytes()) {
+            tracing::warn!(error = %e, "failed to persist ask_ai_sessions.json");
+            return;
+        }
+
+        // Sync confirmed offloaded refs, safely evict archived history image blobs from RAM
+        // ONLY when their inline URL(s) still match the confirmed offloaded payload,
+        // prune stale session refs, and collect any concurrently added refs before GC.
+        {
+            let active = self.ask_ai_session.lock();
+            let mut hist = self.ask_ai_history.lock();
+            let mut refs = self.ask_ai_image_refs.lock();
+
+            let mut live_ids: HashSet<String> = HashSet::new();
+            if let Some(cur) = active.as_ref() {
+                live_ids.insert(cur.session_id.clone());
             }
-        } else {
-            let _ = std::fs::write(&path, &json);
+            for item in hist.iter() {
+                live_ids.insert(item.session_id.clone());
+            }
+
+            for (sid, img_ref, orig_url) in newly_offloaded_headers {
+                if let Some(cur) = active.as_ref().filter(|s| s.session_id == sid) {
+                    if cur.image_data_url.as_deref().map(str::trim) == Some(orig_url.as_str()) {
+                        refs.entry(sid).or_default().header_image = Some(img_ref);
+                    }
+                } else if let Some(archived) = hist.iter_mut().find(|s| s.session_id == sid) {
+                    if archived.image_data_url.as_deref().map(str::trim) == Some(orig_url.as_str())
+                    {
+                        refs.entry(sid).or_default().header_image = Some(img_ref);
+                        archived.image_data_url = None;
+                    }
+                }
+            }
+
+            for (sid, turn_idx, img_refs, orig_urls) in newly_offloaded_turns {
+                let matches_urls = |turn: &AskAiTurn| {
+                    let cur_trimmed: Vec<&str> = turn
+                        .images
+                        .iter()
+                        .map(|u| u.trim())
+                        .filter(|u| !u.is_empty())
+                        .collect();
+                    cur_trimmed.len() == orig_urls.len()
+                        && cur_trimmed
+                            .iter()
+                            .zip(orig_urls.iter())
+                            .all(|(a, b)| *a == b.as_str())
+                };
+                if let Some(cur) = active.as_ref().filter(|s| s.session_id == sid) {
+                    if let Some(turn) = cur.turns.get(turn_idx) {
+                        if matches_urls(turn) {
+                            let slot = refs.entry(sid).or_default();
+                            if slot.turn_images.len() <= turn_idx {
+                                slot.turn_images.resize_with(turn_idx + 1, Vec::new);
+                            }
+                            slot.turn_images[turn_idx] = img_refs;
+                        }
+                    }
+                } else if let Some(archived) = hist.iter_mut().find(|s| s.session_id == sid) {
+                    if let Some(turn) = archived.turns.get_mut(turn_idx) {
+                        if matches_urls(turn) {
+                            let slot = refs.entry(sid).or_default();
+                            if slot.turn_images.len() <= turn_idx {
+                                slot.turn_images.resize_with(turn_idx + 1, Vec::new);
+                            }
+                            slot.turn_images[turn_idx] = img_refs;
+                            turn.images.clear();
+                        }
+                    }
+                }
+            }
+
+            refs.retain(|sid, r| live_ids.contains(sid) && !r.is_empty());
+            for img_refs in refs.values() {
+                img_refs.collect_filenames(&mut live_files);
+            }
+        }
+
+        // Clean up orphaned image files under `data_dir/session_images/`
+        if let Ok(entries) = std::fs::read_dir(&images_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if name.starts_with('.') {
+                    continue;
+                }
+                if !live_files.contains(name) {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
         }
     }
 
-    pub fn archive_ask_ai_session(&self, mut session: AskAiSessionState) {
-        if !session_has_content(&session) {
+    fn archive_session_into_history(
+        hist: &mut Vec<AskAiSessionState>,
+        refs: &HashMap<String, SessionImageRefs>,
+        mut session: AskAiSessionState,
+    ) {
+        if !session_has_content_with_refs(&session, refs.get(&session.session_id)) {
             return;
         }
         if session.updated_at == 0 {
             session.updated_at = now_unix_secs();
         }
+        if let Some(pos) = hist.iter().position(|s| s.session_id == session.session_id) {
+            hist.remove(pos);
+        }
+        hist.insert(0, session);
+        if hist.len() > MAX_ASK_AI_HISTORY {
+            hist.truncate(MAX_ASK_AI_HISTORY);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn archive_ask_ai_session(&self, session: AskAiSessionState) {
+        let refs_snap = self.ask_ai_image_refs.lock().clone();
+        if !session_has_content_with_refs(&session, refs_snap.get(&session.session_id)) {
+            return;
+        }
         {
             let mut hist = self.ask_ai_history.lock();
-            if let Some(pos) = hist.iter().position(|s| s.session_id == session.session_id) {
-                hist.remove(pos);
-            }
-            hist.insert(0, session);
-            if hist.len() > MAX_ASK_AI_HISTORY {
-                hist.truncate(MAX_ASK_AI_HISTORY);
-            }
+            let refs = self.ask_ai_image_refs.lock();
+            Self::archive_session_into_history(&mut hist, &refs, session);
         }
         self.persist_ask_ai_sessions();
     }
 
     /// Persist updates to the active Ask AI session while preserving authoritative window pin state
     /// and preventing stale async saves from a previous session from clobbering a newly switched one.
+    /// Lock order is strictly `ask_ai_session` -> `ask_ai_history` -> `ask_ai_image_refs`.
     pub fn save_ask_ai_session_state(&self, mut session: AskAiSessionState) {
         let pinned = self.is_window_pinned("ask-ai");
         session.pinned = pinned;
         session.updated_at = now_unix_secs();
+        session.image_data_url = session
+            .image_data_url
+            .take()
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty());
+        for t in &mut session.turns {
+            t.images = std::mem::take(&mut t.images)
+                .into_iter()
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty())
+                .take(MAX_IMAGES_PER_TURN)
+                .collect();
+        }
+        let incoming_img_hash = session
+            .image_data_url
+            .as_deref()
+            .map(|u| sha256_bytes(u.as_bytes()));
+        let incoming_turn_hashes: Vec<Vec<[u8; 32]>> = session
+            .turns
+            .iter()
+            .map(|t| t.images.iter().map(|u| sha256_bytes(u.as_bytes())).collect())
+            .collect();
+
+        let sync_image_refs = |refs: &mut HashMap<String, SessionImageRefs>, sid: &str| {
+            let Some(entry) = refs.get_mut(sid) else {
+                return;
+            };
+            match incoming_img_hash {
+                None => entry.header_image = None,
+                Some(hash) => {
+                    if entry.header_image.as_ref().and_then(|r| r.url_hash) != Some(hash) {
+                        entry.header_image = None;
+                    }
+                }
+            }
+            if entry.turn_images.len() > incoming_turn_hashes.len() {
+                entry.turn_images.truncate(incoming_turn_hashes.len());
+            }
+            for (idx, turn_hashes) in incoming_turn_hashes.iter().enumerate() {
+                if let Some(slot) = entry.turn_images.get_mut(idx) {
+                    let matches = slot.len() == turn_hashes.len()
+                        && slot
+                            .iter()
+                            .zip(turn_hashes.iter())
+                            .all(|(r, h)| r.url_hash == Some(*h));
+                    if !matches {
+                        slot.clear();
+                    }
+                }
+            }
+            if entry.is_empty() {
+                refs.remove(sid);
+            }
+        };
         let incoming_has_title = session
             .title
             .as_deref()
@@ -432,10 +1418,18 @@ impl AppState {
 
         {
             let mut active = self.ask_ai_session.lock();
+            if self
+                .deleted_ask_ai_session_ids
+                .lock()
+                .iter()
+                .any(|id| id == &session.session_id)
+            {
+                return;
+            }
             if let Some(cur) = active.as_ref() {
                 if !cur.session_id.is_empty() && cur.session_id != session.session_id {
-                    drop(active);
                     let mut hist = self.ask_ai_history.lock();
+                    sync_image_refs(&mut self.ask_ai_image_refs.lock(), &session.session_id);
                     if let Some(archived) =
                         hist.iter_mut().find(|s| s.session_id == session.session_id)
                     {
@@ -450,15 +1444,14 @@ impl AppState {
                             }
                         }
                         *archived = session;
-                    } else {
-                        if session_has_content(&session) {
-                            hist.insert(0, session);
-                            if hist.len() > MAX_ASK_AI_HISTORY {
-                                hist.truncate(MAX_ASK_AI_HISTORY);
-                            }
+                    } else if session_has_content(&session) {
+                        hist.insert(0, session);
+                        if hist.len() > MAX_ASK_AI_HISTORY {
+                            hist.truncate(MAX_ASK_AI_HISTORY);
                         }
                     }
                     drop(hist);
+                    drop(active);
                     self.persist_ask_ai_sessions();
                     return;
                 }
@@ -473,12 +1466,14 @@ impl AppState {
                     }
                 }
             }
+            sync_image_refs(&mut self.ask_ai_image_refs.lock(), &session.session_id);
             *active = Some(session);
         }
         self.persist_ask_ai_sessions();
     }
 
-    /// Mark a titleless session as having title generation in-flight. Never holds two locks at once.
+    /// Mark a titleless session as having title generation in-flight.
+    /// Lock order is strictly `ask_ai_session` -> `ask_ai_history` (released before `ask_ai_title_inflight`).
     pub fn try_begin_session_title_generation(&self, session_id: &str) -> bool {
         let sid = session_id.trim();
         if sid.is_empty() || self.is_shutting_down() {
@@ -492,16 +1487,11 @@ impl AppState {
                 .is_some()
         };
 
-        let found_in_active = {
+        let already_titled = {
             let active = self.ask_ai_session.lock();
-            active
-                .as_ref()
-                .filter(|s| s.session_id == sid)
-                .map(has_title)
-        };
-        let already_titled = match found_in_active {
-            Some(titled) => titled,
-            None => {
+            if let Some(cur) = active.as_ref().filter(|s| s.session_id == sid) {
+                has_title(cur)
+            } else {
                 let hist = self.ask_ai_history.lock();
                 match hist.iter().find(|s| s.session_id == sid) {
                     Some(s) => has_title(s),
@@ -519,7 +1509,7 @@ impl AppState {
         self.ask_ai_title_inflight.lock().remove(session_id.trim());
     }
 
-    /// Persist a generated title onto either the active session or an archived history session.
+    /// Persist a generated title onto either the active session or an archived history session atomically.
     pub fn set_ask_ai_session_title(&self, session_id: &str, title: String) -> bool {
         let sid = session_id.trim();
         let trimmed = title.trim();
@@ -528,108 +1518,88 @@ impl AppState {
         }
         let updated = {
             let mut active = self.ask_ai_session.lock();
-            if let Some(cur) = active.as_mut() {
-                if cur.session_id == sid {
-                    cur.title = Some(trimmed.to_string());
+            if let Some(cur) = active.as_mut().filter(|s| s.session_id == sid) {
+                cur.title = Some(trimmed.to_string());
+                true
+            } else {
+                let mut hist = self.ask_ai_history.lock();
+                if let Some(archived) = hist.iter_mut().find(|s| s.session_id == sid) {
+                    archived.title = Some(trimmed.to_string());
                     true
                 } else {
                     false
                 }
-            } else {
-                false
             }
         };
         if updated {
             self.persist_ask_ai_sessions();
-            return true;
         }
-        let updated_hist = {
-            let mut hist = self.ask_ai_history.lock();
-            if let Some(archived) = hist.iter_mut().find(|s| s.session_id == sid) {
-                archived.title = Some(trimmed.to_string());
-                true
-            } else {
-                false
-            }
-        };
-        if updated_hist {
-            self.persist_ask_ai_sessions();
-        }
-        updated_hist
+        updated
     }
 
-    /// Switch the active Ask AI session to an archived history entry, archiving the current
-    /// non-empty session and syncing both `AppState` and the returned session to `actual_pinned`.
+    /// Switch the active Ask AI session to an archived history entry atomically, archiving the current
+    /// non-empty session, hydrating any offloaded screenshot/turn image blobs without TOCTOU races,
+    /// and syncing both `AppState` and the returned session to `actual_pinned`.
+    /// Lock order is strictly `ask_ai_session` -> `ask_ai_history` -> `ask_ai_image_refs`.
     pub fn switch_ask_ai_session_state(
         &self,
         session_id: &str,
         actual_pinned: bool,
     ) -> Result<AskAiSessionState, String> {
-        {
+        let (mut chosen, plan) = {
             let mut active = self.ask_ai_session.lock();
             if let Some(cur) = active.as_mut() {
                 if cur.session_id == session_id {
+                    self.ask_ai_pinned.store(actual_pinned, Ordering::SeqCst);
                     cur.pinned = actual_pinned;
-                    let ret = cur.clone();
-                    drop(active);
-                    self.set_window_pinned_state("ask-ai", actual_pinned);
-                    self.persist_ask_ai_sessions();
-                    return Ok(ret);
+                    let refs = self.ask_ai_image_refs.lock();
+                    let plan = collect_hydration_plan(cur, refs.get(session_id));
+                    (cur.clone(), plan)
+                } else {
+                    let mut hist = self.ask_ai_history.lock();
+                    let refs = self.ask_ai_image_refs.lock();
+                    let Some(pos) = hist.iter().position(|s| s.session_id == session_id) else {
+                        return Err("未找到指定历史会话".into());
+                    };
+                    let mut chosen = hist.remove(pos);
+                    if let Some(prev) = active.take() {
+                        Self::archive_session_into_history(&mut hist, &refs, prev);
+                    }
+                    self.ask_ai_pinned.store(actual_pinned, Ordering::SeqCst);
+                    chosen.pinned = actual_pinned;
+                    let plan = collect_hydration_plan(&chosen, refs.get(&chosen.session_id));
+                    *active = Some(chosen.clone());
+                    (chosen, plan)
                 }
+            } else {
+                let mut hist = self.ask_ai_history.lock();
+                let refs = self.ask_ai_image_refs.lock();
+                let Some(pos) = hist.iter().position(|s| s.session_id == session_id) else {
+                    return Err("未找到指定历史会话".into());
+                };
+                let mut chosen = hist.remove(pos);
+                self.ask_ai_pinned.store(actual_pinned, Ordering::SeqCst);
+                chosen.pinned = actual_pinned;
+                let plan = collect_hydration_plan(&chosen, refs.get(&chosen.session_id));
+                *active = Some(chosen.clone());
+                (chosen, plan)
             }
+        };
+
+        if !plan.is_empty() {
+            let loaded = load_hydration_plan(&self.data_dir, plan);
+            let mut active = self.ask_ai_session.lock();
+            let mut refs = self.ask_ai_image_refs.lock();
+            apply_hydration_to_session(&mut chosen, &mut active, &mut refs, loaded);
         }
 
-        let mut chosen = {
-            let mut hist = self.ask_ai_history.lock();
-            let Some(pos) = hist.iter().position(|s| s.session_id == session_id) else {
-                return Err("未找到指定历史会话".into());
-            };
-            let chosen = hist.remove(pos);
-            let current = self.ask_ai_session.lock().clone();
-            if let Some(mut cur) = current {
-                if session_has_content(&cur) && !hist.iter().any(|s| s.session_id == cur.session_id)
-                {
-                    if cur.updated_at == 0 {
-                        cur.updated_at = now_unix_secs();
-                    }
-                    hist.insert(0, cur);
-                    if hist.len() > MAX_ASK_AI_HISTORY {
-                        hist.truncate(MAX_ASK_AI_HISTORY);
-                    }
-                }
-            }
-            chosen
-        };
-        self.set_window_pinned_state("ask-ai", actual_pinned);
-        chosen.pinned = actual_pinned;
-        *self.ask_ai_session.lock() = Some(chosen.clone());
         self.persist_ask_ai_sessions();
         Ok(chosen)
     }
 
-    /// Create a brand-new empty Ask AI session, archiving the current non-empty session first.
+    /// Create a brand-new empty Ask AI session atomically, archiving the current non-empty session first.
     pub fn create_new_ask_ai_session_state(&self, actual_pinned: bool) -> AskAiSessionState {
         self.cancel_streams_in_scope(StreamScope::AskAi);
-        let prev = self.ask_ai_session.lock().clone();
-        if let Some(prev) = prev {
-            if session_has_content(&prev) {
-                let mut archived = prev;
-                if archived.updated_at == 0 {
-                    archived.updated_at = now_unix_secs();
-                }
-                let mut hist = self.ask_ai_history.lock();
-                if let Some(pos) = hist
-                    .iter()
-                    .position(|s| s.session_id == archived.session_id)
-                {
-                    hist.remove(pos);
-                }
-                hist.insert(0, archived);
-                if hist.len() > MAX_ASK_AI_HISTORY {
-                    hist.truncate(MAX_ASK_AI_HISTORY);
-                }
-            }
-        }
         let next = AskAiSessionState {
             session_id: uuid::Uuid::new_v4().to_string(),
             selected_text: None,
@@ -640,24 +1610,27 @@ impl AppState {
             pinned: actual_pinned,
             updated_at: now_unix_secs(),
         };
-        self.set_window_pinned_state("ask-ai", actual_pinned);
-        *self.ask_ai_session.lock() = Some(next.clone());
+        {
+            let mut active = self.ask_ai_session.lock();
+            if let Some(prev) = active.take() {
+                let mut hist = self.ask_ai_history.lock();
+                let refs = self.ask_ai_image_refs.lock();
+                Self::archive_session_into_history(&mut hist, &refs, prev);
+            }
+            self.ask_ai_pinned.store(actual_pinned, Ordering::SeqCst);
+            *active = Some(next.clone());
+        }
         self.persist_ask_ai_sessions();
         next
     }
 
-    /// Start a new Ask AI session from a selection / screenshot payload without holding any lock
-    /// across `archive_ask_ai_session` / `persist_ask_ai_sessions` (prevents same-thread deadlock).
+    /// Start a new Ask AI session from a selection / screenshot payload atomically with a single disk flush.
     pub fn start_selection_ask_ai_session(
         &self,
         payload: TextPayload,
         pinned: bool,
     ) -> AskAiSessionState {
         self.cancel_streams_in_scope(StreamScope::QuickAskAi);
-        let prev = self.ask_ai_session.lock().clone();
-        if let Some(prev) = prev {
-            self.archive_ask_ai_session(prev);
-        }
         let next = AskAiSessionState {
             session_id: uuid::Uuid::new_v4().to_string(),
             selected_text: Some(payload.text),
@@ -668,14 +1641,21 @@ impl AppState {
             pinned,
             updated_at: now_unix_secs(),
         };
-        *self.ask_ai_session.lock() = Some(next.clone());
+        {
+            let mut active = self.ask_ai_session.lock();
+            if let Some(prev) = active.take() {
+                let mut hist = self.ask_ai_history.lock();
+                let refs = self.ask_ai_image_refs.lock();
+                Self::archive_session_into_history(&mut hist, &refs, prev);
+            }
+            *active = Some(next.clone());
+        }
         *self.quick_ask_ai_session_id.lock() = Some(next.session_id.clone());
         self.persist_ask_ai_sessions();
         next
     }
 
-    /// Start a new Ask AI session with an attached screenshot image without holding any lock
-    /// across `archive_ask_ai_session` / `persist_ask_ai_sessions`.
+    /// Start a new Ask AI session with an attached screenshot image atomically with a single disk flush.
     pub fn start_image_ask_ai_session(
         &self,
         image_data_url: String,
@@ -683,10 +1663,6 @@ impl AppState {
         pinned: bool,
     ) -> AskAiSessionState {
         self.cancel_streams_in_scope(StreamScope::QuickAskAi);
-        let prev = self.ask_ai_session.lock().clone();
-        if let Some(prev) = prev {
-            self.archive_ask_ai_session(prev);
-        }
         let next = AskAiSessionState {
             session_id: uuid::Uuid::new_v4().to_string(),
             selected_text: None,
@@ -697,72 +1673,140 @@ impl AppState {
             pinned,
             updated_at: now_unix_secs(),
         };
-        *self.ask_ai_session.lock() = Some(next.clone());
+        {
+            let mut active = self.ask_ai_session.lock();
+            if let Some(prev) = active.take() {
+                let mut hist = self.ask_ai_history.lock();
+                let refs = self.ask_ai_image_refs.lock();
+                Self::archive_session_into_history(&mut hist, &refs, prev);
+            }
+            *active = Some(next.clone());
+        }
         *self.quick_ask_ai_session_id.lock() = Some(next.session_id.clone());
         self.persist_ask_ai_sessions();
         next
     }
 
-    /// Lookup a session by ID across active session and history, falling back to active session.
+    /// Lookup a session by ID across active session and history atomically, falling back to active session,
+    /// hydrating any offloaded screenshot/turn image blobs from disk when needed.
     pub fn get_session_by_id_or_active(&self, session_id: Option<&str>) -> Option<AskAiSessionState> {
-        let active = self.ask_ai_session.lock().clone();
-        if let Some(target_id) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(ref cur) = active {
-                if cur.session_id == target_id {
-                    return Some(cur.clone());
-                }
-            }
-            if let Some(found) = self
-                .ask_ai_history
-                .lock()
-                .iter()
-                .find(|s| s.session_id == target_id)
-                .cloned()
+        let (mut found, plan) = {
+            let active = self.ask_ai_session.lock();
+            let hist = self.ask_ai_history.lock();
+            let refs = self.ask_ai_image_refs.lock();
+            let target = if let Some(target_id) = session_id.map(str::trim).filter(|s| !s.is_empty())
             {
-                return Some(found);
-            }
+                if let Some(cur) = active.as_ref().filter(|s| s.session_id == target_id) {
+                    Some(cur.clone())
+                } else {
+                    hist.iter().find(|s| s.session_id == target_id).cloned()
+                }
+                .or_else(|| active.clone())
+            } else {
+                active.clone()
+            };
+            let sess = target?;
+            let plan = collect_hydration_plan(&sess, refs.get(&sess.session_id));
+            (sess, plan)
+        };
+        if !plan.is_empty() {
+            let loaded = load_hydration_plan(&self.data_dir, plan);
+            let mut active = self.ask_ai_session.lock();
+            let mut refs = self.ask_ai_image_refs.lock();
+            apply_hydration_to_session(&mut found, &mut active, &mut refs, loaded);
         }
-        active
+        Some(found)
     }
 
-    /// Return all non-empty sessions (active + archived history), deduplicated by `session_id`.
+    /// Return lightweight summaries of all non-empty sessions (active + archived history) atomically,
+    /// deduplicated by `session_id`, without cloning full Markdown turns or screenshot data URLs.
+    pub fn get_ask_ai_history_summaries(&self) -> Vec<AskAiSessionSummary> {
+        let active = self.ask_ai_session.lock();
+        let history = self.ask_ai_history.lock();
+        let image_refs = self.ask_ai_image_refs.lock();
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        if let Some(act) = active.as_ref() {
+            let r = image_refs.get(&act.session_id);
+            if session_has_content_with_refs(act, r) && seen.insert(act.session_id.clone()) {
+                out.push(AskAiSessionSummary::from_session(
+                    act,
+                    r.map(|ir| ir.has_any_image()).unwrap_or(false),
+                ));
+            }
+        }
+        for item in history.iter() {
+            let r = image_refs.get(&item.session_id);
+            if session_has_content_with_refs(item, r) && seen.insert(item.session_id.clone()) {
+                out.push(AskAiSessionSummary::from_session(
+                    item,
+                    r.map(|ir| ir.has_any_image()).unwrap_or(false),
+                ));
+            }
+        }
+        out
+    }
+
+    /// Return all non-empty sessions (active + archived history) atomically, deduplicated by `session_id`.
+    #[cfg(test)]
     pub fn get_all_ask_ai_sessions(&self) -> Vec<AskAiSessionState> {
-        let active = self.ask_ai_session.lock().clone();
-        let history = self.ask_ai_history.lock().clone();
+        let (active, history, refs) = {
+            let active = self.ask_ai_session.lock();
+            let history = self.ask_ai_history.lock();
+            let refs = self.ask_ai_image_refs.lock();
+            (active.clone(), history.clone(), refs.clone())
+        };
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
         if let Some(act) = active {
-            if session_has_content(&act) && seen.insert(act.session_id.clone()) {
+            if session_has_content_with_refs(&act, refs.get(&act.session_id))
+                && seen.insert(act.session_id.clone())
+            {
                 out.push(act);
             }
         }
         for item in history {
-            if session_has_content(&item) && seen.insert(item.session_id.clone()) {
+            if session_has_content_with_refs(&item, refs.get(&item.session_id))
+                && seen.insert(item.session_id.clone())
+            {
                 out.push(item);
             }
         }
         out
     }
 
-    /// Delete an Ask AI session (active or archived) and return the resulting active session.
+    /// Delete an Ask AI session (active or archived) atomically and return the resulting active session
+    /// (hydrating its offloaded screenshot and per-turn images if a history entry was promoted).
     pub fn delete_ask_ai_session_state(
         &self,
         session_id: &str,
         actual_pinned: bool,
     ) -> AskAiSessionState {
-        let is_active = self
-            .ask_ai_session
-            .lock()
-            .as_ref()
-            .map(|s| s.session_id == session_id)
-            .unwrap_or(false);
+        let mut cancelled_active = false;
+        let (mut result, plan) = {
+            let mut active = self.ask_ai_session.lock();
+            let mut hist = self.ask_ai_history.lock();
+            let mut refs = self.ask_ai_image_refs.lock();
+            {
+                let mut deleted = self.deleted_ask_ai_session_ids.lock();
+                if !session_id.is_empty() && !deleted.iter().any(|id| id == session_id) {
+                    if deleted.len() >= MAX_DELETED_SESSION_TOMBSTONES {
+                        deleted.pop_front();
+                    }
+                    deleted.push_back(session_id.to_string());
+                }
+            }
+            refs.remove(session_id);
 
-        let result = if is_active {
-            self.cancel_streams_in_scope(StreamScope::AskAi);
-            let mut next = {
-                let mut hist = self.ask_ai_history.lock();
-                hist.retain(|s| s.session_id != session_id);
-                if !hist.is_empty() {
+            let is_active = active
+                .as_ref()
+                .map(|s| s.session_id == session_id)
+                .unwrap_or(false);
+
+            hist.retain(|s| s.session_id != session_id);
+            let next_sess = if is_active {
+                cancelled_active = true;
+                let mut next = if !hist.is_empty() {
                     hist.remove(0)
                 } else {
                     AskAiSessionState {
@@ -775,18 +1819,12 @@ impl AppState {
                         pinned: actual_pinned,
                         updated_at: now_unix_secs(),
                     }
-                }
-            };
-            next.pinned = actual_pinned;
-            self.set_window_pinned_state("ask-ai", actual_pinned);
-            *self.ask_ai_session.lock() = Some(next.clone());
-            next
-        } else {
-            self.ask_ai_history
-                .lock()
-                .retain(|s| s.session_id != session_id);
-            let mut active = self.ask_ai_session.lock();
-            if let Some(cur) = active.as_mut() {
+                };
+                next.pinned = actual_pinned;
+                self.ask_ai_pinned.store(actual_pinned, Ordering::SeqCst);
+                *active = Some(next.clone());
+                next
+            } else if let Some(cur) = active.as_mut() {
                 cur.pinned = actual_pinned;
                 cur.clone()
             } else {
@@ -802,10 +1840,44 @@ impl AppState {
                 };
                 *active = Some(fresh.clone());
                 fresh
-            }
+            };
+            let plan = collect_hydration_plan(&next_sess, refs.get(&next_sess.session_id));
+            (next_sess, plan)
         };
+        if !plan.is_empty() {
+            let loaded = load_hydration_plan(&self.data_dir, plan);
+            let mut active = self.ask_ai_session.lock();
+            let mut refs = self.ask_ai_image_refs.lock();
+            apply_hydration_to_session(&mut result, &mut active, &mut refs, loaded);
+        }
+        let mut cleared_quick = false;
+        {
+            let mut qid = self.quick_ask_ai_session_id.lock();
+            if qid.as_deref() == Some(session_id) {
+                *qid = None;
+                cleared_quick = true;
+            }
+        }
+        if !session_id.is_empty() {
+            let _ = self.cancel_stream(&format!("title-gen-{session_id}"));
+        }
+        if cleared_quick {
+            self.cancel_streams_in_scope(StreamScope::QuickAskAi);
+        }
+        if cancelled_active {
+            self.cancel_streams_in_scope(StreamScope::AskAi);
+        }
         self.persist_ask_ai_sessions();
         result
+    }
+
+    /// Cancel stale ResultCard streams and install `task` as the pending card task synchronously.
+    /// Call this BEFORE spawning parallel background work (such as VLM OCR) that registers its own
+    /// `StreamScope::ResultCard` stream, so presenting the card window never cancels the new stream.
+    pub fn prepare_result_card_task(&self, task: &ResultCardInitPayload) {
+        self.cancel_streams_in_scope(StreamScope::ResultCard);
+        *self.pending_card_task.lock() = Some(task.clone());
+        *self.result_card_opened_at.lock() = Some(Instant::now());
     }
 
     pub fn resume_selection_monitor(&self) {
@@ -992,24 +2064,41 @@ impl AppState {
             .unwrap_or(WebSearchBackend::KeylessFallback)
     }
 
+    #[cfg(test)]
     pub fn register_stream(&self, request_id: &str, scope: StreamScope) -> CancellationToken {
+        self.register_stream_with_id(request_id, scope).1
+    }
+
+    pub fn register_stream_with_id(
+        &self,
+        request_id: &str,
+        scope: StreamScope,
+    ) -> (u64, CancellationToken) {
+        let id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
         let token = CancellationToken::new();
-        if let Some((_, prev)) = self
+        if let Some((_, _, prev)) = self
             .active_streams
             .lock()
-            .insert(request_id.to_string(), (scope, token.clone()))
+            .insert(request_id.to_string(), (id, scope, token.clone()))
         {
             prev.cancel();
         }
-        token
+        (id, token)
     }
 
-    pub fn finish_stream(&self, request_id: &str) {
-        self.active_streams.lock().remove(request_id);
+    pub fn finish_stream_with_id(&self, request_id: &str, stream_id: u64) {
+        let mut map = self.active_streams.lock();
+        if map
+            .get(request_id)
+            .map(|(id, _, _)| *id == stream_id)
+            .unwrap_or(false)
+        {
+            map.remove(request_id);
+        }
     }
 
     pub fn cancel_stream(&self, request_id: &str) -> bool {
-        if let Some((_, token)) = self.active_streams.lock().remove(request_id) {
+        if let Some((_, _, token)) = self.active_streams.lock().remove(request_id) {
             token.cancel();
             true
         } else {
@@ -1021,11 +2110,11 @@ impl AppState {
         let mut map = self.active_streams.lock();
         let keys: Vec<String> = map
             .iter()
-            .filter(|(_, (sc, _))| *sc == scope)
+            .filter(|(_, (_, sc, _))| *sc == scope)
             .map(|(k, _)| k.clone())
             .collect();
         for k in keys {
-            if let Some((_, tok)) = map.remove(&k) {
+            if let Some((_, _, tok)) = map.remove(&k) {
                 tok.cancel();
             }
         }
@@ -1033,7 +2122,7 @@ impl AppState {
 
     pub fn cancel_all_streams(&self) {
         let mut map = self.active_streams.lock();
-        for (_, (_, tok)) in map.drain() {
+        for (_, (_, _, tok)) in map.drain() {
             tok.cancel();
         }
     }
@@ -1121,8 +2210,16 @@ pub fn sync_tray_menu_labels(app: &AppHandle) {
     let state = app.state::<AppState>();
     let paused = state.user_selection_paused.load(Ordering::Acquire);
     let hk = state.config.lock().hotkeys.clone();
-    let guard = state.tray_items.lock();
-    if let Some(items) = guard.as_ref() {
+    // Clone Arc-backed MenuItem handles and release `tray_items` lock BEFORE calling `.set_text()`,
+    // because Tauri's `MenuItem::set_text` dispatches synchronously to the main thread (holding
+    // `tray_items` across it would AB-BA deadlock against main-thread tray menu clicks).
+    let items = {
+        let guard = state.tray_items.lock();
+        guard
+            .as_ref()
+            .map(|i| (i.capture.clone(), i.toggle_sel.clone(), i.restore_ai.clone()))
+    };
+    if let Some((capture, toggle_sel, restore_ai)) = items {
         let fmt_sc = |label: &str, sc: &str| {
             let trimmed = sc.trim();
             if trimmed.is_empty() {
@@ -1131,15 +2228,13 @@ pub fn sync_tray_menu_labels(app: &AppHandle) {
                 format!("{label} ({trimmed})")
             }
         };
-        let _ = items.capture.set_text(fmt_sc("截图", &hk.screenshot));
-        let _ = items.toggle_sel.set_text(if paused {
+        let _ = capture.set_text(fmt_sc("截图", &hk.screenshot));
+        let _ = toggle_sel.set_text(if paused {
             "全局划词：已暂停（点击恢复）"
         } else {
             "全局划词：已开启（点击暂停）"
         });
-        let _ = items
-            .restore_ai
-            .set_text(fmt_sc("打开 AI 会话", &hk.restore_ask_ai));
+        let _ = restore_ai.set_text(fmt_sc("打开 AI 会话", &hk.restore_ask_ai));
     }
 }
 
@@ -1405,17 +2500,13 @@ pub fn dismiss_result_card_if_matching(app: &AppHandle, expected_task_id: &str) 
     }
 }
 
-pub async fn open_result_card_window(
+pub async fn present_result_card_window(
     app: AppHandle,
     task: ResultCardInitPayload,
     cursor: Option<(i32, i32)>,
 ) -> Result<(), String> {
     let (dark, pinned) = {
         let state = app.state::<AppState>();
-        // Only cancel ResultCard-scoped streams so active Ask AI streams are never interrupted!
-        state.cancel_streams_in_scope(StreamScope::ResultCard);
-        *state.pending_card_task.lock() = Some(task.clone());
-        *state.result_card_opened_at.lock() = Some(Instant::now());
         (
             state.resolved_dark_mode(),
             state.is_window_pinned("result-card"),
@@ -1515,6 +2606,15 @@ pub async fn open_result_card_window(
     Ok(())
 }
 
+pub async fn open_result_card_window(
+    app: AppHandle,
+    task: ResultCardInitPayload,
+    cursor: Option<(i32, i32)>,
+) -> Result<(), String> {
+    app.state::<AppState>().prepare_result_card_task(&task);
+    present_result_card_window(app, task, cursor).await
+}
+
 /// Open or focus the formal decorated Ask AI session window (`label: "ask-ai"`).
 /// Uses standard OS titlebar (min/max/close), no always-on-top, and no outside-click auto-close.
 pub async fn open_ask_ai_window(
@@ -1523,8 +2623,9 @@ pub async fn open_ask_ai_window(
     _cursor: Option<(i32, i32)>,
 ) -> Result<(), String> {
     let is_new_session = new_payload.is_some();
-    let (session, dark) = {
-        let state = app.state::<AppState>();
+    let app_bg = app.clone();
+    let (session, dark) = tokio::task::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
         let sess = if let Some(p) = new_payload {
             state.start_selection_ask_ai_session(p, false)
         } else {
@@ -1551,7 +2652,9 @@ pub async fn open_ask_ai_window(
             sess_val
         };
         (sess, state.resolved_dark_mode())
-    };
+    })
+    .await
+    .map_err(|e| format!("open_ask_ai_window join error: {e}"))?;
 
     let build_guard = app
         .state::<AppState>()
@@ -1709,13 +2812,16 @@ pub async fn open_quick_ask_ai_window(
     payload: TextPayload,
     cursor: Option<(i32, i32)>,
 ) -> Result<(), String> {
-    let (session, dark, pinned) = {
-        let state = app.state::<AppState>();
+    let app_bg = app.clone();
+    let (session, dark, pinned) = tokio::task::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
         let is_pinned = state.is_window_pinned("quick-ask-ai");
         let sess = state.start_selection_ask_ai_session(payload, is_pinned);
         *state.quick_ask_ai_opened_at.lock() = Some(Instant::now());
         (sess, state.resolved_dark_mode(), is_pinned)
-    };
+    })
+    .await
+    .map_err(|e| format!("open_quick_ask_ai_window join error: {e}"))?;
     present_quick_ask_ai_window(app, session, dark, pinned, cursor).await
 }
 
@@ -1725,13 +2831,16 @@ pub async fn open_quick_ask_ai_window_with_image(
     image_data_url: String,
     cursor: Option<(i32, i32)>,
 ) -> Result<(), String> {
-    let (session, dark, pinned) = {
-        let state = app.state::<AppState>();
+    let app_bg = app.clone();
+    let (session, dark, pinned) = tokio::task::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
         let is_pinned = state.is_window_pinned("quick-ask-ai");
         let sess = state.start_image_ask_ai_session(image_data_url, "屏幕截图".into(), is_pinned);
         *state.quick_ask_ai_opened_at.lock() = Some(Instant::now());
         (sess, state.resolved_dark_mode(), is_pinned)
-    };
+    })
+    .await
+    .map_err(|e| format!("open_quick_ask_ai_window_with_image join error: {e}"))?;
     present_quick_ask_ai_window(app, session, dark, pinned, cursor).await
 }
 
@@ -1740,8 +2849,9 @@ pub async fn promote_quick_ask_to_formal_window(
     app: AppHandle,
     session_id: Option<String>,
 ) -> Result<(), String> {
-    let target_session = {
-        let state = app.state::<AppState>();
+    let app_bg = app.clone();
+    let target_session = tokio::task::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
         let tid = session_id
             .as_deref()
             .map(str::trim)
@@ -1754,9 +2864,11 @@ pub async fn promote_quick_ask_to_formal_window(
                 Err(_) => state.get_session_by_id_or_active(Some(&id)),
             }
         } else {
-            state.ask_ai_session.lock().clone()
+            state.get_session_by_id_or_active(None)
         }
-    };
+    })
+    .await
+    .map_err(|e| format!("promote_quick_ask_to_formal_window join error: {e}"))?;
 
     app.state::<AppState>()
         .cancel_streams_in_scope(StreamScope::QuickAskAi);

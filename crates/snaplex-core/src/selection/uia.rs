@@ -220,6 +220,14 @@ unsafe fn extract_with_ancestors(
 }
 
 #[cfg(windows)]
+struct UiaThreadState {
+    // Field drop order is declaration order in Rust: `automation` MUST be declared before `_com`
+    // so `IUIAutomation::Release()` runs while the thread's COM apartment is still initialized.
+    automation: windows::Win32::UI::Accessibility::IUIAutomation,
+    _com: ComGuard,
+}
+
+#[cfg(windows)]
 fn thread_local_uia() -> std::result::Result<windows::Win32::UI::Accessibility::IUIAutomation, String>
 {
     use std::cell::RefCell;
@@ -228,14 +236,15 @@ fn thread_local_uia() -> std::result::Result<windows::Win32::UI::Accessibility::
     use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation, IUIAutomation2};
 
     thread_local! {
-        static UIA_INSTANCE: RefCell<Option<IUIAutomation>> = const { RefCell::new(None) };
+        static UIA_STATE: RefCell<Option<UiaThreadState>> = const { RefCell::new(None) };
     }
 
-    UIA_INSTANCE.with(|cell| {
+    UIA_STATE.with(|cell| {
         if let Some(existing) = cell.borrow().as_ref() {
-            return Ok(existing.clone());
+            return Ok(existing.automation.clone());
         }
         unsafe {
+            let com = ComGuard::init_mta();
             let automation: IUIAutomation =
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
                     .map_err(|e| format!("CoCreateInstance UIA: {e}"))?;
@@ -243,8 +252,12 @@ fn thread_local_uia() -> std::result::Result<windows::Win32::UI::Accessibility::
                 let _ = uia2.SetTransactionTimeout(50);
                 let _ = uia2.SetConnectionTimeout(50);
             }
-            *cell.borrow_mut() = Some(automation.clone());
-            Ok(automation)
+            let cloned = automation.clone();
+            *cell.borrow_mut() = Some(UiaThreadState {
+                automation,
+                _com: com,
+            });
+            Ok(cloned)
         }
     })
 }
@@ -265,8 +278,6 @@ pub fn extract_via_uia_at(cursor_pt: Option<(i32, i32)>) -> UiaExtraction {
 
     let t0 = Instant::now();
     unsafe {
-        let _com = ComGuard::init_mta();
-
         let automation = match thread_local_uia() {
             Ok(a) => a,
             Err(e) => return UiaExtraction::Unavailable(e),
@@ -365,5 +376,19 @@ mod tests {
             extract_enclosing_sentence("Hello world! Next line?", "world!").as_deref(),
             Some("Hello world!")
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn thread_local_uia_reuses_and_exits_worker_thread_cleanly() {
+        let handle = std::thread::spawn(|| {
+            let r1 = extract_via_uia_at(None);
+            let r2 = extract_via_uia_at(None);
+            assert!(!matches!(r1, UiaExtraction::Unavailable(_)), "first UIA init failed: {r1:?}");
+            assert!(!matches!(r2, UiaExtraction::Unavailable(_)), "reused UIA call failed: {r2:?}");
+        });
+        handle
+            .join()
+            .expect("worker thread with thread-local IUIAutomation must exit cleanly without COM crash");
     }
 }
