@@ -708,6 +708,7 @@ pub struct AppState {
     pub last_ocr_crop_vlm_fallback: Mutex<Option<String>>,
     pub registered_hotkeys: Mutex<Vec<String>>,
     pub hotkey_conflicts: Mutex<Vec<HotkeyConflict>>,
+    pub hotkey_recording: AtomicBool,
     pub tray_items: Mutex<Option<TrayMenuItems>>,
     pub active_overlay: Mutex<Option<ActiveOverlayState>>,
     pub overlay_capturing: AtomicBool,
@@ -976,6 +977,7 @@ impl AppState {
             last_ocr_crop_vlm_fallback: Mutex::new(None),
             registered_hotkeys: Mutex::new(Vec::new()),
             hotkey_conflicts: Mutex::new(Vec::new()),
+            hotkey_recording: AtomicBool::new(false),
             tray_items: Mutex::new(None),
             active_overlay: Mutex::new(None),
             overlay_capturing: AtomicBool::new(false),
@@ -2395,6 +2397,8 @@ pub fn spawn_idle_watchdog(
 }
 
 pub fn shutdown_runtime_resources(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    snaplex_core::macos::stop_hotkey_capture();
     app.state::<AppState>().shutdown();
 }
 
@@ -2550,6 +2554,8 @@ pub async fn open_or_focus_settings_window(app: AppHandle, section: Option<Strin
     let dark = app.state::<AppState>().resolved_dark_mode();
     if let Some(w) = app.get_webview_window("settings") {
         apply_window_chrome(&w, dark, false);
+        #[cfg(target_os = "macos")]
+        snaplex_core::macos::activate_app();
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
@@ -2576,6 +2582,36 @@ pub async fn open_or_focus_settings_window(app: AppHandle, section: Option<Strin
     {
         Ok(w) => {
             apply_window_chrome(&w, dark, false);
+            let app_ev = app.clone();
+            w.on_window_event(move |event| {
+                if matches!(event, WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed) {
+                    let was_rec = app_ev
+                        .state::<AppState>()
+                        .hotkey_recording
+                        .swap(false, Ordering::SeqCst);
+                    if was_rec {
+                        #[cfg(target_os = "macos")]
+                        snaplex_core::macos::stop_hotkey_capture();
+                        let app_re = app_ev.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let app_bg = app_re.clone();
+                            if let Ok(conflicts) = tokio::task::spawn_blocking(move || {
+                                let st = app_bg.state::<AppState>();
+                                let _guard = st.config_save_lock.lock();
+                                let conflicts = crate::register_configured_hotkeys(&app_bg);
+                                *st.hotkey_conflicts.lock() = conflicts.clone();
+                                conflicts
+                            })
+                            .await
+                            {
+                                let _ = app_re.emit("hotkey-conflicts-updated", &conflicts);
+                            }
+                        });
+                    }
+                }
+            });
+            #[cfg(target_os = "macos")]
+            snaplex_core::macos::activate_app();
             let _ = w.show();
             let _ = w.set_focus();
         }
@@ -2778,6 +2814,8 @@ async fn present_formal_ask_ai_window(
         .await;
     if let Some(w) = app.get_webview_window("ask-ai") {
         apply_window_chrome(&w, dark, false);
+        #[cfg(target_os = "macos")]
+        snaplex_core::macos::activate_app();
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
@@ -2814,6 +2852,8 @@ async fn present_formal_ask_ai_window(
         }
     });
 
+    #[cfg(target_os = "macos")]
+    snaplex_core::macos::activate_app();
     let _ = win.show();
     let _ = win.set_focus();
     Ok(())

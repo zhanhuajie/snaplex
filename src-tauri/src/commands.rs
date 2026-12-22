@@ -2299,6 +2299,35 @@ pub fn get_hotkey_conflicts(state: State<'_, AppState>) -> Vec<HotkeyConflict> {
 }
 
 #[tauri::command]
+pub async fn set_hotkey_recording(app: AppHandle, active: bool) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let state = app.state::<AppState>();
+        let _save_guard = state.config_save_lock.lock();
+        if active {
+            state.hotkey_recording.store(true, Ordering::SeqCst);
+            crate::unregister_configured_hotkeys(&app);
+            #[cfg(target_os = "macos")]
+            {
+                let app_emit = app.clone();
+                snaplex_core::macos::start_hotkey_capture(move |sc| {
+                    let _ = app_emit.emit("native-hotkey-recorded", sc);
+                });
+            }
+        } else {
+            state.hotkey_recording.store(false, Ordering::SeqCst);
+            #[cfg(target_os = "macos")]
+            snaplex_core::macos::stop_hotkey_capture();
+            let conflicts = crate::register_configured_hotkeys(&app);
+            *state.hotkey_conflicts.lock() = conflicts.clone();
+            let _ = app.emit("hotkey-conflicts-updated", &conflicts);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("set_hotkey_recording task join error: {e}"))?
+}
+
+#[tauri::command]
 pub async fn save_app_config(
     app: AppHandle,
     _state: State<'_, AppState>,
@@ -2341,7 +2370,13 @@ pub async fn save_app_config(
         }
 
         let has_hotkey_conflicts = !state.hotkey_conflicts.lock().is_empty();
-        let hotkey_conflicts = if config.hotkeys != prev_cfg.hotkeys || has_hotkey_conflicts {
+        let is_recording = state.hotkey_recording.load(Ordering::Acquire);
+        let hotkey_conflicts = if is_recording {
+            if config.hotkeys != prev_cfg.hotkeys {
+                sync_tray_menu_labels(&app);
+            }
+            state.hotkey_conflicts.lock().clone()
+        } else if config.hotkeys != prev_cfg.hotkeys || has_hotkey_conflicts {
             let conflicts = crate::register_configured_hotkeys(&app);
             *state.hotkey_conflicts.lock() = conflicts.clone();
             sync_tray_menu_labels(&app);

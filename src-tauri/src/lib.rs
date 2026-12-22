@@ -187,6 +187,16 @@ pub(crate) async fn trigger_manual_selection_impl(app: AppHandle) -> Result<bool
     }
 }
 
+pub(crate) fn unregister_configured_hotkeys(app: &AppHandle) {
+    use tauri_plugin_global_shortcut::GlobalShortcutExt;
+
+    let state = app.state::<AppState>();
+    let prev: Vec<String> = std::mem::take(&mut *state.registered_hotkeys.lock());
+    for sc in prev {
+        let _ = app.global_shortcut().unregister(sc.as_str());
+    }
+}
+
 pub(crate) fn register_configured_hotkeys(app: &AppHandle) -> Vec<HotkeyConflict> {
     use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
@@ -194,10 +204,7 @@ pub(crate) fn register_configured_hotkeys(app: &AppHandle) -> Vec<HotkeyConflict
     let hotkeys = state.config.lock().hotkeys.clone();
 
     // Unregister previously registered shortcuts safely
-    let prev: Vec<String> = std::mem::take(&mut *state.registered_hotkeys.lock());
-    for sc in prev {
-        let _ = app.global_shortcut().unregister(sc.as_str());
-    }
+    unregister_configured_hotkeys(app);
 
     let mut conflicts = Vec::new();
     let mut active = Vec::new();
@@ -214,6 +221,7 @@ pub(crate) fn register_configured_hotkeys(app: &AppHandle) -> Vec<HotkeyConflict
                 if ev.state != ShortcutState::Pressed {
                     return;
                 }
+                tracing::info!(kind, shortcut = ?_sc, "global hotkey pressed");
                 let app_handle = app_hk.clone();
                 tauri::async_runtime::spawn(async move {
                     match kind {
@@ -256,6 +264,11 @@ pub(crate) fn register_configured_hotkeys(app: &AppHandle) -> Vec<HotkeyConflict
     try_reg("手动划词呼出", &hotkeys.manual_selection, "manual_selection");
     try_reg("恢复问 AI 对话", &hotkeys.restore_ask_ai, "restore_ask_ai");
 
+    tracing::info!(
+        registered = ?active,
+        conflicts = conflicts.len(),
+        "configured global hotkeys registered"
+    );
     *state.registered_hotkeys.lock() = active;
     conflicts
 }
@@ -675,32 +688,7 @@ pub fn run() {
                 });
             }
 
-            // 6. Register configured global shortcuts asynchronously after event loop starts
-            let app_for_hk = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                let app_blocking = app_for_hk.clone();
-                let Ok(conflicts) = tokio::task::spawn_blocking(move || {
-                    let st = app_blocking.state::<AppState>();
-                    let _save_guard = st.config_save_lock.lock();
-                    let conflicts = register_configured_hotkeys(&app_blocking);
-                    *st.hotkey_conflicts.lock() = conflicts.clone();
-                    conflicts
-                })
-                .await
-                else {
-                    return;
-                };
-                let _ = app_for_hk.emit("hotkey-conflicts-updated", &conflicts);
-                if !conflicts.is_empty() {
-                    let msg = conflicts
-                        .iter()
-                        .map(|c| format!("{}({})", c.name, c.shortcut))
-                        .collect::<Vec<_>>()
-                        .join("、");
-                    emit_toast(&app_for_hk, format!("以下快捷键注册冲突：{msg}"));
-                }
-            });
-
+            // Global shortcuts are registered on RunEvent::Ready so the macOS main runloop is active.
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -754,6 +742,7 @@ pub fn run() {
             commands::get_default_quick_prompts,
             commands::has_any_usable_provider,
             commands::get_hotkey_conflicts,
+            commands::set_hotkey_recording,
             commands::save_app_config,
             commands::set_provider_api_key,
             commands::delete_provider_api_key,
@@ -777,7 +766,39 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Snaplex Tauri application");
 
-    app.run(|app_handle, event| match event {
+    let hotkeys_registered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    app.run(move |app_handle, event| match event {
+        tauri::RunEvent::Ready => {
+            if !hotkeys_registered.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let app_for_hk = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let app_blocking = app_for_hk.clone();
+                    let Ok(conflicts) = tokio::task::spawn_blocking(move || {
+                        let st = app_blocking.state::<AppState>();
+                        let _save_guard = st.config_save_lock.lock();
+                        if st.hotkey_recording.load(std::sync::atomic::Ordering::Acquire) {
+                            return Vec::new();
+                        }
+                        let conflicts = register_configured_hotkeys(&app_blocking);
+                        *st.hotkey_conflicts.lock() = conflicts.clone();
+                        conflicts
+                    })
+                    .await
+                    else {
+                        return;
+                    };
+                    let _ = app_for_hk.emit("hotkey-conflicts-updated", &conflicts);
+                    if !conflicts.is_empty() {
+                        let msg = conflicts
+                            .iter()
+                            .map(|c| format!("{}({})", c.name, c.shortcut))
+                            .collect::<Vec<_>>()
+                            .join("、");
+                        emit_toast(&app_for_hk, format!("以下快捷键注册冲突：{msg}"));
+                    }
+                });
+            }
+        }
         tauri::RunEvent::ExitRequested { api, .. } => {
             if !app_handle.state::<AppState>().is_shutting_down() {
                 // Keep tray resident when all WebView2 windows close to meet <=35-50 MB idle target.

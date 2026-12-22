@@ -1730,3 +1730,197 @@ bool snaplex_mac_app_has_modal_or_panel_focus(void) {
     });
     return has_focus;
 }
+
+void snaplex_mac_activate_app(void) {
+    if (!appkit_main_loop_running()) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            [NSApp activateIgnoringOtherApps:YES];
+        }
+    });
+}
+
+static os_unfair_lock g_hk_cap_lock = OS_UNFAIR_LOCK_INIT;
+static id g_hk_cap_monitor = nil;
+static SnaplexMacHotkeyCaptureCallback g_hk_cap_cb = NULL;
+static void *g_hk_cap_ctx = NULL;
+
+static const char *mac_keycode_to_hotkey_name(unsigned short code, bool *out_is_fn) {
+    if (out_is_fn) *out_is_fn = false;
+    switch (code) {
+        case 0x00: return "A";
+        case 0x0B: return "B";
+        case 0x08: return "C";
+        case 0x02: return "D";
+        case 0x0E: return "E";
+        case 0x03: return "F";
+        case 0x05: return "G";
+        case 0x04: return "H";
+        case 0x22: return "I";
+        case 0x26: return "J";
+        case 0x28: return "K";
+        case 0x25: return "L";
+        case 0x2E: return "M";
+        case 0x2D: return "N";
+        case 0x1F: return "O";
+        case 0x23: return "P";
+        case 0x0C: return "Q";
+        case 0x0F: return "R";
+        case 0x01: return "S";
+        case 0x11: return "T";
+        case 0x20: return "U";
+        case 0x09: return "V";
+        case 0x0D: return "W";
+        case 0x07: return "X";
+        case 0x10: return "Y";
+        case 0x06: return "Z";
+        case 0x1D: return "0";
+        case 0x12: return "1";
+        case 0x13: return "2";
+        case 0x14: return "3";
+        case 0x15: return "4";
+        case 0x17: return "5";
+        case 0x16: return "6";
+        case 0x1A: return "7";
+        case 0x1C: return "8";
+        case 0x19: return "9";
+        case 0x7A: if (out_is_fn) *out_is_fn = true; return "F1";
+        case 0x78: if (out_is_fn) *out_is_fn = true; return "F2";
+        case 0x63: if (out_is_fn) *out_is_fn = true; return "F3";
+        case 0x76: if (out_is_fn) *out_is_fn = true; return "F4";
+        case 0x60: if (out_is_fn) *out_is_fn = true; return "F5";
+        case 0x61: if (out_is_fn) *out_is_fn = true; return "F6";
+        case 0x62: if (out_is_fn) *out_is_fn = true; return "F7";
+        case 0x64: if (out_is_fn) *out_is_fn = true; return "F8";
+        case 0x65: if (out_is_fn) *out_is_fn = true; return "F9";
+        case 0x6D: if (out_is_fn) *out_is_fn = true; return "F10";
+        case 0x67: if (out_is_fn) *out_is_fn = true; return "F11";
+        case 0x6F: if (out_is_fn) *out_is_fn = true; return "F12";
+        case 0x69: if (out_is_fn) *out_is_fn = true; return "F13";
+        case 0x6B: if (out_is_fn) *out_is_fn = true; return "F14";
+        case 0x71: if (out_is_fn) *out_is_fn = true; return "F15";
+        case 0x6A: if (out_is_fn) *out_is_fn = true; return "F16";
+        case 0x40: if (out_is_fn) *out_is_fn = true; return "F17";
+        case 0x4F: if (out_is_fn) *out_is_fn = true; return "F18";
+        case 0x50: if (out_is_fn) *out_is_fn = true; return "F19";
+        case 0x5A: if (out_is_fn) *out_is_fn = true; return "F20";
+        case 0x31: return "Space";
+        case 0x30: return "Tab";
+        case 0x24: return "Enter";
+        case 0x7E: return "Up";
+        case 0x7D: return "Down";
+        case 0x7B: return "Left";
+        case 0x7C: return "Right";
+        case 0x73: return "Home";
+        case 0x77: return "End";
+        case 0x74: return "PageUp";
+        case 0x79: return "PageDown";
+        case 0x1B: return "Minus";
+        case 0x18: return "Equal";
+        case 0x21: return "BracketLeft";
+        case 0x1E: return "BracketRight";
+        case 0x2A: return "Backslash";
+        case 0x29: return "Semicolon";
+        case 0x27: return "Quote";
+        case 0x2B: return "Comma";
+        case 0x2F: return "Period";
+        case 0x2C: return "Slash";
+        case 0x32: return "Backquote";
+        default: return NULL;
+    }
+}
+
+void snaplex_mac_stop_hotkey_capture(void) {
+    __block id old_monitor = nil;
+    os_unfair_lock_lock(&g_hk_cap_lock);
+    old_monitor = g_hk_cap_monitor;
+    g_hk_cap_monitor = nil;
+    g_hk_cap_cb = NULL;
+    g_hk_cap_ctx = NULL;
+    os_unfair_lock_unlock(&g_hk_cap_lock);
+
+    if (old_monitor && appkit_main_loop_running()) {
+        run_on_main_sync_if_running(^{
+            @autoreleasepool {
+                [NSEvent removeMonitor:old_monitor];
+            }
+        });
+    }
+}
+
+void snaplex_mac_start_hotkey_capture(SnaplexMacHotkeyCaptureCallback cb, void *ctx) {
+    if (!appkit_main_loop_running() || !cb) return;
+
+    snaplex_mac_stop_hotkey_capture();
+
+    os_unfair_lock_lock(&g_hk_cap_lock);
+    g_hk_cap_cb = cb;
+    g_hk_cap_ctx = ctx;
+    os_unfair_lock_unlock(&g_hk_cap_lock);
+
+    run_on_main_sync_if_running(^{
+        @autoreleasepool {
+            id monitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
+                                                               handler:^NSEvent *(NSEvent *event) {
+                if (event.isARepeat) {
+                    return nil;
+                }
+                unsigned short code = event.keyCode;
+                NSEventModifierFlags flags =
+                    event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+                bool ctrl = (flags & NSEventModifierFlagControl) != 0;
+                bool alt = (flags & NSEventModifierFlagOption) != 0;
+                bool shift = (flags & NSEventModifierFlagShift) != 0;
+                bool cmd = (flags & NSEventModifierFlagCommand) != 0;
+
+                const char *emit = NULL;
+                char buf[128];
+
+                if (code == 0x35) {
+                    emit = "__cancel__";
+                } else if ((code == 0x33 || code == 0x75) && !ctrl && !alt && !shift && !cmd) {
+                    emit = "__clear__";
+                } else {
+                    bool is_fn = false;
+                    const char *main_key = mac_keycode_to_hotkey_name(code, &is_fn);
+                    if (!main_key) {
+                        return nil;
+                    }
+                    if (!ctrl && !alt && !shift && !cmd && !is_fn) {
+                        return nil;
+                    }
+                    size_t pos = 0;
+                    if (ctrl) pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "Ctrl+");
+                    if (alt && pos < sizeof(buf)) pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "Alt+");
+                    if (shift && pos < sizeof(buf)) pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "Shift+");
+                    if (cmd && pos < sizeof(buf)) pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "Super+");
+                    if (pos < sizeof(buf)) {
+                        snprintf(buf + pos, sizeof(buf) - pos, "%s", main_key);
+                    }
+                    emit = buf;
+                }
+
+                os_unfair_lock_lock(&g_hk_cap_lock);
+                SnaplexMacHotkeyCaptureCallback snap_cb = g_hk_cap_cb;
+                void *snap_ctx = g_hk_cap_ctx;
+                os_unfair_lock_unlock(&g_hk_cap_lock);
+
+                if (snap_cb && emit) {
+                    snap_cb(snap_ctx, emit);
+                }
+                return nil;
+            }];
+
+            os_unfair_lock_lock(&g_hk_cap_lock);
+            if (g_hk_cap_cb != NULL) {
+                g_hk_cap_monitor = monitor;
+                monitor = nil;
+            }
+            os_unfair_lock_unlock(&g_hk_cap_lock);
+
+            if (monitor) {
+                [NSEvent removeMonitor:monitor];
+            }
+        }
+    });
+}

@@ -188,6 +188,13 @@ export const SettingsWindow: React.FC = () => {
     Record<string, ModelCapabilities>
   >({});
   const [hotkeyConflicts, setHotkeyConflicts] = useState<HotkeyConflict[]>([]);
+  const [recordingHotkeyKey, setRecordingHotkeyKey] = useState<
+    "screenshot" | "manualSelection" | "restoreAskAi" | null
+  >(null);
+  const recordingHotkeyKeyRef = useRef<
+    "screenshot" | "manualSelection" | "restoreAskAi" | null
+  >(null);
+  recordingHotkeyKeyRef.current = recordingHotkeyKey;
 
   const [newBlacklistApp, setNewBlacklistApp] = useState("");
   const [recentApps, setRecentApps] = useState<string[]>([]);
@@ -373,6 +380,20 @@ export const SettingsWindow: React.FC = () => {
     const unlistenConflicts = listen<HotkeyConflict[]>("hotkey-conflicts-updated", (ev) => {
       setHotkeyConflicts(ev.payload);
     });
+    const unlistenNativeHotkey = listen<string>("native-hotkey-recorded", (ev) => {
+      const activeKey = recordingHotkeyKeyRef.current;
+      if (!activeKey) return;
+      const sc = ev.payload;
+      setRecordingHotkeyKey(null);
+      if (sc === "__cancel__") return;
+      const cur = latestConfigRef.current;
+      if (!cur) return;
+      const nextVal = sc === "__clear__" ? "" : sc;
+      void updateConfig({
+        ...cur,
+        hotkeys: { ...cur.hotkeys, [activeKey]: nextVal },
+      });
+    });
 
     let closingWithFlush = false;
     const unlistenClose = getCurrentWindow().onCloseRequested((event) => {
@@ -404,9 +425,27 @@ export const SettingsWindow: React.FC = () => {
       void unlistenNav.then((fn) => fn());
       void unlistenPaused.then((fn) => fn());
       void unlistenConflicts.then((fn) => fn());
+      void unlistenNativeHotkey.then((fn) => fn());
       void unlistenClose.then((fn) => fn());
     };
-  }, [loadAll, showToast, drainPendingConfigSaves, getSaveQueue]);
+  }, [loadAll, showToast, drainPendingConfigSaves, getSaveQueue, updateConfig]);
+
+  // Cancel active hotkey recording when leaving the hotkeys section
+  useEffect(() => {
+    if (activeSection !== "hotkeys" && recordingHotkeyKey !== null) {
+      setRecordingHotkeyKey(null);
+    }
+  }, [activeSection, recordingHotkeyKey]);
+
+  // Suspend global shortcuts & enable native macOS NSEvent capture while recording
+  const isRecordingHotkey = recordingHotkeyKey !== null;
+  useEffect(() => {
+    if (!isRecordingHotkey) return;
+    void invoke("set_hotkey_recording", { active: true }).catch(() => {});
+    return () => {
+      void invoke("set_hotkey_recording", { active: false }).catch(() => {});
+    };
+  }, [isRecordingHotkey]);
 
   // Only poll diagnostics when expanded
   useEffect(() => {
@@ -1151,6 +1190,8 @@ export const SettingsWindow: React.FC = () => {
                         label={label}
                         value={config.hotkeys[key]}
                         defaultValue={DEFAULT_HOTKEYS[key]}
+                        recording={recordingHotkeyKey === key}
+                        onRecordingChange={(next) => setRecordingHotkeyKey(next ? key : null)}
                         onChange={(nextVal) =>
                           void updateConfig({
                             ...config,

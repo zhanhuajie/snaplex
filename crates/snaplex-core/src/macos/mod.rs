@@ -96,6 +96,8 @@ pub type OverlayCallback = extern "C" fn(
     rect_h: u32,
 );
 
+pub type HotkeyCaptureCallback = extern "C" fn(ctx: *mut c_void, shortcut: *const c_char);
+
 extern "C" {
     pub fn snaplex_mac_free_buffer(ptr: *mut c_void);
 
@@ -229,6 +231,9 @@ extern "C" {
     pub fn snaplex_mac_random_bytes(buf: *mut u8, len: usize) -> bool;
     pub fn snaplex_mac_app_has_modal_or_panel_focus() -> bool;
     pub fn snaplex_mac_position_nswindow_top_left(ns_window: *mut c_void, qx: f64, qy: f64);
+    pub fn snaplex_mac_activate_app();
+    pub fn snaplex_mac_start_hotkey_capture(cb: HotkeyCaptureCallback, ctx: *mut c_void);
+    pub fn snaplex_mac_stop_hotkey_capture();
 
     pub fn snaplex_mac_action_bar_create(cb: ActionBarCallback, ctx: *mut c_void) -> *mut c_void;
     pub fn snaplex_mac_action_bar_destroy(handle: *mut c_void);
@@ -749,6 +754,37 @@ pub fn app_has_modal_or_panel_focus() -> bool {
 
 pub fn position_nswindow_top_left(ns_window: *mut c_void, qx: f64, qy: f64) {
     unsafe { snaplex_mac_position_nswindow_top_left(ns_window, qx, qy) }
+}
+
+pub fn activate_app() {
+    unsafe { snaplex_mac_activate_app() }
+}
+
+static HOTKEY_CAPTURE_CB: parking_lot::Mutex<
+    Option<std::sync::Arc<dyn Fn(String) + Send + Sync>>,
+> = parking_lot::Mutex::new(None);
+
+extern "C" fn hotkey_capture_trampoline(_ctx: *mut c_void, shortcut: *const c_char) {
+    if shortcut.is_null() {
+        return;
+    }
+    let s = unsafe { CStr::from_ptr(shortcut) }
+        .to_string_lossy()
+        .into_owned();
+    let cb = HOTKEY_CAPTURE_CB.lock().clone();
+    if let Some(f) = cb {
+        f(s);
+    }
+}
+
+pub fn start_hotkey_capture<F: Fn(String) + Send + Sync + 'static>(on_record: F) {
+    *HOTKEY_CAPTURE_CB.lock() = Some(std::sync::Arc::new(on_record));
+    unsafe { snaplex_mac_start_hotkey_capture(hotkey_capture_trampoline, ptr::null_mut()) };
+}
+
+pub fn stop_hotkey_capture() {
+    *HOTKEY_CAPTURE_CB.lock() = None;
+    unsafe { snaplex_mac_stop_hotkey_capture() };
 }
 
 #[cfg(test)]

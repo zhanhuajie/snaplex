@@ -188,6 +188,10 @@ bool snaplex_mac_process_memory_stats(uint64_t *out_rss, uint64_t *out_footprint
 bool snaplex_mac_random_bytes(uint8_t *buf, size_t len);
 bool snaplex_mac_app_has_modal_or_panel_focus(void);
 void snaplex_mac_position_nswindow_top_left(void *ns_window, double qx, double qy);
+void snaplex_mac_activate_app(void);
+typedef void (*SnaplexMacHotkeyCaptureCallback)(void *ctx, const char *shortcut);
+void snaplex_mac_start_hotkey_capture(SnaplexMacHotkeyCaptureCallback cb, void *ctx);
+void snaplex_mac_stop_hotkey_capture(void);
 
 // ---- Native Action Bar (NSPanel) ----
 // action_idx: 0=Copy, 1=Translate, 2=Intensive, 3=AskAi, 4=Search
