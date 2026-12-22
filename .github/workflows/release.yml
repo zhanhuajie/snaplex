@@ -63,7 +63,7 @@ jobs:
         with:
           tagName: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v__VERSION__' }}
           releaseName: "Snaplex ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v__VERSION__' }}"
-          releaseBody: "详见 [CHANGELOG.md](./CHANGELOG.md) 获取本版本完整更新内容。"
+          releaseBody: "详见 [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'main' }}/CHANGELOG.md) 获取本版本完整更新内容。"
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
