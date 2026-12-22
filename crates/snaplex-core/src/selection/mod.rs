@@ -462,18 +462,7 @@ pub fn extract_current_selection_with_trace(
         );
     }
 
-    let cmd_c_res = if trigger.kind == TriggerKind::ManualHotkey {
-        clipboard_fallback::extract_via_safe_ctrl_c_with_mod_wait(
-            Duration::from_millis(220),
-            Duration::from_millis(320),
-        )
-    } else {
-        clipboard_fallback::extract_via_safe_ctrl_c_with_mod_wait(
-            Duration::from_millis(140),
-            Duration::from_millis(45),
-        )
-    };
-    match cmd_c_res {
+    match clipboard_fallback::extract_via_safe_ctrl_c(Duration::from_millis(140)) {
         Ok(res) => {
             let Some(text) = res.text.filter(|s| !s.trim().is_empty()) else {
                 return (
