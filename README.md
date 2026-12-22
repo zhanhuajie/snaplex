@@ -1,8 +1,8 @@
 # Snaplex
 
-轻量常驻系统托盘的 Windows 桌面截图、全局划词翻译与 AI 对话工具，聚焦**高效信息获取**与**英语深度学习**。
+轻量常驻系统托盘（菜单栏）的桌面截图、全局划词翻译与 AI 对话工具，支持 Windows 与 macOS（13.0+），聚焦**高效信息获取**与**英语深度学习**。
 
-当前版本：**v0.2.4**（2026-12-22）· 更新记录见 [CHANGELOG.md](./CHANGELOG.md)
+当前版本：**v0.3.0**（2026-12-22）· 更新记录见 [CHANGELOG.md](./CHANGELOG.md)
 
 ## 功能
 
@@ -27,14 +27,15 @@
 - DeepSeek 自动联网搜索与 URL 阅读（搜索重定向链接自动展开）。
 
 ### BYOK AI 供应商
-100% 自备密钥（Windows DPAPI 加密存储），统一 OpenAI-Compatible 接口，内置支持 **DeepSeek、OpenCode Go / Zen、OpenAI、Google Gemini、OpenRouter、本地 Ollama** 及任意自定义供应商，可按功能独立绑定模型；带 models.dev 能力目录与推理强度设置，流式输出有中断与异常防护。
+100% 自备密钥（Windows DPAPI / macOS Keychain 加密存储），统一 OpenAI-Compatible 接口，内置支持 **DeepSeek、OpenCode Go / Zen、OpenAI、Google Gemini、OpenRouter、本地 Ollama** 及任意自定义供应商，可按功能独立绑定模型；带 models.dev 能力目录与推理强度设置，流式输出有中断与异常防护。
 
 ### 设置
 统一设置界面、自动保存；原生主题同步（标题栏与浮层跟随系统深浅色）。
 
 ## 技术栈
 - **应用框架**：Tauri v2（Rust Core Workspace + React 19 / TypeScript / Tailwind CSS 4 / shadcn/ui）
-- **系统底层（Windows 首发）**：DXGI / WGC 抓帧、`WH_MOUSE_LL` + UIA + 安全剪贴板兜底、RapidOCR（ONNX Runtime）、Windows DPAPI、SQLite
+- **系统底层（Windows）**：DXGI / WGC 抓帧、`WH_MOUSE_LL` + UIA + 安全剪贴板兜底、RapidOCR（ONNX Runtime）、Windows DPAPI、SQLite
+- **系统底层（macOS 13.0+）**：`ScreenCaptureKit` 抓帧（`screencapture` 降级）、`CGEventTap` + `AXUIElement` + 安全 `⌘C` 兜底、Apple Vision 系统 OCR / RapidOCR、AppKit 原生浮层、macOS Keychain + AES-256-CTR/HMAC、SQLite
 - **工程结构**：`crates/snaplex-core`（核心逻辑）+ `src-tauri`（Tauri 壳与系统集成）+ `src`（前端）
 
 ## 开发与构建
@@ -43,7 +44,9 @@
 npm install
 npm run tauri dev        # 开发运行
 npm run build:release    # 前端构建 + Rust release 构建
-npm run build:installer:ocr   # 打包 NSIS 安装包（含 RapidOCR 模型）
+npm run build:installer:ocr   # 打包 Windows NSIS 安装包（含 RapidOCR 模型）
+npm run build:mac             # 打包 macOS .app / .dmg
+npm run build:mac:ocr         # 打包 macOS .app / .dmg（含 RapidOCR 模型）
 ```
 
 ## 文档索引
@@ -52,7 +55,7 @@ npm run build:installer:ocr   # 打包 NSIS 安装包（含 RapidOCR 模型）
 - [技术架构与 Phase 0 PoC 验证计划 (docs/ARCHITECTURE.md)](./docs/ARCHITECTURE.md)
 
 ## 当前状态
-Phase 0 PoC 与 Phase 1 MVP 已于 2026-12-18 完成并落地，v0.2.x 持续迭代中（问 AI 工作区、截图问 AI、以图搜图、联网搜索等已发布）。PRD 路线图中的贴图置顶、基础标注、生词本与跨平台适配尚未进入已发布版本。
+Phase 0 PoC 与 Phase 1 MVP 已于 2026-12-18 完成并落地；v0.2.x 持续完善问 AI 工作区、截图问 AI、以图搜图与联网搜索；v0.3.0 新增原生 macOS（13.0+）支持与 GitHub Actions 多平台自动打包发布工作流。PRD 路线图中的贴图置顶、基础标注与生词本尚未进入已发布版本。
 
 ## 许可证
 MIT（见 `Cargo.toml` 声明）。
