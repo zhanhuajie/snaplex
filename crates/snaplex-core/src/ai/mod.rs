@@ -20,8 +20,10 @@ pub use prompts::{
     build_ask_ai_messages, build_ask_ai_messages_with_attachments,
     build_ask_ai_messages_with_media, build_ask_ai_messages_with_search, build_intensive_messages,
     build_quick_translate_messages, build_session_title_messages, build_vlm_ocr_messages,
-    build_vlm_translate_messages, current_utc_date_ymd, detect_intensive_mode,
-    resolve_intensive_mode, sanitize_generated_title, AskAiTurn, ChatContent, ChatMessage,
+    build_vlm_translate_messages, build_vlm_translate_messages_with_auto, current_utc_date_ymd,
+    detect_intensive_mode, is_primarily_chinese, normalize_target_language_code,
+    resolve_intensive_mode, resolve_quick_translate_target_lang, sanitize_generated_title,
+    AskAiTurn, ChatContent, ChatMessage,
     ContentPart, ImageUrlRef, IntensiveMode, ResolvedIntensiveMode, ToolCall, ToolCallFunction,
 };
 pub use web_search::{

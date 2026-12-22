@@ -44,7 +44,10 @@ import { buildResultCardAskAiHandoff } from "./resultCardHandoff.ts";
 import {
   getTargetLanguageLabel,
   getTargetLanguageOptions,
+  inferVlmResolvedTargetLang,
+  isPrimarilyChinese,
   normalizeTargetLanguageCode,
+  resolveQuickTranslateTargetLang,
 } from "./targetLanguages.ts";
 import type {
   AiErrorKind,
@@ -934,6 +937,62 @@ describe("targetLanguages", () => {
     const custom = getTargetLanguageOptions("pt-BR");
     assert.equal(custom.length, builtin.length + 1);
     assert.deepEqual(custom[custom.length - 1], { code: "pt-BR", label: "pt-BR" });
+  });
+
+  it("detects primarily Chinese text consistently with Rust", () => {
+    assert.equal(isPrimarilyChinese("你好，世界"), true);
+    assert.equal(
+      isPrimarilyChinese("修复了点击 Regenerate 按钮导致图片异常附着的问题"),
+      true
+    );
+    assert.equal(isPrimarilyChinese("2026年12月21日 发布 v0.2.3"), true);
+    assert.equal(isPrimarilyChinese("Hello, world!"), false);
+    assert.equal(
+      isPrimarilyChinese("Fixed an issue where clicking Regenerate failed for 中文 labels."),
+      false
+    );
+    assert.equal(isPrimarilyChinese("日本語のテストです"), false);
+    assert.equal(isPrimarilyChinese("한국어 테스트입니다"), false);
+    assert.equal(isPrimarilyChinese("123456 !!! ... ---"), false);
+    assert.equal(isPrimarilyChinese("   "), false);
+  });
+
+  it("resolves quick translate target language and preserves explicit targets", () => {
+    const zh = "AI 重试草稿保护：修复了重新发送纯文本问题时错误附加草稿图片的问题。";
+    for (const alias of ["zh-CN", "zh-cn", "zh", "简体中文", ""]) {
+      assert.equal(resolveQuickTranslateTargetLang(zh, alias), "en");
+      assert.equal(resolveQuickTranslateTargetLang("Hello world", alias), "zh-CN");
+      assert.equal(resolveQuickTranslateTargetLang("こんにちは世界", alias), "zh-CN");
+    }
+    assert.equal(resolveQuickTranslateTargetLang(zh, "ja"), "ja");
+    assert.equal(resolveQuickTranslateTargetLang(zh, "zh-TW"), "zh-TW");
+    assert.equal(resolveQuickTranslateTargetLang(zh, "en-US"), "en");
+    // Idempotent when called again on an already-resolved code
+    const resolved = resolveQuickTranslateTargetLang(zh, "zh-CN");
+    assert.equal(resolveQuickTranslateTargetLang(zh, resolved), "en");
+  });
+
+  it("infers VLM target language only for default zh-CN auto zh->en output", () => {
+    assert.equal(
+      inferVlmResolvedTargetLang("zh-CN", "你好，世界", "Hello, world!"),
+      "en"
+    );
+    assert.equal(
+      inferVlmResolvedTargetLang("zh-CN", "Hello, world!", "你好，世界"),
+      "zh-CN"
+    );
+    assert.equal(
+      inferVlmResolvedTargetLang("zh-CN", null, "Hello, world!"),
+      "zh-CN"
+    );
+    assert.equal(
+      inferVlmResolvedTargetLang("ja", "你好，世界", "こんにちは、世界"),
+      "ja"
+    );
+    assert.equal(
+      inferVlmResolvedTargetLang("zh-TW", "你好，世界", "Hello, world!"),
+      "zh-TW"
+    );
   });
 });
 

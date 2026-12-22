@@ -4,7 +4,8 @@ mod state;
 use parking_lot::{Condvar, Mutex};
 use snaplex_core::action_bar::{NativeActionBar, NativeToast, SingleInstanceGuard};
 use snaplex_core::ai::{
-    build_search_url, open_url_in_default_browser, IntensiveMode, DEFAULT_SEARCH_MAX_CHARS,
+    build_search_url, open_url_in_default_browser, resolve_quick_translate_target_lang,
+    IntensiveMode, DEFAULT_SEARCH_MAX_CHARS,
 };
 use snaplex_core::capture::clipboard::write_clipboard_unicode_text;
 use snaplex_core::capture::{ensure_per_monitor_v2_dpi_awareness, FrameStore};
@@ -84,12 +85,14 @@ pub(crate) fn handle_action_bar_click(app: &AppHandle, action: ActionBarAction) 
         }
         ActionBarAction::Translate => {
             let app_handle = app.clone();
+            let target_lang =
+                resolve_quick_translate_target_lang(&payload.text, &cfg.screenshot.target_language);
             let task = ResultCardInitPayload {
                 task_id: uuid::Uuid::new_v4().to_string(),
                 kind: ResultCardKind::Translate,
                 payload: Some(payload),
                 image_data_url: None,
-                target_lang: cfg.screenshot.target_language,
+                target_lang,
                 requested_mode: IntensiveMode::Auto,
                 status_message: None,
             };

@@ -48,7 +48,9 @@ import { buildResultCardAskAiHandoff } from "@/utils/resultCardHandoff";
 import {
   DEFAULT_TARGET_LANGUAGE,
   getTargetLanguageOptions,
+  inferVlmResolvedTargetLang,
   normalizeTargetLanguageCode,
+  resolveQuickTranslateTargetLang,
 } from "@/utils/targetLanguages";
 import { parseVlmTags } from "@/utils/vlmParser";
 import type {
@@ -102,6 +104,7 @@ export const ResultCardWindow: React.FC = () => {
   const activeRequestIdRef = useRef<string | null>(null);
   const streamEpochRef = useRef(0);
   const lastLoadedTaskIdRef = useRef<string | null>(null);
+  const explicitTargetLangRef = useRef(false);
   const copiedTimerRef = useRef<number | null>(null);
 
   const cancelActiveStream = useCallback(async (invalidatePending = true) => {
@@ -123,7 +126,8 @@ export const ResultCardWindow: React.FC = () => {
       bypassCache = false,
       textOverride?: string,
       allowLongText = false,
-      targetLangOverride?: string
+      targetLangOverride?: string,
+      explicitTargetLang = false
     ) => {
       const epoch = ++streamEpochRef.current;
       await cancelActiveStream(false);
@@ -195,6 +199,10 @@ export const ResultCardWindow: React.FC = () => {
       setFromCache(false);
       setElapsedMs(null);
 
+      const effectiveTargetLang = normalizeTargetLanguageCode(
+        targetLangOverride ?? currentTask.targetLang
+      );
+
       const channel = new Channel<AiStreamEvent>();
       channel.onmessage = (ev) => {
         if (activeRequestIdRef.current !== reqId) return;
@@ -217,6 +225,22 @@ export const ResultCardWindow: React.FC = () => {
             setFinishReason(ev.finishReason ?? null);
             setStreaming(false);
             activeRequestIdRef.current = null;
+            if (currentTask.kind === "screenshot_vlm_translate" && !explicitTargetLang) {
+              const parsed = parseVlmTags(ev.fullText, false);
+              const inferred = inferVlmResolvedTargetLang(
+                effectiveTargetLang,
+                parsed.source,
+                parsed.translation
+              );
+              if (inferred !== effectiveTargetLang) {
+                setSelectedTargetLang(inferred);
+                setTask((prev) =>
+                  prev && prev.taskId === currentTask.taskId
+                    ? { ...prev, targetLang: inferred }
+                    : prev
+                );
+              }
+            }
             break;
           case "error":
             setStreaming(false);
@@ -229,9 +253,6 @@ export const ResultCardWindow: React.FC = () => {
       };
 
       try {
-        const effectiveTargetLang = normalizeTargetLanguageCode(
-          targetLangOverride ?? currentTask.targetLang
-        );
         if (
           (currentTask.kind === "translate" || currentTask.kind === "screenshot_translate") &&
           payload
@@ -258,6 +279,7 @@ export const ResultCardWindow: React.FC = () => {
             requestId: reqId,
             imageDataUrl: currentTask.imageDataUrl,
             targetLang: effectiveTargetLang,
+            explicitTargetLang,
             channel,
           });
         }
@@ -278,7 +300,12 @@ export const ResultCardWindow: React.FC = () => {
         return;
       }
       lastLoadedTaskIdRef.current = nextTask.taskId || null;
-      const initialTargetLang = normalizeTargetLanguageCode(nextTask.targetLang);
+      explicitTargetLangRef.current = false;
+      const initialTargetLang =
+        (nextTask.kind === "translate" || nextTask.kind === "screenshot_translate") &&
+        nextTask.payload?.text
+          ? resolveQuickTranslateTargetLang(nextTask.payload.text, nextTask.targetLang)
+          : normalizeTargetLanguageCode(nextTask.targetLang);
       const normalizedTask: ResultCardInitPayload = {
         ...nextTask,
         targetLang: initialTargetLang,
@@ -299,7 +326,8 @@ export const ResultCardWindow: React.FC = () => {
         false,
         undefined,
         false,
-        initialTargetLang
+        initialTargetLang,
+        false
       );
     },
     [runTaskStream]
@@ -478,6 +506,7 @@ export const ResultCardWindow: React.FC = () => {
   const handleTargetLangChange = (nextLang: string) => {
     const normalized = normalizeTargetLanguageCode(nextLang);
     if (!task || normalized === selectedTargetLang) return;
+    explicitTargetLangRef.current = true;
     const updatedTask: ResultCardInitPayload = {
       ...task,
       targetLang: normalized,
@@ -490,7 +519,8 @@ export const ResultCardWindow: React.FC = () => {
       false,
       activeTextOverride ?? undefined,
       longTextAccepted,
-      normalized
+      normalized,
+      true
     );
   };
 
@@ -663,7 +693,8 @@ export const ResultCardWindow: React.FC = () => {
                     true,
                     activeTextOverride ?? undefined,
                     longTextAccepted,
-                    selectedTargetLang
+                    selectedTargetLang,
+                    explicitTargetLangRef.current
                   )
                 }
                 aria-label="重新生成"
@@ -967,7 +998,8 @@ export const ResultCardWindow: React.FC = () => {
                         true,
                         activeTextOverride ?? undefined,
                         longTextAccepted,
-                        selectedTargetLang
+                        selectedTargetLang,
+                        explicitTargetLangRef.current
                       )
                     }
                   >
@@ -1053,7 +1085,8 @@ export const ResultCardWindow: React.FC = () => {
                               true,
                               activeTextOverride ?? undefined,
                               longTextAccepted,
-                              selectedTargetLang
+                              selectedTargetLang,
+                              explicitTargetLangRef.current
                             )
                           }
                         >

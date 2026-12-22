@@ -11,14 +11,15 @@ use crate::state::{
 use snaplex_core::ai::{
     build_ask_ai_messages_with_attachments, build_intensive_messages,
     build_quick_translate_messages, build_session_title_messages, build_vlm_ocr_messages,
-    build_vlm_translate_messages, builtin_provider_presets, deepseek_native_search_tools, dsml_prefix_guard_len,
-    encode_bgra_for_vlm, encode_bgra_to_png_bytes, execute_read_url, execute_web_search,
-    fetch_provider_models as core_fetch_provider_models, find_dsml_start,
+    build_vlm_translate_messages_with_auto, builtin_provider_presets, deepseek_native_search_tools,
+    dsml_prefix_guard_len, encode_bgra_for_vlm, encode_bgra_to_png_bytes, execute_read_url,
+    execute_web_search, fetch_provider_models as core_fetch_provider_models, find_dsml_start,
     format_fetch_result_for_tool, format_search_results_for_tool, is_deepseek_official_url,
     is_search_tracker_url, merge_capabilities, normalize_source_dedup_key,
-    open_url_in_default_browser, openai_web_search_tools, parse_dsml_tool_calls,
-    perform_reverse_image_search, refresh_models_dev_catalog, resolve_intensive_mode,
-    sanitize_generated_title, stream_chat_completion, strip_dsml_markup,
+    normalize_target_language_code, open_url_in_default_browser, openai_web_search_tools,
+    parse_dsml_tool_calls, perform_reverse_image_search, refresh_models_dev_catalog,
+    resolve_intensive_mode, resolve_quick_translate_target_lang, sanitize_generated_title,
+    stream_chat_completion, strip_dsml_markup,
     test_provider_connection as core_test_provider, validate_browser_url, AiError, AiErrorKind,
     AskAiTurn, ChatMessage, ConnectionTestResult, FetchModelsResult, IntensiveMode,
     ModelCapabilities, ProviderPreset, StreamChunk, StreamCompletionResult, WebSearchSource,
@@ -475,6 +476,8 @@ pub(crate) async fn execute_translate_cropped_frame(
                 };
                 transition_result_card_task(&app, &placeholder_id, empty_task);
             } else {
+                let resolved_target_lang =
+                    resolve_quick_translate_target_lang(text.trim(), &target_lang);
                 let final_task = ResultCardInitPayload {
                     task_id: uuid::Uuid::new_v4().to_string(),
                     kind: ResultCardKind::ScreenshotTranslate,
@@ -485,7 +488,7 @@ pub(crate) async fn execute_translate_cropped_frame(
                         source_type: SourceType::ScreenshotOcr,
                     }),
                     image_data_url: None,
-                    target_lang,
+                    target_lang: resolved_target_lang,
                     requested_mode: IntensiveMode::Auto,
                     status_message: None,
                 };
@@ -973,7 +976,13 @@ pub async fn start_translate_stream(
         }
     };
     endpoint.session_id = Some(format!("snaplex-tr-{request_id}"));
-    let lang = target_lang.unwrap_or_else(|| state.config.lock().screenshot.target_language.clone());
+    let lang = match target_lang {
+        Some(raw) => normalize_target_language_code(&raw),
+        None => {
+            let default_lang = state.config.lock().screenshot.target_language.clone();
+            resolve_quick_translate_target_lang(&payload.text, &default_lang)
+        }
+    };
     let msgs = build_quick_translate_messages(&payload.text, &lang);
     let (stream_id, cancel_token) =
         state.register_stream_with_id(&request_id, StreamScope::ResultCard);
@@ -1188,6 +1197,7 @@ pub async fn start_vlm_translate_stream(
     request_id: String,
     image_data_url: String,
     target_lang: Option<String>,
+    explicit_target_lang: Option<bool>,
     channel: Channel<AiStreamEvent>,
 ) -> Result<(), String> {
     let t0 = Instant::now();
@@ -1203,7 +1213,9 @@ pub async fn start_vlm_translate_stream(
     };
     endpoint.session_id = Some(format!("snaplex-vlm-{request_id}"));
     let lang = target_lang.unwrap_or_else(|| state.config.lock().screenshot.target_language.clone());
-    let msgs = build_vlm_translate_messages(&image_data_url, &lang);
+    let allow_auto_zh_to_en = !explicit_target_lang.unwrap_or(false);
+    let msgs =
+        build_vlm_translate_messages_with_auto(&image_data_url, &lang, allow_auto_zh_to_en);
     let (stream_id, cancel_token) =
         state.register_stream_with_id(&request_id, StreamScope::ResultCard);
     let _stream_guard = StreamGuard::new(&state, &request_id, stream_id);
