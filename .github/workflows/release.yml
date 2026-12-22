@@ -9,23 +9,87 @@ on:
 permissions:
   contents: write
 
-jobs:
-  publish-tauri:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: macos-latest
-            rust_target: aarch64-apple-darwin
-            args: --target aarch64-apple-darwin --bundles dmg
-          - platform: macos-latest
-            rust_target: x86_64-apple-darwin
-            args: --target x86_64-apple-darwin --bundles dmg
-          - platform: windows-latest
-            rust_target: ""
-            args: --bundles nsis
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
 
-    runs-on: ${{ matrix.platform }}
+jobs:
+  create-release:
+    runs-on: ubuntu-latest
+    outputs:
+      tag_name: ${{ steps.meta.outputs.tag_name }}
+      changelog_ref: ${{ steps.meta.outputs.changelog_ref }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release metadata and ensure release exists
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            CHANGELOG_REF="${GITHUB_REF_NAME}"
+          else
+            VERSION="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+            TAG="v${VERSION}"
+            CHANGELOG_REF="main"
+          fi
+          echo "tag_name=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "changelog_ref=${CHANGELOG_REF}" >> "${GITHUB_OUTPUT}"
+
+          if ! gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release create "${TAG}" \
+              --target "${GITHUB_SHA}" \
+              --title "Snaplex ${TAG}" \
+              --notes "详见 [CHANGELOG.md](https://github.com/${GITHUB_REPOSITORY}/blob/${CHANGELOG_REF}/CHANGELOG.md) 获取本版本完整更新内容。"
+          fi
+
+  build-windows:
+    needs: create-release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "."
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Workaround ort-sys copy-dylibs path on Cargo 1.100+ (Windows)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path target/release/build/examples, target/release/build/deps | Out-Null
+
+      - name: Build and publish Windows NSIS installer
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ needs.create-release.outputs.tag_name }}
+          releaseName: "Snaplex ${{ needs.create-release.outputs.tag_name }}"
+          releaseBody: "详见 [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/${{ needs.create-release.outputs.changelog_ref }}/CHANGELOG.md) 获取本版本完整更新内容。"
+          releaseDraft: false
+          prerelease: false
+          args: --bundles nsis
+
+  build-macos:
+    needs: create-release
+    runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -39,7 +103,7 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.rust_target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Cache Rust build
         uses: swatinem/rust-cache@v2
@@ -49,21 +113,28 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Workaround ort-sys copy-dylibs path on Cargo 1.100+ (Windows)
-        if: matrix.platform == 'windows-latest'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path target/release/build/examples, target/release/build/deps | Out-Null
-
-      - name: Build and publish release
+      - name: Build and publish macOS Apple Silicon DMG
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MACOSX_DEPLOYMENT_TARGET: "13.0"
         with:
-          tagName: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v__VERSION__' }}
-          releaseName: "Snaplex ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v__VERSION__' }}"
-          releaseBody: "详见 [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'main' }}/CHANGELOG.md) 获取本版本完整更新内容。"
+          tagName: ${{ needs.create-release.outputs.tag_name }}
+          releaseName: "Snaplex ${{ needs.create-release.outputs.tag_name }}"
+          releaseBody: "详见 [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/${{ needs.create-release.outputs.changelog_ref }}/CHANGELOG.md) 获取本版本完整更新内容。"
           releaseDraft: false
           prerelease: false
-          args: ${{ matrix.args }}
+          args: --target aarch64-apple-darwin --bundles dmg
+
+      - name: Build and publish macOS Intel DMG
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+        with:
+          tagName: ${{ needs.create-release.outputs.tag_name }}
+          releaseName: "Snaplex ${{ needs.create-release.outputs.tag_name }}"
+          releaseBody: "详见 [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/${{ needs.create-release.outputs.changelog_ref }}/CHANGELOG.md) 获取本版本完整更新内容。"
+          releaseDraft: false
+          prerelease: false
+          args: --target x86_64-apple-darwin --bundles dmg
