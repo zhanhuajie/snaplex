@@ -1,5 +1,7 @@
 # Snaplex 技术架构与前置验证设计（Architecture & PoC Blueprint）
 
+> **实现状态（2026-12-22，v0.2.4）**：本文为编码前的架构与 PoC 设计稿，保留原样作为设计记录。第 4 节 Phase 0 四个 PoC 已于 2026-12-18 完成验证，Phase 1 MVP 同日落地；实际工程结构为 `crates/snaplex-core` + `src-tauri` + `src`（React 19 / shadcn/ui），与第 2 节规划一致。后续演进（问 AI 工作区、联网搜索等）未回写本文，以代码与 [CHANGELOG](../CHANGELOG.md) 为准。
+
 > 本文档对应 [PRD.md](./PRD.md)，阐述技术栈选型结论、代码仓库结构、核心子系统设计及编码前必须完成的 Phase 0 PoC 验证计划。
 
 ---
