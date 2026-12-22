@@ -31,7 +31,7 @@ use snaplex_core::models::{
     ActionBarAction, DisplayInfo, FrameMetadata, OcrOutput, PhysicalRect, ProcessMemoryStats,
     SourceType, TextPayload,
 };
-use snaplex_core::ocr::windows_ocr::recognize_bgra_windows_ocr;
+use snaplex_core::ocr::windows_ocr::recognize_bgra_system_ocr;
 use snaplex_core::ocr::{current_process_memory_stats, merge_paragraphs, RapidOcrModelConfig};
 use snaplex_core::selection::filter::SelectionBlacklist;
 use snaplex_core::selection::{current_cursor_pos, SelectionTrace};
@@ -66,6 +66,74 @@ pub fn get_memory_stats() -> ProcessMemoryStats {
 #[tauri::command]
 pub fn is_running_as_admin() -> bool {
     is_process_elevated()
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlatformInfo {
+    pub os: String,
+    pub accessibility_granted: bool,
+    pub screen_recording_granted: bool,
+}
+
+#[tauri::command]
+pub fn get_platform_info() -> PlatformInfo {
+    #[cfg(target_os = "macos")]
+    {
+        PlatformInfo {
+            os: "macos".into(),
+            accessibility_granted: snaplex_core::macos::is_accessibility_trusted(),
+            screen_recording_granted: snaplex_core::macos::is_screen_recording_granted(),
+        }
+    }
+    #[cfg(windows)]
+    {
+        PlatformInfo {
+            os: "windows".into(),
+            accessibility_granted: true,
+            screen_recording_granted: true,
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        PlatformInfo {
+            os: std::env::consts::OS.into(),
+            accessibility_granted: true,
+            screen_recording_granted: true,
+        }
+    }
+}
+
+#[tauri::command]
+pub fn request_macos_permission(kind: String) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        match kind.as_str() {
+            "accessibility" => snaplex_core::macos::request_accessibility_permission(),
+            "screen_recording" | "screen" => {
+                snaplex_core::macos::request_screen_recording_permission()
+            }
+            _ => false,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = kind;
+        true
+    }
+}
+
+#[tauri::command]
+pub fn open_macos_privacy_settings(kind: String) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        snaplex_core::macos::open_privacy_settings(&kind).map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = kind;
+        Ok(())
+    }
 }
 
 #[tauri::command]
@@ -217,9 +285,9 @@ async fn run_ocr_on_crop(
         } else {
             tracing::warn!(
                 dir = %model_dir.display(),
-                "RapidOCR models missing; falling back to Windows.Media.Ocr"
+                "RapidOCR models missing; falling back to system OCR"
             );
-            recognize_bgra_windows_ocr(cw, ch, &cropped).map_err(|e| e.to_string())
+            recognize_bgra_system_ocr(cw, ch, &cropped).map_err(|e| e.to_string())
         }
     })
     .await
@@ -2187,7 +2255,7 @@ pub fn preview_settings_window_theme(app: AppHandle, state: State<'_, AppState>,
     if let Some(toast) = state.native_toast.lock().as_ref() {
         toast.set_dark_mode(dark);
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if let Some(ov) = state.native_overlay.lock().as_ref() {
         ov.set_dark_mode(dark);
     }

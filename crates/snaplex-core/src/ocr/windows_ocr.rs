@@ -135,11 +135,32 @@ pub fn recognize_bgra_windows_ocr(width: u32, height: u32, bgra: &[u8]) -> Resul
     })
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn recognize_bgra_windows_ocr(width: u32, height: u32, bgra: &[u8]) -> Result<OcrOutput> {
+    let start = Instant::now();
+    let mut blocks = crate::macos::vision_ocr_bgra(width, height, bgra)?;
+    let lines = crate::ocr::arrange_blocks_into_lines(&mut blocks);
+    let raw_text = lines.join("\n");
+    let merged_text = merge_paragraphs(&lines);
+    Ok(OcrOutput {
+        raw_text,
+        merged_text,
+        blocks,
+        elapsed_ms: start.elapsed().as_millis() as u64,
+        engine: "apple_vision_ocr".into(),
+    })
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn recognize_bgra_windows_ocr(_width: u32, _height: u32, _bgra: &[u8]) -> Result<OcrOutput> {
     Err(SnaplexError::Ocr(
-        "Windows.Media.Ocr is only available on Windows".into(),
+        "System fallback OCR is not available on this platform".into(),
     ))
+}
+
+/// OS-neutral alias for built-in system OCR (Windows.Media.Ocr on Windows, Apple Vision on macOS).
+pub fn recognize_bgra_system_ocr(width: u32, height: u32, bgra: &[u8]) -> Result<OcrOutput> {
+    recognize_bgra_windows_ocr(width, height, bgra)
 }
 
 #[cfg(test)]

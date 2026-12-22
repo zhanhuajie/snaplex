@@ -251,10 +251,32 @@ impl ActiveProcessKiller {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+struct ActiveProcessKiller {
+    pid: libc::pid_t,
+}
+
+#[cfg(unix)]
+impl ActiveProcessKiller {
+    fn from_child(child: &Child) -> Self {
+        Self {
+            pid: child.id() as libc::pid_t,
+        }
+    }
+
+    fn terminate_now(self) {
+        if self.pid > 0 {
+            unsafe {
+                let _ = libc::kill(self.pid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
 struct ActiveProcessKiller;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 impl ActiveProcessKiller {
     fn from_child(_child: &Child) -> Self {
         Self

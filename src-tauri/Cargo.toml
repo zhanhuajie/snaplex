@@ -16,7 +16,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 snaplex-core = { path = "../crates/snaplex-core" }
-tauri = { version = "2.13", features = ["tray-icon", "image-png"] }
+tauri = { version = "2.13", features = ["tray-icon", "image-png", "macos-private-api"] }
 tauri-plugin-global-shortcut = "2.4"
 serde.workspace = true
 serde_json.workspace = true

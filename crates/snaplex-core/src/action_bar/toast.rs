@@ -558,6 +558,69 @@ impl Drop for NativeToast {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub struct NativeToast {
+    handle: *mut std::os::raw::c_void,
+}
+
+#[cfg(target_os = "macos")]
+unsafe impl Send for NativeToast {}
+#[cfg(target_os = "macos")]
+unsafe impl Sync for NativeToast {}
+
+#[cfg(target_os = "macos")]
+impl NativeToast {
+    pub fn spawn() -> Result<Self> {
+        let handle = unsafe { crate::macos::snaplex_mac_toast_create() };
+        if handle.is_null() {
+            return Err(SnaplexError::Platform(
+                "failed to create macOS NativeToast".into(),
+            ));
+        }
+        Ok(Self { handle })
+    }
+
+    pub fn is_visible(&self) -> bool {
+        unsafe { crate::macos::snaplex_mac_toast_is_visible(self.handle) }
+    }
+
+    pub fn hide(&self) {
+        unsafe { crate::macos::snaplex_mac_toast_hide(self.handle) };
+    }
+
+    pub fn set_dark_mode(&self, dark: bool) {
+        unsafe { crate::macos::snaplex_mac_toast_set_dark(self.handle, dark) };
+    }
+
+    pub fn show(&self, message: &str) {
+        self.show_with_kind(message, ToastKind::infer_from_message(message));
+    }
+
+    pub fn show_with_kind(&self, message: &str, kind: ToastKind) {
+        let kind_code = match kind {
+            ToastKind::Info => 0,
+            ToastKind::Success => 1,
+            ToastKind::Warning => 2,
+            ToastKind::Error => 3,
+        };
+        let sanitized = message.replace('\0', " ");
+        let c_msg = std::ffi::CString::new(sanitized).unwrap_or_default();
+        unsafe {
+            crate::macos::snaplex_mac_toast_show(self.handle, c_msg.as_ptr(), kind_code);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for NativeToast {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe { crate::macos::snaplex_mac_toast_destroy(self.handle) };
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

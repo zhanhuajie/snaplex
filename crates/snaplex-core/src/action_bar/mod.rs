@@ -1,7 +1,7 @@
 pub mod icons;
 pub mod toast;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub use toast::{NativeToast, ToastKind};
 
 use crate::models::{ActionBarAction, Result, SnaplexError};
@@ -142,7 +142,14 @@ pub fn clamp_window_near_cursor(cursor_x: i32, cursor_y: i32, win_w: i32, win_h:
     clamp_window_near_cursor_in_work_area((cursor_x, cursor_y), (win_w, win_h), work)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn clamp_window_near_cursor(cursor_x: i32, cursor_y: i32, win_w: i32, win_h: i32) -> (i32, i32) {
+    let work = crate::macos::work_area_at_point(cursor_x, cursor_y)
+        .unwrap_or((0, 0, 1440, 900));
+    clamp_window_near_cursor_in_work_area((cursor_x, cursor_y), (win_w, win_h), work)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn clamp_window_near_cursor(cursor_x: i32, cursor_y: i32, _w: i32, _h: i32) -> (i32, i32) {
     (cursor_x.max(20), cursor_y.max(20))
 }
@@ -1172,6 +1179,147 @@ impl Drop for NativeActionBar {
     }
 }
 
+#[cfg(target_os = "macos")]
+struct MacActionBarCallbackBox {
+    on_action: Box<dyn Fn(ActionBarAction) + Send + Sync>,
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn mac_action_bar_trampoline(ctx: *mut std::os::raw::c_void, action_idx: std::os::raw::c_int) {
+    if ctx.is_null() {
+        return;
+    }
+    let idx = action_idx as usize;
+    if let Some(&action) = ActionBarAction::ALL.get(idx) {
+        let cb_box = unsafe { &*(ctx as *const MacActionBarCallbackBox) };
+        (cb_box.on_action)(action);
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub struct NativeActionBar {
+    handle: *mut std::os::raw::c_void,
+    cb_ptr: *mut MacActionBarCallbackBox,
+}
+
+#[cfg(target_os = "macos")]
+unsafe impl Send for NativeActionBar {}
+#[cfg(target_os = "macos")]
+unsafe impl Sync for NativeActionBar {}
+
+#[cfg(target_os = "macos")]
+impl NativeActionBar {
+    pub fn spawn<F>(on_action: F) -> Result<Self>
+    where
+        F: Fn(ActionBarAction) + Send + Sync + 'static,
+    {
+        let cb_box = Box::new(MacActionBarCallbackBox {
+            on_action: Box::new(on_action),
+        });
+        let cb_ptr = Box::into_raw(cb_box);
+        let handle = unsafe {
+            crate::macos::snaplex_mac_action_bar_create(
+                mac_action_bar_trampoline,
+                cb_ptr as *mut std::os::raw::c_void,
+            )
+        };
+        if handle.is_null() {
+            unsafe { drop(Box::from_raw(cb_ptr)) };
+            return Err(SnaplexError::Platform(
+                "failed to create macOS NativeActionBar".into(),
+            ));
+        }
+        Ok(Self { handle, cb_ptr })
+    }
+
+    pub fn set_dark_mode(&self, dark: bool) {
+        unsafe { crate::macos::snaplex_mac_action_bar_set_dark(self.handle, dark) };
+    }
+
+    pub fn hwnd_raw(&self) -> isize {
+        0
+    }
+
+    pub fn is_visible(&self) -> bool {
+        unsafe { crate::macos::snaplex_mac_action_bar_is_visible(self.handle) }
+    }
+
+    pub fn contains_point(&self, x: i32, y: i32) -> bool {
+        unsafe { crate::macos::snaplex_mac_action_bar_contains_point(self.handle, x as f64, y as f64) }
+    }
+
+    pub fn dismiss_if_outside(&self, x: i32, y: i32, is_scroll: bool) -> bool {
+        if !self.is_visible() {
+            return false;
+        }
+        if is_scroll || !self.contains_point(x, y) {
+            self.hide();
+            return true;
+        }
+        false
+    }
+
+    pub fn show_at(&self, cursor_x: i32, cursor_y: i32) {
+        self.show_at_with_mode(cursor_x, cursor_y, false);
+    }
+
+    pub fn show_at_keyboard(&self, cursor_x: i32, cursor_y: i32) {
+        self.show_at_with_mode(cursor_x, cursor_y, true);
+    }
+
+    pub fn show_at_with_mode(&self, cursor_x: i32, cursor_y: i32, keyboard_nav: bool) {
+        unsafe {
+            crate::macos::snaplex_mac_action_bar_show(
+                self.handle,
+                cursor_x as f64,
+                cursor_y as f64,
+                keyboard_nav,
+            );
+        }
+    }
+
+    pub fn hide(&self) {
+        unsafe { crate::macos::snaplex_mac_action_bar_hide(self.handle) };
+    }
+
+    pub fn window_rect(&self) -> Option<(i32, i32, i32, i32)> {
+        let (mut x, mut y, mut w, mut h) = (0.0, 0.0, 0.0, 0.0);
+        let ok = unsafe {
+            crate::macos::snaplex_mac_action_bar_get_rect(
+                self.handle,
+                &mut x,
+                &mut y,
+                &mut w,
+                &mut h,
+            )
+        };
+        if ok {
+            Some((
+                x.round() as i32,
+                y.round() as i32,
+                (x + w).round() as i32,
+                (y + h).round() as i32,
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for NativeActionBar {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe { crate::macos::snaplex_mac_action_bar_destroy(self.handle) };
+            self.handle = std::ptr::null_mut();
+        }
+        if !self.cb_ptr.is_null() {
+            unsafe { drop(Box::from_raw(self.cb_ptr)) };
+            self.cb_ptr = std::ptr::null_mut();
+        }
+    }
+}
+
 /// Apply `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST` and `WM_MOUSEACTIVATE -> MA_NOACTIVATE`
 /// subclassing to a Tauri WebView2 window and all of its child windows.
 #[cfg(windows)]
@@ -1329,7 +1477,12 @@ pub fn monitor_scale_at_point(x: i32, y: i32) -> f64 {
     1.0
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn monitor_scale_at_point(x: i32, y: i32) -> f64 {
+    crate::macos::monitor_scale_at_point(x, y)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn monitor_scale_at_point(_x: i32, _y: i32) -> f64 {
     1.0
 }
@@ -1728,10 +1881,41 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+pub struct SingleInstanceGuard {
+    _file: std::fs::File,
+}
+
+#[cfg(unix)]
+impl SingleInstanceGuard {
+    pub fn try_acquire(name: &str) -> Option<Self> {
+        use std::os::unix::io::AsRawFd;
+        let safe_name: String = name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .collect();
+        let path = std::env::temp_dir().join(format!("{safe_name}.lock"));
+        let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+        else {
+            return None;
+        };
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            Some(Self { _file: file })
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
 pub struct SingleInstanceGuard;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 impl SingleInstanceGuard {
     pub fn try_acquire(_mutex_name: &str) -> Option<Self> {
         Some(Self)

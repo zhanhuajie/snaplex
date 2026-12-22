@@ -6,8 +6,10 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
-    "build:release": "npm.cmd run build && cargo build --release -p snaplex --features custom-protocol",
+    "build:release": "npm run build && cargo build --release -p snaplex --features custom-protocol",
     "build:installer:ocr": "tauri build --bundles nsis --config src-tauri/tauri.ocr-bundle.conf.json",
+    "build:mac": "tauri build --bundles app,dmg",
+    "build:mac:ocr": "tauri build --bundles app,dmg --config src-tauri/tauri.ocr-bundle.conf.json",
     "preview": "vite preview",
     "tauri": "tauri"
   },

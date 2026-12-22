@@ -41,6 +41,10 @@ fn resolve_ocr_model_dir() -> PathBuf {
             if candidate.exists() {
                 return candidate;
             }
+            let mac_res = d.join("Resources/models/ppocrv5");
+            if mac_res.exists() {
+                return mac_res;
+            }
             dir = d.parent();
         }
     }
@@ -322,7 +326,12 @@ pub fn run() {
     let frames = Arc::new(FrameStore::new(2));
     let frames_proto = frames.clone();
 
-    let self_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("snaplex.exe"));
+    let default_exe_name = if cfg!(windows) {
+        "snaplex.exe"
+    } else {
+        "snaplex"
+    };
+    let self_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from(default_exe_name));
     let ocr_model_dir = resolve_ocr_model_dir();
     let watchdog_stop = Arc::new((Mutex::new(false), Condvar::new()));
 
@@ -399,6 +408,9 @@ pub fn run() {
         })
         .manage(app_state)
         .setup(move |app| {
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+
             // 1. Background idle watcher for RapidOCR worker & DXGI GPU cache
             let wd = spawn_idle_watchdog(watchdog_stop_bg, ocr_worker_bg);
             *app.state::<AppState>().watchdog_handle.lock() = wd;
@@ -423,7 +435,7 @@ pub fn run() {
                     tracing::warn!(error = %e, "failed to spawn NativeToast");
                 }
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             {
                 let app_for_overlay = app.handle().clone();
                 match snaplex_core::capture::NativeOverlay::spawn(move |ev| match ev {
@@ -581,7 +593,7 @@ pub fn run() {
 
             let mut tray_builder = TrayIconBuilder::with_id("snaplex-tray")
                 .menu(&menu)
-                .show_menu_on_left_click(false)
+                .show_menu_on_left_click(cfg!(target_os = "macos"))
                 .tooltip("Snaplex — 桌面截图与划词助手")
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "capture" => {
@@ -693,6 +705,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_displays,
+            commands::get_platform_info,
+            commands::request_macos_permission,
+            commands::open_macos_privacy_settings,
             commands::get_memory_stats,
             commands::is_running_as_admin,
             commands::get_provider_presets,
@@ -771,6 +786,23 @@ pub fn run() {
         }
         tauri::RunEvent::Exit => {
             shutdown_runtime_resources(app_handle);
+        }
+        #[cfg(target_os = "macos")]
+        tauri::RunEvent::Reopen {
+            has_visible_windows,
+            ..
+        } => {
+            if !has_visible_windows {
+                let app_h = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let has_provider = app_h.state::<AppState>().has_any_usable_provider();
+                    if has_provider {
+                        let _ = open_ask_ai_window(app_h, None, None).await;
+                    } else {
+                        open_or_focus_settings_window(app_h, None).await;
+                    }
+                });
+            }
         }
         _ => {}
     });

@@ -84,17 +84,98 @@ pub fn unprotect_bytes(ciphertext: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn mac_master_key() -> Result<[u8; 32]> {
+    use std::sync::OnceLock;
+    static MASTER_KEY: OnceLock<[u8; 32]> = OnceLock::new();
+    if let Some(k) = MASTER_KEY.get() {
+        return Ok(*k);
+    }
+
+    // In unit tests avoid popping macOS Keychain authorization dialogs in headless CI/shells.
+    #[cfg(test)]
+    let key = {
+        let mut k = [0u8; 32];
+        for (i, b) in k.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(37).wrapping_add(0x5A);
+        }
+        k
+    };
+
+    #[cfg(not(test))]
+    let key = {
+        match crate::macos::keychain_get_or_create_master_key(
+            "com.snaplex.desktop.vault",
+            "master-key-v1",
+        ) {
+            Ok(k) => k,
+            Err(status) => {
+                tracing::warn!(
+                    os_status = status,
+                    "macOS Keychain unavailable; falling back to mode-0600 local key file"
+                );
+                let key_path = crate::storage::default_data_dir().join(".vault_key");
+                if let Ok(bytes) = std::fs::read(&key_path) {
+                    if bytes.len() == 32 {
+                        let mut k = [0u8; 32];
+                        k.copy_from_slice(&bytes);
+                        return Ok(*MASTER_KEY.get_or_init(|| k));
+                    }
+                }
+                let mut k = [0u8; 32];
+                let u1 = uuid::Uuid::new_v4();
+                let u2 = uuid::Uuid::new_v4();
+                k[..16].copy_from_slice(u1.as_bytes());
+                k[16..].copy_from_slice(u2.as_bytes());
+                if let Some(parent) = key_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = crate::storage::atomic_write_file(&key_path, &k);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        &key_path,
+                        std::fs::Permissions::from_mode(0o600),
+                    );
+                }
+                k
+            }
+        }
+    };
+
+    Ok(*MASTER_KEY.get_or_init(|| key))
+}
+
+#[cfg(target_os = "macos")]
+pub fn protect_bytes(plaintext: &[u8]) -> Result<Vec<u8>> {
+    if plaintext.is_empty() {
+        return Ok(Vec::new());
+    }
+    let key = mac_master_key()?;
+    crate::macos::aes256_ctr_hmac_encrypt(&key, plaintext)
+}
+
+#[cfg(target_os = "macos")]
+pub fn unprotect_bytes(ciphertext: &[u8]) -> Result<Vec<u8>> {
+    if ciphertext.is_empty() {
+        return Ok(Vec::new());
+    }
+    let key = mac_master_key()?;
+    crate::macos::aes256_ctr_hmac_decrypt(&key, ciphertext)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn protect_bytes(_plaintext: &[u8]) -> Result<Vec<u8>> {
     Err(SnaplexError::Storage(
-        "DPAPI encryption is only available on Windows".into(),
+        "Credential encryption is only implemented on Windows and macOS".into(),
     ))
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn unprotect_bytes(_ciphertext: &[u8]) -> Result<Vec<u8>> {
     Err(SnaplexError::Storage(
-        "DPAPI decryption is only available on Windows".into(),
+        "Credential decryption is only implemented on Windows and macOS".into(),
     ))
 }
 
@@ -184,11 +265,17 @@ impl SecretVault {
     fn flush(&self) -> Result<()> {
         let payload = serde_json::to_string_pretty(&self.entries)
             .map_err(|e| SnaplexError::Storage(format!("serialize secret vault: {e}")))?;
-        crate::storage::atomic_write_file(&self.path, payload.as_bytes())
+        crate::storage::atomic_write_file(&self.path, payload.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 mod tests {
     use super::*;
 

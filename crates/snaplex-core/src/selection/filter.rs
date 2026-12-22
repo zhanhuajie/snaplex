@@ -37,6 +37,21 @@ pub const DEFAULT_TERMINAL_PROCESSES: &[&str] = &[
     "wsl.exe",
     "git-bash.exe",
     "openconsole.exe",
+    "terminal",
+    "iterm2",
+    "warp",
+    "kitty",
+    "alacritty",
+    "wezterm-gui",
+    "ghostty",
+    "hyper",
+    "tabby",
+    "rio",
+    "com.apple.terminal",
+    "com.googlecode.iterm2",
+    "dev.warp.warp-stable",
+    "net.kovidgoyal.kitty",
+    "com.mitchellh.ghostty",
 ];
 
 pub const DEFAULT_PASSWORD_MANAGERS: &[&str] = &[
@@ -48,6 +63,15 @@ pub const DEFAULT_PASSWORD_MANAGERS: &[&str] = &[
     "enpass.exe",
     "dashlane.exe",
     "roboform.exe",
+    "1password",
+    "bitwarden",
+    "keepassxc",
+    "enpass",
+    "dashlane",
+    "lastpass",
+    "passwords",
+    "com.apple.passwords",
+    "com.1password.1password",
 ];
 
 pub const DEFAULT_REMOTE_AND_CAD: &[&str] = &[
@@ -64,6 +88,18 @@ pub const DEFAULT_REMOTE_AND_CAD: &[&str] = &[
     "blender.exe",
     "cinema 4d.exe",
     "maya.exe",
+    "microsoft remote desktop",
+    "windows app",
+    "anydesk",
+    "teamviewer",
+    "parsec",
+    "todesk",
+    "sunloginclient",
+    "adobe photoshop",
+    "adobe illustrator",
+    "blender",
+    "maya",
+    "cinema 4d",
 ];
 
 pub const DELAYED_RENDER_SKIP_OWNERS: &[&str] = &[
@@ -81,6 +117,12 @@ const NON_TEXT_DESKTOP_CLASSES: &[&str] = &[
     "Shell_SecondaryTrayWnd",
     "NotifyIconOverflowWindow",
     "TopLevelWindowForOverflowXamlIsland",
+    "com.apple.dock",
+    "com.apple.controlcenter",
+    "com.apple.notificationcenterui",
+    "com.apple.spotlight",
+    "com.apple.loginwindow",
+    "com.apple.windowmanager",
 ];
 
 #[derive(Debug, Clone)]
@@ -149,10 +191,15 @@ impl SelectionBlacklist {
             return FilterDecision::BlockAll("self_process");
         }
         let lower = info.exe_name.to_lowercase();
-        if self.terminal_processes.contains(&lower) {
+        let class_lower = info.window_class.to_lowercase();
+        if self.terminal_processes.contains(&lower)
+            || self.terminal_processes.contains(&class_lower)
+        {
             return FilterDecision::BlockAll("terminal_process");
         }
-        if self.blocked_processes.contains(&lower) {
+        if self.blocked_processes.contains(&lower)
+            || self.blocked_processes.contains(&class_lower)
+        {
             return FilterDecision::BlockAll("blacklisted_process");
         }
         if NON_TEXT_DESKTOP_CLASSES
@@ -261,9 +308,38 @@ pub fn is_fullscreen_dnd() -> bool {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn get_foreground_window_info() -> Option<ForegroundWindowInfo> {
+    let app = crate::macos::get_foreground_app()?;
+    let exe_name = if !app.name.trim().is_empty() {
+        app.name
+    } else if !app.bundle_id.trim().is_empty() {
+        app.bundle_id.clone()
+    } else {
+        format!("pid:{}", app.pid)
+    };
+    Some(ForegroundWindowInfo {
+        hwnd: app.pid as isize,
+        pid: app.pid,
+        exe_name,
+        window_class: app.bundle_id,
+        window_title: app.window_title,
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub fn is_fullscreen_dnd() -> bool {
+    crate::macos::is_fullscreen_dnd()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn is_fullscreen_dnd() -> bool {
     false
+}
+
+#[cfg(target_os = "macos")]
+pub fn is_non_text_chrome_hit(_hwnd_raw: isize, x: i32, y: i32) -> bool {
+    crate::macos::is_non_text_chrome_hit(x, y)
 }
 
 /// Check if a screen coordinate lies on non-text window chrome (titlebar, resize borders, scrollbars).

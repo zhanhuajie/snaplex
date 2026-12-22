@@ -2,7 +2,7 @@ pub mod clipboard;
 pub mod overlay;
 
 pub use overlay::{OverlayAction, OverlayEvent, OverlayMode};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub use overlay::NativeOverlay;
 
 use crate::models::{
@@ -482,6 +482,120 @@ pub fn release_capture_gpu_resources() {}
 #[cfg(not(windows))]
 pub fn release_capture_gpu_resources_if_idle(_idle_timeout: std::time::Duration) -> bool {
     false
+}
+
+#[cfg(target_os = "macos")]
+pub fn enumerate_displays() -> Result<Vec<DisplayInfo>> {
+    let raw = crate::macos::enumerate_displays_raw();
+    if raw.is_empty() {
+        return Err(SnaplexError::Capture("no active macOS displays found".into()));
+    }
+    let max_scale = raw
+        .iter()
+        .map(|d| d.scale_factor)
+        .fold(1.0f64, |acc, s| if s.is_finite() && s > acc { s } else { acc });
+
+    let displays = raw
+        .into_iter()
+        .enumerate()
+        .map(|(idx, d)| {
+            let scale = if d.scale_factor.is_finite() && d.scale_factor > 0.1 {
+                d.scale_factor
+            } else {
+                1.0
+            };
+            let dpi = (96.0 * scale).round() as u32;
+            DisplayInfo {
+                id: format!("display-{idx}"),
+                device_name: format!("CGDisplay-{}", d.display_id),
+                adapter_name: d.name,
+                x: (d.x * max_scale).round() as i32,
+                y: (d.y * max_scale).round() as i32,
+                width: (d.width * max_scale).round().max(1.0) as u32,
+                height: (d.height * max_scale).round().max(1.0) as u32,
+                work_x: (d.work_x * max_scale).round() as i32,
+                work_y: (d.work_y * max_scale).round() as i32,
+                work_width: (d.work_width * max_scale).round().max(1.0) as u32,
+                work_height: (d.work_height * max_scale).round().max(1.0) as u32,
+                dpi_x: dpi,
+                dpi_y: dpi,
+                scale_factor: scale as f32,
+                is_primary: d.is_primary,
+                is_virtual: false,
+                virtual_reason: None,
+            }
+        })
+        .collect();
+    Ok(displays)
+}
+
+#[cfg(target_os = "macos")]
+pub fn capture_virtual_desktop() -> Result<CapturedFrame> {
+    let start = Instant::now();
+    let raw_displays = crate::macos::enumerate_displays_raw();
+    if raw_displays.is_empty() {
+        return Err(SnaplexError::Capture("no active macOS displays found".into()));
+    }
+    let displays = enumerate_displays()?;
+    let bounds = compute_virtual_bounds(&displays)?;
+    let primary_scale = displays
+        .iter()
+        .find(|d| d.is_primary && !d.is_virtual)
+        .or_else(|| displays.first())
+        .map(|d| d.scale_factor)
+        .unwrap_or(1.0);
+
+    let total_bytes = (bounds.width as usize)
+        .checked_mul(bounds.height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| SnaplexError::Capture("virtual desktop size overflow".into()))?;
+    let mut canvas = vec![0u8; total_bytes];
+    let dst_stride = bounds.width as usize * 4;
+
+    for (idx, (raw, disp)) in raw_displays.iter().zip(displays.iter()).enumerate() {
+        if disp.width == 0 || disp.height == 0 {
+            continue;
+        }
+        let tile = crate::macos::capture_display_bgra(
+            raw.display_id,
+            idx + 1,
+            disp.width,
+            disp.height,
+        )?;
+        let dst_x0 = (disp.x - bounds.x).max(0) as usize;
+        let dst_y0 = (disp.y - bounds.y).max(0) as usize;
+        let copy_w = (disp.width as usize).min(bounds.width as usize - dst_x0);
+        let copy_h = (disp.height as usize).min(bounds.height as usize - dst_y0);
+        let src_stride = disp.width as usize * 4;
+        for row in 0..copy_h {
+            let src_off = row * src_stride;
+            let dst_off = (dst_y0 + row) * dst_stride + dst_x0 * 4;
+            canvas[dst_off..dst_off + copy_w * 4]
+                .copy_from_slice(&tile[src_off..src_off + copy_w * 4]);
+        }
+    }
+
+    Ok(CapturedFrame {
+        id: Uuid::new_v4().to_string(),
+        bounds,
+        width: bounds.width,
+        height: bounds.height,
+        primary_scale,
+        bgra: canvas,
+        capture_backend: "screencapturekit".into(),
+        capture_ms: start.elapsed().as_millis() as u64,
+        displays,
+    })
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn enumerate_displays() -> Result<Vec<DisplayInfo>> {
+    Err(SnaplexError::Capture("unsupported platform".into()))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn capture_virtual_desktop() -> Result<CapturedFrame> {
+    Err(SnaplexError::Capture("unsupported platform".into()))
 }
 
 /// Capture the virtual desktop (excluding virtual display adapters) into a physical-pixel BGRA frame.

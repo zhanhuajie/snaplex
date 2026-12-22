@@ -1,6 +1,8 @@
 pub mod action_bar;
 pub mod ai;
 pub mod capture;
+#[cfg(target_os = "macos")]
+pub mod macos;
 pub mod models;
 pub mod ocr;
 pub mod selection;

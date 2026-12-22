@@ -218,7 +218,18 @@ fn read_windows_proxy_snapshot() -> WindowsProxySnapshot {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn read_windows_proxy_snapshot() -> WindowsProxySnapshot {
+    let info = crate::macos::read_system_proxy();
+    WindowsProxySnapshot {
+        proxy_enable: info.enabled,
+        proxy_server: info.server,
+        proxy_override: info.bypass,
+        auto_config_url: info.pac_url,
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn read_windows_proxy_snapshot() -> WindowsProxySnapshot {
     WindowsProxySnapshot::default()
 }
@@ -324,7 +335,12 @@ pub fn system_prefers_dark_theme() -> bool {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn system_prefers_dark_theme() -> bool {
+    crate::macos::system_prefers_dark()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn system_prefers_dark_theme() -> bool {
     true
 }
@@ -402,7 +418,52 @@ pub fn set_launch_at_startup(enabled: bool) -> Result<()> {
     result
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn set_launch_at_startup(enabled: bool) -> Result<()> {
+    let home = dirs::home_dir()
+        .ok_or_else(|| SnaplexError::Platform("无法获取用户主目录".into()))?;
+    let agents_dir = home.join("Library/LaunchAgents");
+    let plist_path = agents_dir.join("com.snaplex.desktop.plist");
+
+    if !enabled {
+        if plist_path.exists() {
+            std::fs::remove_file(&plist_path)
+                .map_err(|e| SnaplexError::Platform(format!("移除开机自启 plist 失败: {e}")))?;
+        }
+        return Ok(());
+    }
+
+    let exe = std::env::current_exe()
+        .map_err(|e| SnaplexError::Platform(format!("无法获取可执行文件路径: {e}")))?;
+    let escaped_exe = exe
+        .to_string_lossy()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;");
+    let plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.snaplex.desktop</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{escaped_exe}</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <false/>
+</dict>
+</plist>
+"#
+    );
+    atomic_write_file(&plist_path, plist.as_bytes())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn set_launch_at_startup(_enabled: bool) -> Result<()> {
     Ok(())
 }
@@ -439,7 +500,21 @@ pub fn open_path_in_explorer(path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn open_path_in_explorer(path: &Path) -> Result<()> {
+    let status = std::process::Command::new("/usr/bin/open")
+        .arg(path)
+        .status()
+        .map_err(|e| SnaplexError::Platform(format!("打开 Finder 失败: {e}")))?;
+    if !status.success() {
+        return Err(SnaplexError::Platform(format!(
+            "open 返回非零状态: {status}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn open_path_in_explorer(_path: &Path) -> Result<()> {
     Ok(())
 }

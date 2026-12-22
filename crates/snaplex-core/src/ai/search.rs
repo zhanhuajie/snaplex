@@ -143,11 +143,26 @@ pub fn open_url_in_default_browser(url: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn open_url_in_default_browser(url: &str) -> Result<()> {
+    let validated = validate_browser_url(url).map_err(SnaplexError::Platform)?;
+    let status = std::process::Command::new("/usr/bin/open")
+        .arg(&validated)
+        .status()
+        .map_err(|e| SnaplexError::Platform(format!("open url failed: {e}")))?;
+    if !status.success() {
+        return Err(SnaplexError::Platform(format!(
+            "open returned non-zero status: {status}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn open_url_in_default_browser(url: &str) -> Result<()> {
     let _ = validate_browser_url(url).map_err(SnaplexError::Platform)?;
     Err(SnaplexError::Platform(
-        "default browser launch is only implemented on Windows".into(),
+        "default browser launch is only implemented on Windows and macOS".into(),
     ))
 }
 

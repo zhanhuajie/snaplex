@@ -421,6 +421,67 @@ pub(crate) unsafe fn open_clipboard_with_retry(
     ))
 }
 
+#[cfg(target_os = "macos")]
+pub fn write_image_dual_format(width: u32, height: u32, bgra: &[u8], dpi_scale: f32) -> Result<()> {
+    let png_bytes = encode_png_with_dpi(width, height, bgra, dpi_scale)?;
+    crate::macos::clipboard_write_image(&png_bytes, width, height, dpi_scale)
+}
+
+#[cfg(target_os = "macos")]
+pub fn read_clipboard_image_formats() -> Result<ClipboardImageReadback> {
+    let (png_opt, has_tiff) = crate::macos::clipboard_read_image();
+    let mut info = ClipboardImageReadback {
+        has_dibv5: has_tiff,
+        dibv5_width: None,
+        dibv5_height: None,
+        dibv5_x_pels_per_meter: None,
+        dibv5_y_pels_per_meter: None,
+        has_png: false,
+        png_bytes_len: None,
+        png_width: None,
+        png_height: None,
+        png_phys_x_ppm: None,
+        png_phys_y_ppm: None,
+    };
+    if let Some(bytes) = png_opt {
+        info.has_png = true;
+        info.png_bytes_len = Some(bytes.len());
+        if let Ok(img) = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png) {
+            info.png_width = Some(img.width());
+            info.png_height = Some(img.height());
+            info.dibv5_width = Some(img.width() as i32);
+            info.dibv5_height = Some(img.height() as i32);
+        }
+        if let Some((x_ppm, y_ppm)) = parse_png_phys_chunk(&bytes) {
+            info.png_phys_x_ppm = Some(x_ppm);
+            info.png_phys_y_ppm = Some(y_ppm);
+            info.dibv5_x_pels_per_meter = Some(x_ppm as i32);
+            info.dibv5_y_pels_per_meter = Some(y_ppm as i32);
+        }
+    }
+    Ok(info)
+}
+
+#[cfg(target_os = "macos")]
+pub fn write_clipboard_unicode_text(text: &str) -> Result<()> {
+    crate::macos::clipboard_write_text(text)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn write_image_dual_format(_width: u32, _height: u32, _bgra: &[u8], _dpi_scale: f32) -> Result<()> {
+    Err(SnaplexError::Clipboard("unsupported platform".into()))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn read_clipboard_image_formats() -> Result<ClipboardImageReadback> {
+    Err(SnaplexError::Clipboard("unsupported platform".into()))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn write_clipboard_unicode_text(_text: &str) -> Result<()> {
+    Err(SnaplexError::Clipboard("unsupported platform".into()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

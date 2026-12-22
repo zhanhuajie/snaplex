@@ -333,14 +333,42 @@ pub fn extract_via_uia_from_hwnd(hwnd_raw: isize) -> UiaExtraction {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 pub fn extract_via_uia() -> UiaExtraction {
-    UiaExtraction::Unavailable("non-windows".into())
+    extract_via_uia_at(None)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn extract_via_uia_at(cursor_pt: Option<(i32, i32)>) -> UiaExtraction {
+    match crate::macos::extract_ax_selection(cursor_pt) {
+        crate::macos::MacAxStatus::Found { text, surrounding } => {
+            let surrounding_sentence = surrounding.and_then(|para| {
+                extract_enclosing_sentence(&para, &text).or_else(|| {
+                    let trimmed = para.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                })
+            });
+            UiaExtraction::Found {
+                text,
+                surrounding_sentence,
+            }
+        }
+        crate::macos::MacAxStatus::PasswordBlocked => UiaExtraction::PasswordFieldBlocked,
+        crate::macos::MacAxStatus::Empty => UiaExtraction::Empty,
+        crate::macos::MacAxStatus::Unavailable => {
+            UiaExtraction::Unavailable("macOS Accessibility permission not granted".into())
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn extract_via_uia() -> UiaExtraction {
+    UiaExtraction::Unavailable("unsupported platform".into())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn extract_via_uia_at(_cursor_pt: Option<(i32, i32)>) -> UiaExtraction {
-    UiaExtraction::Unavailable("non-windows".into())
+    UiaExtraction::Unavailable("unsupported platform".into())
 }
 
 #[cfg(test)]

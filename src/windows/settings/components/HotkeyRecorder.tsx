@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { RotateCcw, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import { formatShortcutDisplay } from "@/utils/platform";
 
 interface HotkeyRecorderProps {
   id?: string;
@@ -86,7 +87,13 @@ export const HotkeyRecorder: React.FC<HotkeyRecorderProps> = ({
       setRecording(false);
       return;
     }
-    if ((e.key === "Backspace" || e.key === "Delete") && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+    if (
+      (e.key === "Backspace" || e.key === "Delete") &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      !e.shiftKey &&
+      !e.metaKey
+    ) {
       onChange("");
       setRecording(false);
       return;
@@ -109,6 +116,9 @@ export const HotkeyRecorder: React.FC<HotkeyRecorderProps> = ({
     setRecording(false);
   };
 
+  const displayValue = formatShortcutDisplay(value);
+  const displayDefault = formatShortcutDisplay(defaultValue);
+
   return (
     <div className="flex items-center gap-1.5">
       <Button
@@ -119,13 +129,13 @@ export const HotkeyRecorder: React.FC<HotkeyRecorderProps> = ({
         onClick={() => setRecording(true)}
         onBlur={() => setRecording(false)}
         onKeyDown={handleKeyDown}
-        aria-label={`${label} 快捷键录制器，当前值 ${value || "未设置"}`}
+        aria-label={`${label} 快捷键录制器，当前值 ${displayValue || "未设置"}`}
         className={cn(
           "min-w-[172px] justify-center font-mono text-xs font-normal",
           recording && "ring-2 ring-ring"
         )}
       >
-        {recording ? "按下组合键 (Esc 取消)..." : value || "未设置（点击录制）"}
+        {recording ? "按下组合键 (Esc 取消)..." : displayValue || "未设置（点击录制）"}
       </Button>
 
       <Button
@@ -134,7 +144,7 @@ export const HotkeyRecorder: React.FC<HotkeyRecorderProps> = ({
         size="icon-sm"
         disabled={value === defaultValue}
         onClick={() => onChange(defaultValue)}
-        title={value === defaultValue ? "已是默认快捷键" : `恢复默认 (${defaultValue})`}
+        title={value === defaultValue ? "已是默认快捷键" : `恢复默认 (${displayDefault})`}
         aria-label={`恢复 ${label} 默认快捷键`}
         className="text-muted-foreground hover:text-foreground disabled:opacity-30"
       >

@@ -33,6 +33,7 @@ import { BrandLogo } from "@/components/BrandLogo";
 import { MarkdownView } from "@/components/MarkdownView";
 import { Toast } from "@/components/Toast";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { modKeyLabel } from "@/utils/platform";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -1148,7 +1149,7 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
               size="icon-sm"
               onClick={toggleSidebar}
               aria-label="收起侧边栏"
-              title="收起侧边栏 (Ctrl+B)"
+              title={`收起侧边栏 (${modKeyLabel()}+B)`}
               className="text-muted-foreground hover:text-foreground"
             >
               <PanelLeftClose className="size-3.5" />
@@ -1167,7 +1168,7 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
                 <SquarePen className="size-3.5" />
                 <span>新建会话</span>
               </span>
-              <Kbd className="text-[10px]">Ctrl+N</Kbd>
+              <Kbd className="text-[10px]">{modKeyLabel()}+N</Kbd>
             </Button>
           </div>
 
@@ -1288,7 +1289,7 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
                       size="icon-sm"
                       onClick={toggleSidebar}
                       aria-label="展开侧边栏"
-                      title="展开会话列表 (Ctrl+B)"
+                      title={`展开会话列表 (${modKeyLabel()}+B)`}
                       className="text-muted-foreground hover:text-foreground"
                     >
                       <PanelLeft className="size-3.5" />
@@ -1299,7 +1300,7 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
                       size="icon-sm"
                       onClick={() => void handleNewSession()}
                       aria-label="新建会话"
-                      title="新建会话 (Ctrl+N)"
+                      title={`新建会话 (${modKeyLabel()}+N)`}
                       className="text-muted-foreground hover:text-foreground"
                     >
                       <SquarePen className="size-3.5" />
@@ -1577,7 +1578,7 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
                     ) : (
                       <>
                         直接输入你的问题（<Kbd>Enter</Kbd> 发送，
-                        <Kbd>Shift+Enter</Kbd> 换行，<Kbd>Ctrl+N</Kbd> 新建会话）。
+                        <Kbd>Shift+Enter</Kbd> 换行，<Kbd>{modKeyLabel()}+N</Kbd> 新建会话）。
                       </>
                     )}
                   </p>
@@ -1917,7 +1918,7 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
                 disabled={streaming || attachingImages || pendingImages.length >= MAX_PENDING_IMAGES}
                 onClick={() => fileInputRef.current?.click()}
                 aria-label="附加图片"
-                title="粘贴图片 (Ctrl+V) 或选择图片"
+                title={`粘贴图片 (${modKeyLabel()}+V) 或选择图片`}
                 className="size-9 shrink-0 text-muted-foreground hover:text-foreground"
               >
                 <ImagePlus className="size-4" />
@@ -1937,8 +1938,8 @@ export const AskAiWindow: React.FC<AskAiWindowProps> = ({ mode = "formal" }) => 
                 aria-label="输入问题"
                 placeholder={
                   isQuick
-                    ? "输入问题或 Ctrl+V 粘贴图片..."
-                    : "输入你的问题，支持 Ctrl+V 粘贴图片... (Enter 发送，Shift+Enter 换行)"
+                    ? `输入问题或 ${modKeyLabel()}+V 粘贴图片...`
+                    : `输入你的问题，支持 ${modKeyLabel()}+V 粘贴图片... (Enter 发送，Shift+Enter 换行)`
                 }
                 className="min-h-9 max-h-[132px] flex-1 resize-none px-3 py-2 text-[13px] leading-snug"
               />

@@ -16,6 +16,7 @@ import { Label } from "@/components/ui/label";
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
 import { ModelMultiSelect } from "./ModelMultiSelect";
+import { isMacOs } from "@/utils/platform";
 import type {
   ConnectionTestResult,
   FetchModelsResult,
@@ -272,7 +273,11 @@ export const ProviderConfigModal: React.FC<ProviderConfigModalProps> = ({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <Label htmlFor="modal-provider-api-key" className="text-xs">
                     <KeyRound className="size-3.5 text-muted-foreground" />
-                    <span>API Key（Windows DPAPI 加密存储）</span>
+                    <span>
+                      {isMacOs()
+                        ? "API Key（macOS 钥匙串加密存储）"
+                        : "API Key（Windows DPAPI 加密存储）"}
+                    </span>
                   </Label>
                   {effectiveHasStoredKey && (
                     <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-600 dark:text-emerald-400">

@@ -49,6 +49,12 @@ export interface ProcessMemoryStats {
   privateUsageBytes: number;
 }
 
+export interface PlatformInfo {
+  os: "macos" | "windows" | "linux" | string;
+  accessibilityGranted: boolean;
+  screenRecordingGranted: boolean;
+}
+
 export interface TextPayload {
   text: string;
   surroundingSentence?: string;

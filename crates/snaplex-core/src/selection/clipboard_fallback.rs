@@ -426,3 +426,100 @@ pub fn extract_via_safe_ctrl_c(timeout: Duration) -> Result<SafeCtrlCResult> {
         elapsed_ms: start.elapsed().as_millis() as u64,
     })
 }
+
+#[cfg(target_os = "macos")]
+struct MacClipSnapshotGuard(*mut std::os::raw::c_void);
+
+#[cfg(target_os = "macos")]
+impl Drop for MacClipSnapshotGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { crate::macos::snaplex_mac_clipboard_free_snapshot(self.0) };
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn read_clipboard_unicode_text() -> Result<Option<String>> {
+    Ok(crate::macos::clipboard_read_text())
+}
+
+#[cfg(target_os = "macos")]
+fn wait_for_mac_conflicting_modifiers(max_wait: Duration) -> bool {
+    // CGEventFlagMaskShift (1<<17), Control (1<<18), Alternate/Option (1<<19), Command (1<<20)
+    const SHIFT: u64 = 1 << 17;
+    const CTRL: u64 = 1 << 18;
+    const ALT: u64 = 1 << 19;
+    const CMD: u64 = 1 << 20;
+    const CONFLICT: u64 = SHIFT | CTRL | ALT | CMD;
+
+    let start = Instant::now();
+    while start.elapsed() < max_wait {
+        if (crate::macos::modifier_flags() & CONFLICT) == 0 {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    (crate::macos::modifier_flags() & CONFLICT) == 0
+}
+
+#[cfg(target_os = "macos")]
+pub fn extract_via_safe_ctrl_c(timeout: Duration) -> Result<SafeCtrlCResult> {
+    let start = Instant::now();
+    if !wait_for_mac_conflicting_modifiers(Duration::from_millis(45).min(timeout / 3)) {
+        return Ok(SafeCtrlCResult {
+            text: None,
+            sequence_changed: false,
+            clipboard_restored: false,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+        });
+    }
+
+    let snap_raw =
+        unsafe { crate::macos::snaplex_mac_clipboard_backup_whitelist(MAX_CLIPBOARD_BACKUP_BYTES) };
+    let _snap_guard = MacClipSnapshotGuard(snap_raw);
+
+    let seq_before = crate::macos::clipboard_change_count();
+    if !crate::macos::send_cmd_c() {
+        return Ok(SafeCtrlCResult {
+            text: None,
+            sequence_changed: false,
+            clipboard_restored: false,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+        });
+    }
+
+    let poll_start = Instant::now();
+    let poll_timeout = timeout.max(Duration::from_millis(120));
+    let mut seq_changed = false;
+    while poll_start.elapsed() < poll_timeout {
+        if crate::macos::clipboard_change_count() != seq_before {
+            seq_changed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    if !seq_changed {
+        return Ok(SafeCtrlCResult {
+            text: None,
+            sequence_changed: false,
+            clipboard_restored: false,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+        });
+    }
+
+    let extracted = crate::macos::clipboard_read_text().filter(|s| !s.trim().is_empty());
+    let restored = if !snap_raw.is_null() {
+        unsafe { crate::macos::snaplex_mac_clipboard_restore_with_transient(snap_raw) }
+    } else {
+        false
+    };
+
+    Ok(SafeCtrlCResult {
+        text: extracted,
+        sequence_changed: true,
+        clipboard_restored: restored,
+        elapsed_ms: start.elapsed().as_millis() as u64,
+    })
+}

@@ -84,7 +84,16 @@ pub fn current_process_memory_stats() -> ProcessMemoryStats {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn current_process_memory_stats() -> ProcessMemoryStats {
+    let (rss, footprint) = crate::macos::process_memory_stats();
+    ProcessMemoryStats {
+        working_set_bytes: rss,
+        private_usage_bytes: footprint,
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn current_process_memory_stats() -> ProcessMemoryStats {
     ProcessMemoryStats {
         working_set_bytes: 0,

@@ -16,6 +16,7 @@ import {
   resizeOverlayRect,
   type OverlayResizeHandle,
 } from "../../utils/overlayLayout";
+import { isMacOs, modKeyLabel } from "@/utils/platform";
 import type { FrameMetadata, PhysicalRect } from "../../types";
 
 type OverlayMode = "normal" | "silent_ocr" | "translate";
@@ -150,9 +151,13 @@ export const OverlayWindow: React.FC<{ frameId: string }> = ({ frameId }) => {
     }
   }, [frameId, handleImageReady]);
 
-  // On Windows WebView2, Tauri custom protocol `snap` is served on `http://snap.localhost/...`
+  // On Windows WebView2, Tauri custom protocol `snap` is served on `http://snap.localhost/...`;
+  // on macOS WKWebView, it is served on `snap://localhost/...`.
   const frameUrl = useMemo(
-    () => `http://snap.localhost/frame/${encodeURIComponent(frameId)}.bmp`,
+    () =>
+      isMacOs()
+        ? `snap://localhost/frame/${encodeURIComponent(frameId)}.bmp`
+        : `http://snap.localhost/frame/${encodeURIComponent(frameId)}.bmp`,
     [frameId]
   );
 
@@ -363,7 +368,7 @@ export const OverlayWindow: React.FC<{ frameId: string }> = ({ frameId }) => {
       } else if (e.key === "Enter") {
         e.preventDefault();
         keyHandlersRef.current.runPrimaryAction(keyHandlersRef.current.physicalRect);
-      } else if (e.ctrlKey && e.key.toLowerCase() === "c") {
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c") {
         e.preventDefault();
         void keyHandlersRef.current.runCopyImage(keyHandlersRef.current.physicalRect);
       }
@@ -655,7 +660,7 @@ export const OverlayWindow: React.FC<{ frameId: string }> = ({ frameId }) => {
                   type="button"
                   disabled={Boolean(busy)}
                   onClick={() => void runCopyImage(physicalRect)}
-                  title="复制图像到剪贴板 (Enter / Ctrl+C)"
+                  title={`复制图像到剪贴板 (Enter / ${modKeyLabel()}C)`}
                   className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground disabled:opacity-50 cursor-pointer"
                 >
                   <Copy className="h-3.5 w-3.5" />

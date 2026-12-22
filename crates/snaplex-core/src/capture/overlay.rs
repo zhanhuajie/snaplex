@@ -1869,6 +1869,183 @@ impl Drop for NativeOverlay {
     }
 }
 
+#[cfg(target_os = "macos")]
+struct MacOverlayCallbackBox {
+    on_event: Box<dyn Fn(OverlayEvent) + Send + Sync>,
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn mac_overlay_trampoline(
+    ctx: *mut std::os::raw::c_void,
+    frame_id: *const std::os::raw::c_char,
+    action: std::os::raw::c_int,
+    rect_x: i32,
+    rect_y: i32,
+    rect_w: u32,
+    rect_h: u32,
+) {
+    if ctx.is_null() {
+        return;
+    }
+    let fid = if frame_id.is_null() {
+        String::new()
+    } else {
+        unsafe {
+            std::ffi::CStr::from_ptr(frame_id)
+                .to_string_lossy()
+                .into_owned()
+        }
+    };
+    let ev = match action {
+        0 => OverlayEvent::Action {
+            frame_id: fid,
+            action: OverlayAction::Copy,
+            rect: PhysicalRect {
+                x: rect_x,
+                y: rect_y,
+                width: rect_w,
+                height: rect_h,
+            },
+        },
+        1 => OverlayEvent::Action {
+            frame_id: fid,
+            action: OverlayAction::OcrCopy,
+            rect: PhysicalRect {
+                x: rect_x,
+                y: rect_y,
+                width: rect_w,
+                height: rect_h,
+            },
+        },
+        2 => OverlayEvent::Action {
+            frame_id: fid,
+            action: OverlayAction::Translate,
+            rect: PhysicalRect {
+                x: rect_x,
+                y: rect_y,
+                width: rect_w,
+                height: rect_h,
+            },
+        },
+        3 => OverlayEvent::Action {
+            frame_id: fid,
+            action: OverlayAction::AskAi,
+            rect: PhysicalRect {
+                x: rect_x,
+                y: rect_y,
+                width: rect_w,
+                height: rect_h,
+            },
+        },
+        4 => OverlayEvent::Action {
+            frame_id: fid,
+            action: OverlayAction::ImageSearch,
+            rect: PhysicalRect {
+                x: rect_x,
+                y: rect_y,
+                width: rect_w,
+                height: rect_h,
+            },
+        },
+        _ => OverlayEvent::Cancel { frame_id: fid },
+    };
+    let cb_box = unsafe { &*(ctx as *const MacOverlayCallbackBox) };
+    (cb_box.on_event)(ev);
+}
+
+#[cfg(target_os = "macos")]
+pub struct NativeOverlay {
+    handle: *mut std::os::raw::c_void,
+    cb_ptr: *mut MacOverlayCallbackBox,
+}
+
+#[cfg(target_os = "macos")]
+unsafe impl Send for NativeOverlay {}
+#[cfg(target_os = "macos")]
+unsafe impl Sync for NativeOverlay {}
+
+#[cfg(target_os = "macos")]
+impl NativeOverlay {
+    pub fn spawn<F>(on_event: F) -> Result<Self>
+    where
+        F: Fn(OverlayEvent) + Send + Sync + 'static,
+    {
+        let cb_box = Box::new(MacOverlayCallbackBox {
+            on_event: Box::new(on_event),
+        });
+        let cb_ptr = Box::into_raw(cb_box);
+        let handle = unsafe {
+            crate::macos::snaplex_mac_overlay_create(
+                mac_overlay_trampoline,
+                cb_ptr as *mut std::os::raw::c_void,
+            )
+        };
+        if handle.is_null() {
+            unsafe { drop(Box::from_raw(cb_ptr)) };
+            return Err(SnaplexError::Capture(
+                "failed to create macOS NativeOverlay".into(),
+            ));
+        }
+        Ok(Self { handle, cb_ptr })
+    }
+
+    pub fn set_dark_mode(&self, dark: bool) {
+        unsafe { crate::macos::snaplex_mac_overlay_set_dark(self.handle, dark) };
+    }
+
+    pub fn show(&self, frame: Arc<CapturedFrame>, mode: OverlayMode) {
+        let mode_code = match mode {
+            OverlayMode::Normal => 0,
+            OverlayMode::SilentOcr => 1,
+            OverlayMode::Translate => 2,
+        };
+        let max_scale = frame
+            .displays
+            .iter()
+            .filter(|d| !d.is_virtual)
+            .map(|d| d.scale_factor as f64)
+            .fold(frame.primary_scale as f64, |acc, s| {
+                if s.is_finite() && s > acc { s } else { acc }
+            });
+        let c_fid = std::ffi::CString::new(frame.id.as_str()).unwrap_or_default();
+        unsafe {
+            crate::macos::snaplex_mac_overlay_show(
+                self.handle,
+                c_fid.as_ptr(),
+                mode_code,
+                frame.bgra.as_ptr(),
+                frame.width,
+                frame.height,
+                frame.bounds.x,
+                frame.bounds.y,
+                max_scale,
+            );
+        }
+    }
+
+    pub fn hide(&self) {
+        unsafe { crate::macos::snaplex_mac_overlay_hide(self.handle) };
+    }
+
+    pub fn is_visible(&self) -> bool {
+        unsafe { crate::macos::snaplex_mac_overlay_is_visible(self.handle) }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for NativeOverlay {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe { crate::macos::snaplex_mac_overlay_destroy(self.handle) };
+            self.handle = std::ptr::null_mut();
+        }
+        if !self.cb_ptr.is_null() {
+            unsafe { drop(Box::from_raw(self.cb_ptr)) };
+            self.cb_ptr = std::ptr::null_mut();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

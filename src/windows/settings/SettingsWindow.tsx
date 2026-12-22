@@ -89,6 +89,7 @@ import type {
   HotkeyConflict,
   ModelBinding,
   ModelCapabilities,
+  PlatformInfo,
   ProcessMemoryStats,
   ProviderConfig,
   ProviderPreset,
@@ -191,6 +192,7 @@ export const SettingsWindow: React.FC = () => {
   const [newBlacklistApp, setNewBlacklistApp] = useState("");
   const [recentApps, setRecentApps] = useState<string[]>([]);
   const [isAdmin, setIsAdmin] = useState(false);
+  const [platformInfo, setPlatformInfo] = useState<PlatformInfo | null>(null);
   const [cacheStats, setCacheStats] = useState<CacheStats | null>(null);
 
   // Diagnostics (collapsed by default)
@@ -227,7 +229,18 @@ export const SettingsWindow: React.FC = () => {
 
   const loadAll = useCallback(async () => {
     try {
-      const [cfg, keyIds, presetList, conflicts, paused, stats, recent, runningAsAdmin, capsMap] =
+      const [
+        cfg,
+        keyIds,
+        presetList,
+        conflicts,
+        paused,
+        stats,
+        recent,
+        runningAsAdmin,
+        platInfo,
+        capsMap,
+      ] =
         await Promise.all([
           invoke<AppConfig>("get_app_config"),
           invoke<string[]>("get_configured_api_key_ids"),
@@ -237,6 +250,7 @@ export const SettingsWindow: React.FC = () => {
           invoke<CacheStats>("get_cache_stats"),
           invoke<string[]>("get_recent_source_apps"),
           invoke<boolean>("is_running_as_admin"),
+          invoke<PlatformInfo>("get_platform_info").catch(() => null),
           invoke<Record<string, ModelCapabilities>>("get_configured_model_capabilities").catch(
             () => ({} as Record<string, ModelCapabilities>)
           ),
@@ -251,6 +265,7 @@ export const SettingsWindow: React.FC = () => {
       setCacheStats(stats);
       setRecentApps(recent);
       setIsAdmin(runningAsAdmin);
+      setPlatformInfo(platInfo);
       setCapabilitiesByKey(capsMap);
 
       // Non-blocking background refresh of models.dev metadata when stale
@@ -1272,7 +1287,125 @@ export const SettingsWindow: React.FC = () => {
                 </div>
               </Card>
 
-              {isAdmin ? (
+              {platformInfo?.os === "macos" ? (
+                <Card className="gap-3 py-5">
+                  <CardHeader className="flex flex-row items-center justify-between px-5">
+                    <CardTitle className="text-sm">macOS 系统权限状态</CardTitle>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => {
+                        void invoke<PlatformInfo>("get_platform_info")
+                          .then(setPlatformInfo)
+                          .catch(() => {});
+                      }}
+                      className="h-7 px-2.5 text-xs"
+                    >
+                      刷新状态
+                    </Button>
+                  </CardHeader>
+                  <CardContent className="space-y-3 px-5">
+                    <div className="flex flex-col gap-2 rounded-lg border border-border bg-muted/25 px-4 py-3 @md:flex-row @md:items-center @md:justify-between">
+                      <div>
+                        <div className="flex items-center gap-2 text-sm font-medium text-foreground">
+                          <span>辅助功能（Accessibility）</span>
+                          <Badge
+                            variant={platformInfo.accessibilityGranted ? "default" : "secondary"}
+                            className="text-[11px]"
+                          >
+                            {platformInfo.accessibilityGranted ? "已授权" : "未授权"}
+                          </Badge>
+                        </div>
+                        <div className="mt-0.5 text-xs text-muted-foreground">
+                          用于全局划词监听、读取选中文本与模拟 ⌘C 兜底
+                        </div>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-2">
+                        {!platformInfo.accessibilityGranted && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            onClick={() => {
+                              void invoke<boolean>("request_macos_permission", {
+                                kind: "accessibility",
+                              })
+                                .then(() => invoke<PlatformInfo>("get_platform_info"))
+                                .then(setPlatformInfo)
+                                .catch(() => {});
+                            }}
+                            className="h-8 px-3 text-xs"
+                          >
+                            请求授权
+                          </Button>
+                        )}
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() => {
+                            void invoke("open_macos_privacy_settings", {
+                              kind: "accessibility",
+                            }).catch(() => {});
+                          }}
+                          className="h-8 px-3 text-xs"
+                        >
+                          打开系统设置
+                        </Button>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-col gap-2 rounded-lg border border-border bg-muted/25 px-4 py-3 @md:flex-row @md:items-center @md:justify-between">
+                      <div>
+                        <div className="flex items-center gap-2 text-sm font-medium text-foreground">
+                          <span>屏幕录制（Screen Recording）</span>
+                          <Badge
+                            variant={platformInfo.screenRecordingGranted ? "default" : "secondary"}
+                            className="text-[11px]"
+                          >
+                            {platformInfo.screenRecordingGranted ? "已授权" : "未授权"}
+                          </Badge>
+                        </div>
+                        <div className="mt-0.5 text-xs text-muted-foreground">
+                          用于多屏 Retina 截图、截图识别与截图翻译（授权后可能需要重启应用）
+                        </div>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-2">
+                        {!platformInfo.screenRecordingGranted && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            onClick={() => {
+                              void invoke<boolean>("request_macos_permission", {
+                                kind: "screen_recording",
+                              })
+                                .then(() => invoke<PlatformInfo>("get_platform_info"))
+                                .then(setPlatformInfo)
+                                .catch(() => {});
+                            }}
+                            className="h-8 px-3 text-xs"
+                          >
+                            请求授权
+                          </Button>
+                        )}
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() => {
+                            void invoke("open_macos_privacy_settings", {
+                              kind: "screen_recording",
+                            }).catch(() => {});
+                          }}
+                          className="h-8 px-3 text-xs"
+                        >
+                          打开系统设置
+                        </Button>
+                      </div>
+                    </div>
+                  </CardContent>
+                </Card>
+              ) : isAdmin ? (
                 <Alert>
                   <ShieldCheck className="size-4 text-emerald-600 dark:text-emerald-400" />
                   <AlertTitle>当前已以管理员身份运行</AlertTitle>
@@ -1308,7 +1441,11 @@ export const SettingsWindow: React.FC = () => {
                           handleAddBlacklistApp(newBlacklistApp);
                         }
                       }}
-                      placeholder="输入进程名（如 notion.exe）按 Enter 添加"
+                      placeholder={
+                        platformInfo?.os === "macos"
+                          ? "输入应用名或进程名（如 Notion、WeChat）按 Enter 添加"
+                          : "输入进程名（如 notion.exe）按 Enter 添加"
+                      }
                       className="font-mono text-xs"
                     />
                     <Button
@@ -1416,7 +1553,9 @@ export const SettingsWindow: React.FC = () => {
                       </SelectTrigger>
                       <SelectContent>
                         <SelectItem value="rapid_ocr" className="text-xs">
-                          本地离线 RapidOCR（默认）
+                          {platformInfo?.os === "macos"
+                            ? "本地离线 OCR（RapidOCR / Apple Vision 兜底）"
+                            : "本地离线 RapidOCR（默认）"}
                         </SelectItem>
                         <SelectItem value="vlm" className="text-xs">
                           在线视觉大模型 VLM OCR

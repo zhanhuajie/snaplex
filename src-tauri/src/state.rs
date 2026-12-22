@@ -6,9 +6,9 @@ use snaplex_core::action_bar::{
     apply_dwm_window_theme, attach_outside_deactivate_guard, clamp_window_near_cursor,
     is_hwnd_or_owned_foreground, monitor_scale_at_point, NativeActionBar, NativeToast,
 };
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 use snaplex_core::action_bar::reveal_overlay_window;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use snaplex_core::capture::{NativeOverlay, OverlayMode};
 use snaplex_core::ai::{
     is_deepseek_official_url, resolve_reasoning_param, resolve_temperature, AiEndpointConfig,
@@ -19,7 +19,7 @@ use snaplex_core::capture::{
     release_capture_gpu_resources, release_capture_gpu_resources_if_idle, FrameStore,
 };
 use snaplex_core::models::{ActionBarAction, FrameMetadata, SelectionEvent, TextPayload};
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 use snaplex_core::models::VirtualDesktopBounds;
 use snaplex_core::ocr::worker::OcrWorkerClient;
 use snaplex_core::ocr::{trim_process_working_set, RapidOcrModelConfig};
@@ -651,11 +651,11 @@ pub struct ActionBarEventPayload {
 #[derive(Debug, Clone)]
 pub struct ActiveOverlayState {
     pub frame_id: String,
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     pub bounds: VirtualDesktopBounds,
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     pub cloaked: bool,
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     pub revealed: bool,
 }
 
@@ -672,7 +672,7 @@ pub struct AppState {
     pub user_selection_paused: AtomicBool,
     pub native_bar: Mutex<Option<NativeActionBar>>,
     pub native_toast: Mutex<Option<NativeToast>>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub native_overlay: Mutex<Option<NativeOverlay>>,
     pub window_build_lock: Arc<tokio::sync::Mutex<()>>,
     pub last_selection: Mutex<Option<SelectionEvent>>,
@@ -940,7 +940,7 @@ impl AppState {
             user_selection_paused: AtomicBool::new(false),
             native_bar: Mutex::new(None),
             native_toast: Mutex::new(None),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             native_overlay: Mutex::new(None),
             window_build_lock: Arc::new(tokio::sync::Mutex::new(())),
             last_selection: Mutex::new(None),
@@ -2239,7 +2239,7 @@ impl AppState {
         let toast = self.native_toast.lock().take();
         drop(toast);
 
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             let ov = self.native_overlay.lock().take();
             drop(ov);
@@ -2262,6 +2262,15 @@ pub fn window_bg_color(dark: bool) -> Color {
 
 pub fn apply_window_chrome(win: &WebviewWindow, dark: bool, round_corners: bool) {
     let _ = win.set_background_color(Some(window_bg_color(dark)));
+    #[cfg(target_os = "macos")]
+    {
+        let _ = round_corners;
+        let _ = win.set_theme(Some(if dark {
+            tauri::Theme::Dark
+        } else {
+            tauri::Theme::Light
+        }));
+    }
     #[cfg(windows)]
     if let Ok(hwnd) = win.hwnd() {
         apply_dwm_window_theme(hwnd.0 as isize, dark, round_corners);
@@ -2277,7 +2286,7 @@ pub fn sync_all_themes(app: &AppHandle) {
     if let Some(toast) = state.native_toast.lock().as_ref() {
         toast.set_dark_mode(dark);
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if let Some(ov) = state.native_overlay.lock().as_ref() {
         ov.set_dark_mode(dark);
     }
@@ -2383,7 +2392,7 @@ pub fn close_overlay_and_resume(app: &AppHandle, state: &AppState) {
     if let Some(active) = state.active_overlay.lock().take() {
         state.frames.remove(&active.frame_id);
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if let Some(ov) = state.native_overlay.lock().as_ref() {
         ov.hide();
     }
@@ -2396,12 +2405,12 @@ pub fn close_overlay_and_resume(app: &AppHandle, state: &AppState) {
 /// Reveal the prepared screenshot overlay once WebView2 has decoded and painted the frozen desktop
 /// frame into the GPU swapchain (or from the safety fallback timeout). Idempotent per `frame_id`.
 /// On Windows, `NativeOverlay` renders natively without WebView2 so this is a harmless no-op.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn reveal_overlay_impl(_app: &AppHandle, _frame_id: &str) -> bool {
     false
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn reveal_overlay_impl(app: &AppHandle, frame_id: &str) -> bool {
     let (bounds, was_cloaked) = {
         let state = app.state::<AppState>();
@@ -2462,6 +2471,10 @@ fn schedule_floating_card_deactivate_check(
                 if is_hwnd_or_owned_foreground(hwnd.0 as isize) {
                     return;
                 }
+            }
+            #[cfg(target_os = "macos")]
+            if w.is_focused().unwrap_or(false) {
+                return;
             }
             state.cancel_streams_in_scope(scope);
             let _ = w.close();
@@ -2612,11 +2625,19 @@ pub async fn present_result_card_window(
         // Only reposition if NOT pinned; pinned cards keep the user's chosen screen position.
         if !pinned {
             if let Some((cx, cy)) = cursor {
-                let scale = monitor_scale_at_point(cx, cy);
-                let pw = (540.0 * scale).round() as i32;
-                let ph = (480.0 * scale).round() as i32;
-                let (px, py) = clamp_window_near_cursor(cx, cy, pw, ph);
-                let _ = w.set_position(PhysicalPosition::new(px, py));
+                #[cfg(target_os = "macos")]
+                {
+                    let (lx, ly) = clamp_window_near_cursor(cx, cy, 540, 480);
+                    let _ = w.set_position(tauri::LogicalPosition::new(lx as f64, ly as f64));
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let scale = monitor_scale_at_point(cx, cy);
+                    let pw = (540.0 * scale).round() as i32;
+                    let ph = (480.0 * scale).round() as i32;
+                    let (px, py) = clamp_window_near_cursor(cx, cy, pw, ph);
+                    let _ = w.set_position(PhysicalPosition::new(px, py));
+                }
             }
         }
         *app.state::<AppState>().result_card_opened_at.lock() = Some(Instant::now());
@@ -2678,11 +2699,19 @@ pub async fn present_result_card_window(
     });
 
     if let Some((cx, cy)) = cursor {
-        let scale = monitor_scale_at_point(cx, cy);
-        let pw = (540.0 * scale).round() as i32;
-        let ph = (480.0 * scale).round() as i32;
-        let (px, py) = clamp_window_near_cursor(cx, cy, pw, ph);
-        let _ = win.set_position(PhysicalPosition::new(px, py));
+        #[cfg(target_os = "macos")]
+        {
+            let (lx, ly) = clamp_window_near_cursor(cx, cy, 540, 480);
+            let _ = win.set_position(tauri::LogicalPosition::new(lx as f64, ly as f64));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let scale = monitor_scale_at_point(cx, cy);
+            let pw = (540.0 * scale).round() as i32;
+            let ph = (480.0 * scale).round() as i32;
+            let (px, py) = clamp_window_near_cursor(cx, cy, pw, ph);
+            let _ = win.set_position(PhysicalPosition::new(px, py));
+        }
     } else {
         let _ = win.center();
     }
@@ -2856,11 +2885,19 @@ async fn present_quick_ask_ai_window(
         let _ = w.set_always_on_top(pinned);
         if !pinned {
             if let Some((cx, cy)) = cursor {
-                let scale = monitor_scale_at_point(cx, cy);
-                let pw = (580.0 * scale).round() as i32;
-                let ph = (560.0 * scale).round() as i32;
-                let (px, py) = clamp_window_near_cursor(cx, cy, pw, ph);
-                let _ = w.set_position(PhysicalPosition::new(px, py));
+                #[cfg(target_os = "macos")]
+                {
+                    let (lx, ly) = clamp_window_near_cursor(cx, cy, 580, 560);
+                    let _ = w.set_position(tauri::LogicalPosition::new(lx as f64, ly as f64));
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let scale = monitor_scale_at_point(cx, cy);
+                    let pw = (580.0 * scale).round() as i32;
+                    let ph = (560.0 * scale).round() as i32;
+                    let (px, py) = clamp_window_near_cursor(cx, cy, pw, ph);
+                    let _ = w.set_position(PhysicalPosition::new(px, py));
+                }
             }
         }
         *app.state::<AppState>().quick_ask_ai_opened_at.lock() = Some(Instant::now());
@@ -2920,11 +2957,19 @@ async fn present_quick_ask_ai_window(
     });
 
     if let Some((cx, cy)) = cursor {
-        let scale = monitor_scale_at_point(cx, cy);
-        let pw = (580.0 * scale).round() as i32;
-        let ph = (560.0 * scale).round() as i32;
-        let (px, py) = clamp_window_near_cursor(cx, cy, pw, ph);
-        let _ = win.set_position(PhysicalPosition::new(px, py));
+        #[cfg(target_os = "macos")]
+        {
+            let (lx, ly) = clamp_window_near_cursor(cx, cy, 580, 560);
+            let _ = win.set_position(tauri::LogicalPosition::new(lx as f64, ly as f64));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let scale = monitor_scale_at_point(cx, cy);
+            let pw = (580.0 * scale).round() as i32;
+            let ph = (560.0 * scale).round() as i32;
+            let (px, py) = clamp_window_near_cursor(cx, cy, pw, ph);
+            let _ = win.set_position(PhysicalPosition::new(px, py));
+        }
     } else {
         let _ = win.center();
     }
@@ -3095,7 +3140,7 @@ pub async fn start_screenshot_overlay_impl(
         }
         toast.hide();
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if let Some(ov) = state.native_overlay.lock().as_ref() {
         if ov.is_visible() {
             hid_any_ui = true;
@@ -3142,16 +3187,16 @@ pub async fn start_screenshot_overlay_impl(
     let frame_arc = state.frames.insert(frame);
     *state.active_overlay.lock() = Some(ActiveOverlayState {
         frame_id: frame_id.clone(),
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         bounds: meta.bounds,
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         cloaked: false,
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         revealed: false,
     });
 
-    // Windows: display immediately with pure-Rust Win32 NativeOverlay (zero WebView2 / zero hang / zero black flash)
-    #[cfg(windows)]
+    // Windows & macOS: display immediately with pure-Rust native overlay
+    #[cfg(any(windows, target_os = "macos"))]
     {
         let ov_mode = OverlayMode::from_str_lossy(mode);
         let showed = {
@@ -3201,7 +3246,7 @@ pub async fn start_screenshot_overlay_impl(
         Err("native screenshot overlay unavailable".into())
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = frame_arc;
         let _ = t_ov;

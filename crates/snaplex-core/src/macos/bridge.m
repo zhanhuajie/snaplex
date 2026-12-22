@@ -1,0 +1,1355 @@
+#import "bridge.h"
+
+#import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
+#import <CommonCrypto/CommonCryptor.h>
+#import <CommonCrypto/CommonHMAC.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <CoreVideo/CoreVideo.h>
+#import <Foundation/Foundation.h>
+#import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <Security/Security.h>
+#import <SystemConfiguration/SystemConfiguration.h>
+#import <Vision/Vision.h>
+#import <mach/mach.h>
+#import <stdlib.h>
+#import <string.h>
+#import <unistd.h>
+
+static void copy_cstr(char *dst, size_t dst_len, NSString *src) {
+    if (!dst || dst_len == 0) return;
+    dst[0] = '\0';
+    if (!src) return;
+    const char *utf8 = [src UTF8String];
+    if (!utf8) return;
+    strlcpy(dst, utf8, dst_len);
+}
+
+static uint8_t *dup_utf8_bytes(NSString *str, size_t *out_len) {
+    if (!str) {
+        if (out_len) *out_len = 0;
+        return NULL;
+    }
+    NSData *data = [str dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data || data.length == 0) {
+        if (out_len) *out_len = 0;
+        return NULL;
+    }
+    uint8_t *buf = (uint8_t *)malloc(data.length);
+    if (!buf) {
+        if (out_len) *out_len = 0;
+        return NULL;
+    }
+    memcpy(buf, data.bytes, data.length);
+    if (out_len) *out_len = data.length;
+    return buf;
+}
+
+static uint8_t *dup_data_bytes(NSData *data, size_t *out_len) {
+    if (!data || data.length == 0) {
+        if (out_len) *out_len = 0;
+        return NULL;
+    }
+    uint8_t *buf = (uint8_t *)malloc(data.length);
+    if (!buf) {
+        if (out_len) *out_len = 0;
+        return NULL;
+    }
+    memcpy(buf, data.bytes, data.length);
+    if (out_len) *out_len = data.length;
+    return buf;
+}
+
+static CGFloat primary_screen_height(void) {
+    NSScreen *first = NSScreen.screens.firstObject;
+    if (first) {
+        return first.frame.size.height;
+    }
+    return CGDisplayBounds(CGMainDisplayID()).size.height;
+}
+
+static NSRect appkit_to_quartz(NSRect r, CGFloat prim_h) {
+    return NSMakeRect(r.origin.x, prim_h - (r.origin.y + r.size.height), r.size.width, r.size.height);
+}
+
+void snaplex_mac_free_buffer(void *ptr) {
+    free(ptr);
+}
+
+// ---- Permissions ----
+bool snaplex_mac_is_accessibility_trusted(void) {
+    return AXIsProcessTrusted();
+}
+
+bool snaplex_mac_request_accessibility(void) {
+    NSDictionary *opts = @{ (__bridge id)kAXTrustedCheckOptionPrompt: @YES };
+    return AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
+}
+
+bool snaplex_mac_is_screen_recording_granted(void) {
+    return CGPreflightScreenCaptureAccess();
+}
+
+bool snaplex_mac_request_screen_recording(void) {
+    return CGRequestScreenCaptureAccess();
+}
+
+// ---- Displays & Cursor ----
+size_t snaplex_mac_enumerate_displays(SnaplexMacDisplay *out_displays, size_t max_count) {
+    @autoreleasepool {
+        NSArray<NSScreen *> *screens = [NSScreen screens];
+        if (!screens || screens.count == 0) {
+            return 0;
+        }
+        CGFloat prim_h = screens.firstObject.frame.size.height;
+        CGDirectDisplayID main_id = CGMainDisplayID();
+        size_t count = 0;
+
+        for (NSScreen *screen in screens) {
+            if (count >= max_count) break;
+            NSDictionary *desc = screen.deviceDescription;
+            NSNumber *screenNum = desc[@"NSScreenNumber"];
+            if (!screenNum) continue;
+            CGDirectDisplayID did = (CGDirectDisplayID)screenNum.unsignedIntValue;
+
+            NSRect qf = appkit_to_quartz(screen.frame, prim_h);
+            NSRect qw = appkit_to_quartz(screen.visibleFrame, prim_h);
+            double scale = screen.backingScaleFactor > 0.1 ? (double)screen.backingScaleFactor : 1.0;
+
+            SnaplexMacDisplay *d = &out_displays[count++];
+            d->display_id = did;
+            d->x = qf.origin.x;
+            d->y = qf.origin.y;
+            d->width = qf.size.width;
+            d->height = qf.size.height;
+            d->work_x = qw.origin.x;
+            d->work_y = qw.origin.y;
+            d->work_width = qw.size.width;
+            d->work_height = qw.size.height;
+            d->scale_factor = scale;
+            d->is_primary = (did == main_id);
+
+            NSString *name = nil;
+            if (@available(macOS 10.15, *)) {
+                name = screen.localizedName;
+            }
+            if (!name || name.length == 0) {
+                name = [NSString stringWithFormat:@"Display %u", did];
+            }
+            copy_cstr(d->name, sizeof(d->name), name);
+        }
+        return count;
+    }
+}
+
+static NSScreen *screen_containing_quartz_point(double x, double y) {
+    NSArray<NSScreen *> *screens = [NSScreen screens];
+    if (!screens || screens.count == 0) return nil;
+    CGFloat prim_h = screens.firstObject.frame.size.height;
+    NSPoint pt = NSMakePoint(x, y);
+    for (NSScreen *screen in screens) {
+        NSRect qf = appkit_to_quartz(screen.frame, prim_h);
+        if (NSPointInRect(pt, qf)) {
+            return screen;
+        }
+    }
+    return screens.firstObject;
+}
+
+double snaplex_mac_monitor_scale_at_point(double x, double y) {
+    @autoreleasepool {
+        NSScreen *screen = screen_containing_quartz_point(x, y);
+        if (screen && screen.backingScaleFactor > 0.1) {
+            return (double)screen.backingScaleFactor;
+        }
+        return 1.0;
+    }
+}
+
+bool snaplex_mac_work_area_at_point(
+    double x,
+    double y,
+    double *out_x,
+    double *out_y,
+    double *out_w,
+    double *out_h
+) {
+    @autoreleasepool {
+        NSScreen *screen = screen_containing_quartz_point(x, y);
+        if (!screen) return false;
+        CGFloat prim_h = primary_screen_height();
+        NSRect qw = appkit_to_quartz(screen.visibleFrame, prim_h);
+        if (out_x) *out_x = qw.origin.x;
+        if (out_y) *out_y = qw.origin.y;
+        if (out_w) *out_w = qw.size.width;
+        if (out_h) *out_h = qw.size.height;
+        return true;
+    }
+}
+
+void snaplex_mac_cursor_pos(double *out_x, double *out_y) {
+    CGEventRef ev = CGEventCreate(NULL);
+    if (ev) {
+        CGPoint pt = CGEventGetLocation(ev);
+        CFRelease(ev);
+        if (out_x) *out_x = pt.x;
+        if (out_y) *out_y = pt.y;
+    } else {
+        if (out_x) *out_x = 0.0;
+        if (out_y) *out_y = 0.0;
+    }
+}
+
+// ---- Screen Capture ----
+static bool render_cgimage_to_bgra(
+    CGImageRef image,
+    uint32_t target_w,
+    uint32_t target_h,
+    uint8_t *out_bgra,
+    size_t out_len
+) {
+    size_t expected = (size_t)target_w * (size_t)target_h * 4;
+    if (!image || !out_bgra || out_len < expected || target_w == 0 || target_h == 0) {
+        return false;
+    }
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!cs) cs = CGColorSpaceCreateDeviceRGB();
+    CGBitmapInfo info = (CGBitmapInfo)kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaPremultipliedFirst;
+    CGContextRef ctx = CGBitmapContextCreate(
+        out_bgra,
+        target_w,
+        target_h,
+        8,
+        (size_t)target_w * 4,
+        cs,
+        info
+    );
+    CGColorSpaceRelease(cs);
+    if (!ctx) return false;
+
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, target_w, target_h), image);
+    CGContextRelease(ctx);
+
+    // Force opaque alpha channel
+    for (size_t i = 3; i < expected; i += 4) {
+        out_bgra[i] = 255;
+    }
+    return true;
+}
+
+int snaplex_mac_capture_display(
+    uint32_t display_id,
+    uint32_t target_w,
+    uint32_t target_h,
+    uint8_t *out_bgra,
+    size_t out_len,
+    char *err_buf,
+    size_t err_len
+) {
+    @autoreleasepool {
+        if (!CGPreflightScreenCaptureAccess()) {
+            CGRequestScreenCaptureAccess();
+            copy_cstr(err_buf, err_len, @"未授予屏幕录制权限，请在「系统设置 → 隐私与安全性 → 屏幕录制」中允许 Snaplex 后重试");
+            return 0;
+        }
+        size_t expected = (size_t)target_w * (size_t)target_h * 4;
+        if (!out_bgra || out_len < expected || target_w == 0 || target_h == 0) {
+            copy_cstr(err_buf, err_len, @"截图缓冲区无效");
+            return 0;
+        }
+
+        if (@available(macOS 14.0, *)) {
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            __block CGImageRef captured = NULL;
+            __block NSString *cap_err = nil;
+
+            [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                                       onScreenWindowsOnly:YES
+                                                         completionHandler:^(SCShareableContent *content, NSError *error) {
+                if (error || !content) {
+                    cap_err = error ? error.localizedDescription : @"SCShareableContent 返回为空";
+                    dispatch_semaphore_signal(sem);
+                    return;
+                }
+                SCDisplay *target = nil;
+                for (SCDisplay *d in content.displays) {
+                    if (d.displayID == display_id) {
+                        target = d;
+                        break;
+                    }
+                }
+                if (!target) {
+                    cap_err = [NSString stringWithFormat:@"未找到显示器 ID %u", display_id];
+                    dispatch_semaphore_signal(sem);
+                    return;
+                }
+
+                pid_t self_pid = getpid();
+                NSMutableArray<SCRunningApplication *> *excluded_apps = [NSMutableArray array];
+                for (SCRunningApplication *app in content.applications) {
+                    if (app.processID == self_pid) {
+                        [excluded_apps addObject:app];
+                    }
+                }
+
+                SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target
+                                                              excludingApplications:excluded_apps
+                                                                   exceptingWindows:@[]];
+                SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
+                cfg.width = target_w;
+                cfg.height = target_h;
+                cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+                cfg.showsCursor = NO;
+                cfg.capturesAudio = NO;
+                if (@available(macOS 14.2, *)) {
+                    cfg.includeChildWindows = YES;
+                }
+
+                [SCScreenshotManager captureImageWithFilter:filter
+                                              configuration:cfg
+                                          completionHandler:^(CGImageRef image, NSError *s_err) {
+                    if (image) {
+                        captured = CGImageRetain(image);
+                    } else {
+                        cap_err = s_err ? s_err.localizedDescription : @"SCScreenshotManager 返回空图像";
+                    }
+                    dispatch_semaphore_signal(sem);
+                }];
+            }];
+
+            dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC));
+            long waited = dispatch_semaphore_wait(sem, deadline);
+            if (waited != 0) {
+                copy_cstr(err_buf, err_len, @"ScreenCaptureKit 截图超时");
+                return 0;
+            }
+            if (!captured) {
+                copy_cstr(err_buf, err_len, cap_err ?: @"ScreenCaptureKit 截图失败");
+                return 0;
+            }
+            bool ok = render_cgimage_to_bgra(captured, target_w, target_h, out_bgra, out_len);
+            CGImageRelease(captured);
+            if (!ok) {
+                copy_cstr(err_buf, err_len, @"转换截图像素格式失败");
+                return 0;
+            }
+            return 1;
+        }
+        return -1;
+    }
+}
+
+// ---- Clipboard (NSPasteboard) ----
+bool snaplex_mac_clipboard_write_text(const uint8_t *utf8_ptr, size_t len) {
+    @autoreleasepool {
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+        NSString *str = @"";
+        if (utf8_ptr && len > 0) {
+            str = [[NSString alloc] initWithBytes:utf8_ptr length:len encoding:NSUTF8StringEncoding];
+            if (!str) return false;
+        }
+        return [pb setString:str forType:NSPasteboardTypeString];
+    }
+}
+
+bool snaplex_mac_clipboard_read_text(uint8_t **out_ptr, size_t *out_len) {
+    @autoreleasepool {
+        if (out_ptr) *out_ptr = NULL;
+        if (out_len) *out_len = 0;
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        NSString *str = [pb stringForType:NSPasteboardTypeString];
+        if (!str) return false;
+        *out_ptr = dup_utf8_bytes(str, out_len);
+        return true;
+    }
+}
+
+int64_t snaplex_mac_clipboard_change_count(void) {
+    return (int64_t)[[NSPasteboard generalPasteboard] changeCount];
+}
+
+bool snaplex_mac_clipboard_write_image(
+    const uint8_t *png_ptr,
+    size_t png_len,
+    uint32_t width,
+    uint32_t height,
+    double dpi_scale
+) {
+    @autoreleasepool {
+        if (!png_ptr || png_len == 0) return false;
+        NSData *png_data = [NSData dataWithBytes:png_ptr length:png_len];
+        NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:png_data];
+        double scale = (dpi_scale > 0.1) ? dpi_scale : 1.0;
+
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+
+        NSMutableArray<NSPasteboardType> *types = [NSMutableArray arrayWithObject:NSPasteboardTypePNG];
+        NSData *tiff_data = nil;
+        if (rep) {
+            rep.size = NSMakeSize((double)width / scale, (double)height / scale);
+            tiff_data = [rep TIFFRepresentation];
+            if (tiff_data) {
+                [types addObject:NSPasteboardTypeTIFF];
+            }
+        }
+        [pb declareTypes:types owner:nil];
+        bool ok = [pb setData:png_data forType:NSPasteboardTypePNG];
+        if (tiff_data) {
+            [pb setData:tiff_data forType:NSPasteboardTypeTIFF];
+        }
+        return ok;
+    }
+}
+
+bool snaplex_mac_clipboard_read_image(
+    uint8_t **out_png_ptr,
+    size_t *out_png_len,
+    bool *out_has_tiff
+) {
+    @autoreleasepool {
+        if (out_png_ptr) *out_png_ptr = NULL;
+        if (out_png_len) *out_png_len = 0;
+        if (out_has_tiff) *out_has_tiff = false;
+
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        NSData *png = [pb dataForType:NSPasteboardTypePNG];
+        NSData *tiff = [pb dataForType:NSPasteboardTypeTIFF];
+        if (out_has_tiff) *out_has_tiff = (tiff != nil && tiff.length > 0);
+        if (png && png.length > 0) {
+            if (out_png_ptr) *out_png_ptr = dup_data_bytes(png, out_png_len);
+            return true;
+        }
+        return (tiff != nil && tiff.length > 0);
+    }
+}
+
+static bool is_delayed_render_frontmost_for_pasteboard(void) {
+    NSRunningApplication *app = NSWorkspace.sharedWorkspace.frontmostApplication;
+    if (!app) return false;
+    NSString *bid = app.bundleIdentifier.lowercaseString ?: @"";
+    return [bid isEqualToString:@"com.microsoft.excel"]
+        || [bid containsString:@"adobe.photoshop"]
+        || [bid containsString:@"adobe.illustrator"]
+        || [bid containsString:@"adobe.aftereffects"]
+        || [bid containsString:@"adobe.premierepro"];
+}
+
+SnaplexMacClipSnapshot *snaplex_mac_clipboard_backup_whitelist(size_t max_bytes) {
+    @autoreleasepool {
+        SnaplexMacClipSnapshot *snap = (SnaplexMacClipSnapshot *)calloc(1, sizeof(SnaplexMacClipSnapshot));
+        if (!snap) return NULL;
+        if (is_delayed_render_frontmost_for_pasteboard()) {
+            snap->skipped_delayed_render = true;
+            return snap;
+        }
+
+        NSArray<NSString *> *whitelist = @[
+            @"public.utf8-plain-text",
+            @"public.html",
+            @"public.rtf",
+            @"public.png",
+            @"public.tiff",
+            @"public.file-url",
+        ];
+
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        NSArray<NSPasteboardType> *available = pb.types;
+        if (!available || available.count == 0) {
+            return snap;
+        }
+
+        snap->entries = (SnaplexMacClipEntry *)calloc(whitelist.count, sizeof(SnaplexMacClipEntry));
+        if (!snap->entries) {
+            return snap;
+        }
+
+        for (NSString *uti in whitelist) {
+            if (![available containsObject:uti]) continue;
+            NSData *data = [pb dataForType:uti];
+            if (!data || data.length == 0) continue;
+            if (snap->total_bytes + data.length > max_bytes) {
+                continue;
+            }
+            uint8_t *bytes = dup_data_bytes(data, NULL);
+            char *uti_copy = strdup(uti.UTF8String);
+            if (!bytes || !uti_copy) {
+                free(bytes);
+                free(uti_copy);
+                continue;
+            }
+            SnaplexMacClipEntry *e = &snap->entries[snap->count++];
+            e->uti = uti_copy;
+            e->bytes = bytes;
+            e->len = data.length;
+            snap->total_bytes += data.length;
+        }
+        return snap;
+    }
+}
+
+bool snaplex_mac_clipboard_restore_with_transient(const SnaplexMacClipSnapshot *snap) {
+    @autoreleasepool {
+        if (!snap) return false;
+        if (snap->count == 0 && snap->skipped_delayed_render) {
+            return true;
+        }
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+
+        NSMutableArray<NSPasteboardType> *types = [NSMutableArray arrayWithCapacity:snap->count + 3];
+        for (size_t i = 0; i < snap->count; i++) {
+            NSString *uti = [NSString stringWithUTF8String:snap->entries[i].uti];
+            if (uti) [types addObject:uti];
+        }
+        // Standard macOS clipboard manager exclusion markers
+        NSArray<NSString *> *markers = @[
+            @"org.nspasteboard.TransientType",
+            @"org.nspasteboard.AutoGeneratedType",
+            @"org.nspasteboard.ConcealedType",
+        ];
+        [types addObjectsFromArray:markers];
+        [pb declareTypes:types owner:nil];
+
+        for (size_t i = 0; i < snap->count; i++) {
+            NSString *uti = [NSString stringWithUTF8String:snap->entries[i].uti];
+            if (!uti) continue;
+            NSData *data = [NSData dataWithBytes:snap->entries[i].bytes length:snap->entries[i].len];
+            [pb setData:data forType:uti];
+        }
+        NSData *empty = [NSData data];
+        for (NSString *m in markers) {
+            [pb setData:empty forType:m];
+        }
+        return true;
+    }
+}
+
+void snaplex_mac_clipboard_free_snapshot(SnaplexMacClipSnapshot *snap) {
+    if (!snap) return;
+    if (snap->entries) {
+        for (size_t i = 0; i < snap->count; i++) {
+            free(snap->entries[i].uti);
+            free(snap->entries[i].bytes);
+        }
+        free(snap->entries);
+    }
+    free(snap);
+}
+
+// ---- Foreground App, AX Selection & Global Input ----
+bool snaplex_mac_get_foreground_app(
+    uint32_t *out_pid,
+    char *out_name,
+    size_t name_len,
+    char *out_bundle_id,
+    size_t bundle_len,
+    char *out_title,
+    size_t title_len
+) {
+    @autoreleasepool {
+        NSRunningApplication *app = NSWorkspace.sharedWorkspace.frontmostApplication;
+        if (!app) return false;
+        pid_t pid = app.processIdentifier;
+        if (out_pid) *out_pid = (uint32_t)pid;
+        copy_cstr(out_name, name_len, app.localizedName ?: @"");
+        copy_cstr(out_bundle_id, bundle_len, app.bundleIdentifier ?: @"");
+
+        if (out_title && title_len > 0) {
+            out_title[0] = '\0';
+            if (AXIsProcessTrusted()) {
+                AXUIElementRef ax_app = AXUIElementCreateApplication(pid);
+                if (ax_app) {
+                    CFTypeRef win = NULL;
+                    if (AXUIElementCopyAttributeValue(ax_app, kAXFocusedWindowAttribute, &win) == kAXErrorSuccess && win) {
+                        CFTypeRef title = NULL;
+                        if (AXUIElementCopyAttributeValue((AXUIElementRef)win, kAXTitleAttribute, &title) == kAXErrorSuccess && title) {
+                            if (CFGetTypeID(title) == CFStringGetTypeID()) {
+                                copy_cstr(out_title, title_len, (__bridge NSString *)title);
+                            }
+                            CFRelease(title);
+                        }
+                        CFRelease(win);
+                    }
+                    CFRelease(ax_app);
+                }
+            }
+        }
+        return true;
+    }
+}
+
+bool snaplex_mac_is_point_in_self_process(double x, double y) {
+    @autoreleasepool {
+        pid_t self_pid = getpid();
+        CFArrayRef list = CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            kCGNullWindowID
+        );
+        if (!list) return false;
+        NSArray *windows = (__bridge_transfer NSArray *)list;
+        CGPoint pt = CGPointMake(x, y);
+        for (NSDictionary *info in windows) {
+            NSNumber *layer = info[(NSString *)kCGWindowLayer];
+            // Skip desktop/menu/system backdrop layers below normal windows
+            if (layer && layer.intValue < 0) continue;
+            NSDictionary *boundsDict = info[(NSString *)kCGWindowBounds];
+            CGRect bounds = CGRectZero;
+            if (!boundsDict || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &bounds)) {
+                continue;
+            }
+            if (!CGRectContainsPoint(bounds, pt)) continue;
+            NSNumber *alpha = info[(NSString *)kCGWindowAlpha];
+            if (alpha && alpha.doubleValue <= 0.01) continue;
+            NSNumber *ownerPid = info[(NSString *)kCGWindowOwnerPID];
+            return ownerPid && ownerPid.intValue == self_pid;
+        }
+        return false;
+    }
+}
+
+bool snaplex_mac_is_fullscreen_dnd(void) {
+    CGDirectDisplayID displays[16];
+    uint32_t count = 0;
+    if (CGGetActiveDisplayList(16, displays, &count) != kCGErrorSuccess) {
+        return false;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        if (CGDisplayIsCaptured(displays[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool snaplex_mac_is_non_text_chrome_hit(double x, double y) {
+    @autoreleasepool {
+        if (!AXIsProcessTrusted()) return false;
+        AXUIElementRef sys = AXUIElementCreateSystemWide();
+        if (!sys) return false;
+        AXUIElementRef el = NULL;
+        AXError err = AXUIElementCopyElementAtPosition(sys, (float)x, (float)y, &el);
+        CFRelease(sys);
+        if (err != kAXErrorSuccess || !el) return false;
+
+        bool is_chrome = false;
+        CFTypeRef role = NULL;
+        if (AXUIElementCopyAttributeValue(el, kAXRoleAttribute, &role) == kAXErrorSuccess && role) {
+            if (CFGetTypeID(role) == CFStringGetTypeID()) {
+                NSString *r = (__bridge NSString *)role;
+                static NSSet<NSString *> *chromeRoles = nil;
+                static dispatch_once_t onceToken;
+                dispatch_once(&onceToken, ^{
+                    chromeRoles = [NSSet setWithArray:@[
+                        @"AXTitleBar",
+                        @"AXCloseButton",
+                        @"AXMinimizeButton",
+                        @"AXZoomButton",
+                        @"AXFullScreenButton",
+                        @"AXScrollBar",
+                        @"AXValueIndicator",
+                        @"AXToolbar",
+                        @"AXSplitter",
+                        @"AXMenuBar",
+                        @"AXMenuBarItem",
+                        @"AXTabGroup",
+                    ]];
+                });
+                is_chrome = [chromeRoles containsObject:r];
+            }
+            CFRelease(role);
+        }
+        CFRelease(el);
+        return is_chrome;
+    }
+}
+
+static bool ax_is_password_element(AXUIElementRef el) {
+    CFTypeRef subrole = NULL;
+    if (AXUIElementCopyAttributeValue(el, kAXSubroleAttribute, &subrole) == kAXErrorSuccess && subrole) {
+        bool is_pwd = (CFGetTypeID(subrole) == CFStringGetTypeID()) &&
+            [(__bridge NSString *)subrole isEqualToString:@"AXSecureTextField"];
+        CFRelease(subrole);
+        if (is_pwd) return true;
+    }
+    CFTypeRef role = NULL;
+    if (AXUIElementCopyAttributeValue(el, kAXRoleAttribute, &role) == kAXErrorSuccess && role) {
+        bool is_pwd = (CFGetTypeID(role) == CFStringGetTypeID()) &&
+            [(__bridge NSString *)role isEqualToString:@"AXSecureTextField"];
+        CFRelease(role);
+        if (is_pwd) return true;
+    }
+    return false;
+}
+
+static void extract_from_ax_element(
+    AXUIElementRef el,
+    int *out_status,
+    uint8_t **out_text_ptr,
+    size_t *out_text_len,
+    uint8_t **out_para_ptr,
+    size_t *out_para_len
+) {
+    if (!el) return;
+    if (ax_is_password_element(el)) {
+        *out_status = 2; // PasswordBlocked
+        return;
+    }
+
+    CFTypeRef sel_val = NULL;
+    if (AXUIElementCopyAttributeValue(el, kAXSelectedTextAttribute, &sel_val) != kAXErrorSuccess || !sel_val) {
+        return;
+    }
+    if (CFGetTypeID(sel_val) != CFStringGetTypeID()) {
+        CFRelease(sel_val);
+        return;
+    }
+    NSString *sel_str = (__bridge NSString *)sel_val;
+    NSString *trimmed = [sel_str stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (trimmed.length == 0) {
+        CFRelease(sel_val);
+        return;
+    }
+
+    *out_text_ptr = dup_utf8_bytes(sel_str, out_text_len);
+    *out_status = 1; // Found
+
+    // Best-effort enclosing paragraph/window for sentence extraction
+    CFTypeRef full_val = NULL;
+    if (AXUIElementCopyAttributeValue(el, kAXValueAttribute, &full_val) == kAXErrorSuccess && full_val) {
+        if (CFGetTypeID(full_val) == CFStringGetTypeID()) {
+            NSString *full_str = (__bridge NSString *)full_val;
+            NSUInteger total_len = full_str.length;
+            if (total_len > 0 && total_len <= 100000) {
+                NSRange slice = NSMakeRange(0, MIN(total_len, (NSUInteger)2048));
+                CFTypeRef range_ref = NULL;
+                if (AXUIElementCopyAttributeValue(el, kAXSelectedTextRangeAttribute, &range_ref) == kAXErrorSuccess && range_ref) {
+                    CFRange cr = CFRangeMake(0, 0);
+                    if (AXValueGetValue((AXValueRef)range_ref, kAXValueCFRangeType, &cr) && cr.location >= 0) {
+                        NSUInteger start = (cr.location > 1024) ? (NSUInteger)(cr.location - 1024) : 0;
+                        NSUInteger end_req = (NSUInteger)cr.location + (NSUInteger)MAX(cr.length, 0) + 1024;
+                        NSUInteger end = MIN(total_len, end_req);
+                        if (end > start) {
+                            slice = NSMakeRange(start, end - start);
+                        }
+                    }
+                    CFRelease(range_ref);
+                } else {
+                    NSRange hit = [full_str rangeOfString:sel_str];
+                    if (hit.location != NSNotFound) {
+                        NSUInteger start = (hit.location > 1024) ? hit.location - 1024 : 0;
+                        NSUInteger end = MIN(total_len, hit.location + hit.length + 1024);
+                        slice = NSMakeRange(start, end - start);
+                    }
+                }
+                NSString *para = [full_str substringWithRange:slice];
+                *out_para_ptr = dup_utf8_bytes(para, out_para_len);
+            }
+        }
+        CFRelease(full_val);
+    }
+
+    CFRelease(sel_val);
+}
+
+void snaplex_mac_extract_ax_selection(
+    double cursor_x,
+    double cursor_y,
+    bool has_cursor,
+    int *out_status,
+    uint8_t **out_text_ptr,
+    size_t *out_text_len,
+    uint8_t **out_para_ptr,
+    size_t *out_para_len
+) {
+    @autoreleasepool {
+        *out_status = 0; // Empty
+        *out_text_ptr = NULL;
+        *out_text_len = 0;
+        *out_para_ptr = NULL;
+        *out_para_len = 0;
+
+        if (!AXIsProcessTrusted()) {
+            *out_status = 3; // Unavailable
+            return;
+        }
+
+        AXUIElementRef sys = AXUIElementCreateSystemWide();
+        if (!sys) {
+            *out_status = 3;
+            return;
+        }
+        AXUIElementSetMessagingTimeout(sys, 0.08f);
+
+        CFTypeRef focused = NULL;
+        if (AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute, &focused) == kAXErrorSuccess && focused) {
+            AXUIElementSetMessagingTimeout((AXUIElementRef)focused, 0.08f);
+            extract_from_ax_element((AXUIElementRef)focused, out_status, out_text_ptr, out_text_len, out_para_ptr, out_para_len);
+            CFRelease(focused);
+            if (*out_status != 0) {
+                CFRelease(sys);
+                return;
+            }
+        }
+
+        NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+        if (front) {
+            AXUIElementRef app_el = AXUIElementCreateApplication(front.processIdentifier);
+            if (app_el) {
+                AXUIElementSetMessagingTimeout(app_el, 0.08f);
+                CFTypeRef app_focused = NULL;
+                if (AXUIElementCopyAttributeValue(app_el, kAXFocusedUIElementAttribute, &app_focused) == kAXErrorSuccess && app_focused) {
+                    AXUIElementSetMessagingTimeout((AXUIElementRef)app_focused, 0.08f);
+                    extract_from_ax_element((AXUIElementRef)app_focused, out_status, out_text_ptr, out_text_len, out_para_ptr, out_para_len);
+                    CFRelease(app_focused);
+                }
+                CFRelease(app_el);
+                if (*out_status != 0) {
+                    CFRelease(sys);
+                    return;
+                }
+            }
+        }
+
+        if (has_cursor) {
+            AXUIElementRef at_pt = NULL;
+            if (AXUIElementCopyElementAtPosition(sys, (float)cursor_x, (float)cursor_y, &at_pt) == kAXErrorSuccess && at_pt) {
+                AXUIElementSetMessagingTimeout(at_pt, 0.08f);
+                extract_from_ax_element(at_pt, out_status, out_text_ptr, out_text_len, out_para_ptr, out_para_len);
+                CFRelease(at_pt);
+            }
+        }
+
+        CFRelease(sys);
+    }
+}
+
+uint64_t snaplex_mac_modifier_flags(void) {
+    return (uint64_t)CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState);
+}
+
+bool snaplex_mac_send_cmd_c(void) {
+    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateCombinedSessionState);
+    if (!src) return false;
+    // Virtual keycode 8 = kVK_ANSI_C
+    CGEventRef down = CGEventCreateKeyboardEvent(src, (CGKeyCode)8, true);
+    CGEventRef up = CGEventCreateKeyboardEvent(src, (CGKeyCode)8, false);
+    if (!down || !up) {
+        if (down) CFRelease(down);
+        if (up) CFRelease(up);
+        CFRelease(src);
+        return false;
+    }
+    CGEventSetFlags(down, kCGEventFlagMaskCommand);
+    CGEventSetFlags(up, kCGEventFlagMaskCommand);
+    CGEventPost(kCGHIDEventTap, down);
+    usleep(8000);
+    CGEventPost(kCGHIDEventTap, up);
+    CFRelease(down);
+    CFRelease(up);
+    CFRelease(src);
+    return true;
+}
+
+uint64_t snaplex_mac_double_click_interval_ms(void) {
+    double secs = [NSEvent doubleClickInterval];
+    uint64_t ms = (uint64_t)(secs * 1000.0);
+    return ms < 250 ? 250 : ms;
+}
+
+bool snaplex_mac_is_key_down(uint16_t keycode) {
+    return CGEventSourceKeyState(kCGEventSourceStateCombinedSessionState, (CGKeyCode)keycode);
+}
+
+typedef struct {
+    SnaplexMacEventCallback cb;
+    void *ctx;
+    CFMachPortRef tap;
+} EventTapCtx;
+
+static CGEventRef event_tap_callback(
+    CGEventTapProxy proxy,
+    CGEventType type,
+    CGEventRef event,
+    void *user_info
+) {
+    EventTapCtx *t = (EventTapCtx *)user_info;
+    if (!t) return event;
+
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        if (t->tap) {
+            CGEventTapEnable(t->tap, true);
+        }
+        return event;
+    }
+
+    int kind = 0;
+    switch (type) {
+        case kCGEventLeftMouseDown: kind = 1; break;
+        case kCGEventLeftMouseUp: kind = 2; break;
+        case kCGEventRightMouseDown: kind = 3; break;
+        case kCGEventOtherMouseDown: kind = 4; break;
+        case kCGEventScrollWheel: kind = 5; break;
+        default: break;
+    }
+    if (kind != 0 && t->cb) {
+        CGPoint loc = CGEventGetLocation(event);
+        t->cb(t->ctx, kind, loc.x, loc.y);
+    }
+    return event;
+}
+
+void snaplex_mac_event_tap_run(
+    SnaplexMacEventCallback cb,
+    void *ctx,
+    void **out_runloop_slot,
+    SnaplexMacReadyCallback ready_cb
+) {
+    @autoreleasepool {
+        EventTapCtx tap_ctx;
+        tap_ctx.cb = cb;
+        tap_ctx.ctx = ctx;
+        tap_ctx.tap = NULL;
+
+        CGEventMask mask =
+            CGEventMaskBit(kCGEventLeftMouseDown) |
+            CGEventMaskBit(kCGEventLeftMouseUp) |
+            CGEventMaskBit(kCGEventRightMouseDown) |
+            CGEventMaskBit(kCGEventOtherMouseDown) |
+            CGEventMaskBit(kCGEventScrollWheel);
+
+        CFMachPortRef tap = CGEventTapCreate(
+            kCGHIDEventTap,
+            kCGHeadInsertEventTap,
+            kCGEventTapOptionListenOnly,
+            mask,
+            event_tap_callback,
+            &tap_ctx
+        );
+        if (!tap) {
+            if (ready_cb) ready_cb(ctx, false);
+            return;
+        }
+        tap_ctx.tap = tap;
+
+        CFRunLoopSourceRef source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0);
+        if (!source) {
+            CFRelease(tap);
+            if (ready_cb) ready_cb(ctx, false);
+            return;
+        }
+
+        CFRunLoopRef rl = CFRunLoopGetCurrent();
+        if (out_runloop_slot) {
+            *out_runloop_slot = (void *)CFRetain(rl);
+        }
+
+        CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
+        CGEventTapEnable(tap, true);
+
+        if (ready_cb) ready_cb(ctx, true);
+
+        CFRunLoopRun();
+
+        CGEventTapEnable(tap, false);
+        CFRunLoopRemoveSource(rl, source, kCFRunLoopCommonModes);
+        CFRelease(source);
+        CFRelease(tap);
+
+        if (out_runloop_slot && *out_runloop_slot) {
+            CFRelease(*out_runloop_slot);
+            *out_runloop_slot = NULL;
+        }
+    }
+}
+
+void snaplex_mac_event_tap_stop(void *runloop_ptr) {
+    if (!runloop_ptr) return;
+    CFRunLoopStop((CFRunLoopRef)runloop_ptr);
+}
+
+// ---- Apple Vision Native OCR ----
+bool snaplex_mac_vision_ocr_bgra(
+    uint32_t width,
+    uint32_t height,
+    const uint8_t *bgra_ptr,
+    size_t bgra_len,
+    uint8_t **out_json_ptr,
+    size_t *out_json_len,
+    char *err_buf,
+    size_t err_len
+) {
+    @autoreleasepool {
+        if (out_json_ptr) *out_json_ptr = NULL;
+        if (out_json_len) *out_json_len = 0;
+
+        size_t expected = (size_t)width * (size_t)height * 4;
+        if (width == 0 || height == 0 || !bgra_ptr || bgra_len < expected) {
+            copy_cstr(err_buf, err_len, @"无效的 OCR 图像缓冲区");
+            return false;
+        }
+
+        CGDataProviderRef provider = CGDataProviderCreateWithData(NULL, bgra_ptr, expected, NULL);
+        if (!provider) {
+            copy_cstr(err_buf, err_len, @"创建 CGDataProvider 失败");
+            return false;
+        }
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (!cs) cs = CGColorSpaceCreateDeviceRGB();
+        CGBitmapInfo info = (CGBitmapInfo)kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaPremultipliedFirst;
+        CGImageRef img = CGImageCreate(
+            width,
+            height,
+            8,
+            32,
+            (size_t)width * 4,
+            cs,
+            info,
+            provider,
+            NULL,
+            false,
+            kCGRenderingIntentDefault
+        );
+        CGColorSpaceRelease(cs);
+        CGDataProviderRelease(provider);
+
+        if (!img) {
+            copy_cstr(err_buf, err_len, @"创建 CGImage 失败");
+            return false;
+        }
+
+        VNRecognizeTextRequest *req = [[VNRecognizeTextRequest alloc] init];
+        req.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+        req.usesLanguageCorrection = YES;
+        if (@available(macOS 13.0, *)) {
+            req.automaticallyDetectsLanguage = YES;
+        }
+        req.recognitionLanguages = @[@"zh-Hans", @"en-US", @"zh-Hant", @"ja-JP", @"ko-KR"];
+
+        NSError *err = nil;
+        VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:img options:@{}];
+        BOOL ok = [handler performRequests:@[req] error:&err];
+        CGImageRelease(img);
+
+        if (!ok) {
+            copy_cstr(err_buf, err_len, err ? err.localizedDescription : @"Apple Vision OCR 执行失败");
+            return false;
+        }
+
+        NSMutableArray<NSDictionary *> *items = [NSMutableArray array];
+        for (VNRecognizedTextObservation *obs in req.results) {
+            VNRecognizedText *top = [obs topCandidates:1].firstObject;
+            if (!top || top.string.length == 0) continue;
+            CGRect bb = obs.boundingBox;
+            // Vision uses normalized bottom-left coordinates; convert to top-left pixel coordinates.
+            int left = (int)llround(bb.origin.x * (double)width);
+            int right = (int)llround((bb.origin.x + bb.size.width) * (double)width);
+            int top_px = (int)llround((1.0 - (bb.origin.y + bb.size.height)) * (double)height);
+            int bottom = (int)llround((1.0 - bb.origin.y) * (double)height);
+            [items addObject:@{
+                @"text": top.string,
+                @"score": @(top.confidence),
+                @"left": @(left),
+                @"top": @(top_px),
+                @"right": @(right),
+                @"bottom": @(bottom),
+            }];
+        }
+
+        NSError *json_err = nil;
+        NSData *json_data = [NSJSONSerialization dataWithJSONObject:items options:0 error:&json_err];
+        if (!json_data) {
+            copy_cstr(err_buf, err_len, json_err ? json_err.localizedDescription : @"序列化 OCR 结果失败");
+            return false;
+        }
+
+        *out_json_ptr = dup_data_bytes(json_data, out_json_len);
+        return true;
+    }
+}
+
+// ---- Keychain, Crypto, Proxy, Theme, Memory ----
+int32_t snaplex_mac_keychain_get_or_create_master_key(
+    const char *service,
+    const char *account,
+    uint8_t out_key[32]
+) {
+    @autoreleasepool {
+        if (!service || !account || !out_key) return errSecParam;
+        NSString *svc = [NSString stringWithUTF8String:service];
+        NSString *acc = [NSString stringWithUTF8String:account];
+
+        NSDictionary *query = @{
+            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService: svc,
+            (__bridge id)kSecAttrAccount: acc,
+            (__bridge id)kSecReturnData: @YES,
+            (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne,
+        };
+        CFTypeRef result = NULL;
+        OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
+        if (status == errSecSuccess && result) {
+            NSData *data = (__bridge_transfer NSData *)result;
+            if (data.length == 32) {
+                memcpy(out_key, data.bytes, 32);
+                return errSecSuccess;
+            }
+            return errSecDecode;
+        }
+        if (status != errSecItemNotFound) {
+            return (int32_t)status;
+        }
+
+        uint8_t new_key[32];
+        if (SecRandomCopyBytes(kSecRandomDefault, 32, new_key) != errSecSuccess) {
+            return errSecAllocate;
+        }
+        NSData *key_data = [NSData dataWithBytes:new_key length:32];
+        NSDictionary *add_query = @{
+            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService: svc,
+            (__bridge id)kSecAttrAccount: acc,
+            (__bridge id)kSecValueData: key_data,
+            (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleAfterFirstUnlock,
+        };
+        OSStatus add_status = SecItemAdd((__bridge CFDictionaryRef)add_query, NULL);
+        if (add_status == errSecSuccess) {
+            memcpy(out_key, new_key, 32);
+            memset(new_key, 0, sizeof(new_key));
+            return errSecSuccess;
+        }
+        memset(new_key, 0, sizeof(new_key));
+        return (int32_t)add_status;
+    }
+}
+
+static bool aes256_ctr_crypt(
+    const uint8_t key[32],
+    const uint8_t iv[16],
+    const uint8_t *in_buf,
+    size_t len,
+    uint8_t *out_buf
+) {
+    CCCryptorRef cryptor = NULL;
+    CCCryptorStatus st = CCCryptorCreateWithMode(
+        kCCEncrypt,
+        kCCModeCTR,
+        kCCAlgorithmAES,
+        ccNoPadding,
+        iv,
+        key,
+        32,
+        NULL,
+        0,
+        0,
+        kCCModeOptionCTR_BE,
+        &cryptor
+    );
+    if (st != kCCSuccess || !cryptor) return false;
+    size_t moved = 0;
+    st = CCCryptorUpdate(cryptor, in_buf, len, out_buf, len, &moved);
+    CCCryptorRelease(cryptor);
+    return (st == kCCSuccess && moved == len);
+}
+
+static void compute_hmac_sha256_parts(
+    const uint8_t key[32],
+    const uint8_t *p1,
+    size_t l1,
+    const uint8_t *p2,
+    size_t l2,
+    uint8_t out_mac[32]
+) {
+    CCHmacContext ctx;
+    CCHmacInit(&ctx, kCCHmacAlgSHA256, key, 32);
+    if (p1 && l1 > 0) CCHmacUpdate(&ctx, p1, l1);
+    if (p2 && l2 > 0) CCHmacUpdate(&ctx, p2, l2);
+    CCHmacFinal(&ctx, out_mac);
+}
+
+static void derive_subkeys(const uint8_t master[32], uint8_t enc_key[32], uint8_t mac_key[32]) {
+    const uint8_t enc_lbl[] = "snaplex-mac-enc-v1";
+    const uint8_t mac_lbl[] = "snaplex-mac-auth-v1";
+    CCHmac(kCCHmacAlgSHA256, master, 32, enc_lbl, sizeof(enc_lbl) - 1, enc_key);
+    CCHmac(kCCHmacAlgSHA256, master, 32, mac_lbl, sizeof(mac_lbl) - 1, mac_key);
+}
+
+static const uint8_t MAGIC_SMK1[4] = { 'S', 'M', 'K', '1' };
+
+bool snaplex_mac_aes256_ctr_hmac_encrypt(
+    const uint8_t key[32],
+    const uint8_t *plain,
+    size_t plain_len,
+    uint8_t **out_ptr,
+    size_t *out_len
+) {
+    if (!key || !out_ptr || !out_len) return false;
+    *out_ptr = NULL;
+    *out_len = 0;
+
+    size_t total = 4 + 16 + plain_len + 32;
+    uint8_t *buf = (uint8_t *)malloc(total);
+    if (!buf) return false;
+
+    memcpy(buf, MAGIC_SMK1, 4);
+    if (SecRandomCopyBytes(kSecRandomDefault, 16, buf + 4) != errSecSuccess) {
+        free(buf);
+        return false;
+    }
+
+    uint8_t enc_key[32], mac_key[32];
+    derive_subkeys(key, enc_key, mac_key);
+
+    bool ok = true;
+    if (plain_len > 0) {
+        ok = aes256_ctr_crypt(enc_key, buf + 4, plain, plain_len, buf + 20);
+    }
+    if (ok) {
+        compute_hmac_sha256_parts(mac_key, buf, 20 + plain_len, NULL, 0, buf + 20 + plain_len);
+    }
+    memset(enc_key, 0, sizeof(enc_key));
+    memset(mac_key, 0, sizeof(mac_key));
+
+    if (!ok) {
+        free(buf);
+        return false;
+    }
+    *out_ptr = buf;
+    *out_len = total;
+    return true;
+}
+
+bool snaplex_mac_aes256_ctr_hmac_decrypt(
+    const uint8_t key[32],
+    const uint8_t *cipher,
+    size_t cipher_len,
+    uint8_t **out_ptr,
+    size_t *out_len
+) {
+    if (!key || !cipher || !out_ptr || !out_len) return false;
+    *out_ptr = NULL;
+    *out_len = 0;
+    if (cipher_len < 4 + 16 + 32) return false;
+    if (memcmp(cipher, MAGIC_SMK1, 4) != 0) return false;
+
+    size_t body_len = cipher_len - (4 + 16 + 32);
+    uint8_t enc_key[32], mac_key[32];
+    derive_subkeys(key, enc_key, mac_key);
+
+    uint8_t expected_mac[32];
+    compute_hmac_sha256_parts(mac_key, cipher, 20 + body_len, NULL, 0, expected_mac);
+    const uint8_t *actual_mac = cipher + 20 + body_len;
+
+    uint8_t diff = 0;
+    for (size_t i = 0; i < 32; i++) {
+        diff |= (uint8_t)(expected_mac[i] ^ actual_mac[i]);
+    }
+    if (diff != 0) {
+        memset(enc_key, 0, sizeof(enc_key));
+        memset(mac_key, 0, sizeof(mac_key));
+        return false;
+    }
+
+    uint8_t *plain = (uint8_t *)malloc(body_len > 0 ? body_len : 1);
+    bool ok = true;
+    if (plain && body_len > 0) {
+        ok = aes256_ctr_crypt(enc_key, cipher + 4, cipher + 20, body_len, plain);
+    } else if (!plain) {
+        ok = false;
+    }
+    memset(enc_key, 0, sizeof(enc_key));
+    memset(mac_key, 0, sizeof(mac_key));
+
+    if (!ok) {
+        free(plain);
+        return false;
+    }
+    *out_ptr = plain;
+    *out_len = body_len;
+    return true;
+}
+
+bool snaplex_mac_system_prefers_dark(void) {
+    @autoreleasepool {
+        NSString *style = [[NSUserDefaults standardUserDefaults] stringForKey:@"AppleInterfaceStyle"];
+        return style && [style caseInsensitiveCompare:@"Dark"] == NSOrderedSame;
+    }
+}
+
+bool snaplex_mac_read_system_proxy(
+    bool *out_enabled,
+    char *out_server,
+    size_t server_len,
+    char *out_override,
+    size_t override_len,
+    char *out_pac,
+    size_t pac_len
+) {
+    @autoreleasepool {
+        if (out_enabled) *out_enabled = false;
+        if (out_server && server_len > 0) out_server[0] = '\0';
+        if (out_override && override_len > 0) out_override[0] = '\0';
+        if (out_pac && pac_len > 0) out_pac[0] = '\0';
+
+        CFDictionaryRef raw = SCDynamicStoreCopyProxies(NULL);
+        if (!raw) return false;
+        NSDictionary *dict = (__bridge_transfer NSDictionary *)raw;
+
+        BOOL enabled = NO;
+        NSMutableArray<NSString *> *servers = [NSMutableArray array];
+
+        if ([dict[(__bridge id)kSCPropNetProxiesHTTPEnable] boolValue]) {
+            enabled = YES;
+            NSString *h = dict[(__bridge id)kSCPropNetProxiesHTTPProxy];
+            NSNumber *p = dict[(__bridge id)kSCPropNetProxiesHTTPPort];
+            if (h.length > 0 && p) {
+                [servers addObject:[NSString stringWithFormat:@"http=%@:%@", h, p]];
+            }
+        }
+        if ([dict[(__bridge id)kSCPropNetProxiesHTTPSEnable] boolValue]) {
+            enabled = YES;
+            NSString *h = dict[(__bridge id)kSCPropNetProxiesHTTPSProxy];
+            NSNumber *p = dict[(__bridge id)kSCPropNetProxiesHTTPSPort];
+            if (h.length > 0 && p) {
+                [servers addObject:[NSString stringWithFormat:@"https=%@:%@", h, p]];
+            }
+        }
+        if ([dict[(__bridge id)kSCPropNetProxiesSOCKSEnable] boolValue]) {
+            enabled = YES;
+            NSString *h = dict[(__bridge id)kSCPropNetProxiesSOCKSProxy];
+            NSNumber *p = dict[(__bridge id)kSCPropNetProxiesSOCKSPort];
+            if (h.length > 0 && p) {
+                [servers addObject:[NSString stringWithFormat:@"socks=%@:%@", h, p]];
+            }
+        }
+        if (out_enabled) *out_enabled = enabled;
+        if (enabled && servers.count > 0) {
+            copy_cstr(out_server, server_len, [servers componentsJoinedByString:@";"]);
+        }
+
+        NSArray *exceptions = dict[(__bridge id)kSCPropNetProxiesExceptionsList];
+        if (enabled && [exceptions isKindOfClass:[NSArray class]] && exceptions.count > 0) {
+            copy_cstr(out_override, override_len, [exceptions componentsJoinedByString:@","]);
+        }
+
+        if ([dict[(__bridge id)kSCPropNetProxiesProxyAutoConfigEnable] boolValue]) {
+            NSString *pac = dict[(__bridge id)kSCPropNetProxiesProxyAutoConfigURLString];
+            if (pac.length > 0) {
+                copy_cstr(out_pac, pac_len, pac);
+            }
+        }
+        return true;
+    }
+}
+
+bool snaplex_mac_process_memory_stats(uint64_t *out_rss, uint64_t *out_footprint) {
+    task_vm_info_data_t vm_info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    kern_return_t kr = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm_info, &count);
+    if (kr != KERN_SUCCESS) return false;
+    if (out_rss) *out_rss = (uint64_t)vm_info.resident_size;
+    if (out_footprint) *out_footprint = (uint64_t)vm_info.phys_footprint;
+    return true;
+}
