@@ -76,6 +76,7 @@ bool snaplex_mac_clipboard_read_image(
 );
 
 typedef struct {
+    size_t item_index;
     char *uti;
     uint8_t *bytes;
     size_t len;
@@ -127,14 +128,19 @@ bool snaplex_mac_is_key_down(uint16_t keycode);
 typedef void (*SnaplexMacEventCallback)(void *ctx, int event_kind, double x, double y);
 typedef void (*SnaplexMacReadyCallback)(void *ctx, bool ok);
 
+typedef struct SnaplexMacEventTapHandle SnaplexMacEventTapHandle;
+
+SnaplexMacEventTapHandle *snaplex_mac_event_tap_handle_create(void);
+void snaplex_mac_event_tap_handle_destroy(SnaplexMacEventTapHandle *handle);
+
 // Blocks running CFRunLoop until stopped via snaplex_mac_event_tap_stop.
 void snaplex_mac_event_tap_run(
+    SnaplexMacEventTapHandle *handle,
     SnaplexMacEventCallback cb,
     void *ctx,
-    void **out_runloop_slot,
     SnaplexMacReadyCallback ready_cb
 );
-void snaplex_mac_event_tap_stop(void *runloop_ptr);
+void snaplex_mac_event_tap_stop(SnaplexMacEventTapHandle *handle);
 
 // ---- Apple Vision Native OCR ----
 bool snaplex_mac_vision_ocr_bgra(
@@ -179,6 +185,9 @@ bool snaplex_mac_read_system_proxy(
     size_t pac_len
 );
 bool snaplex_mac_process_memory_stats(uint64_t *out_rss, uint64_t *out_footprint);
+bool snaplex_mac_random_bytes(uint8_t *buf, size_t len);
+bool snaplex_mac_app_has_modal_or_panel_focus(void);
+void snaplex_mac_position_nswindow_top_left(void *ns_window, double qx, double qy);
 
 // ---- Native Action Bar (NSPanel) ----
 // action_idx: 0=Copy, 1=Translate, 2=Intensive, 3=AskAi, 4=Search

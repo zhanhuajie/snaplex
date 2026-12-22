@@ -259,7 +259,18 @@ pub fn extract_current_selection_with_trace(
         );
     }
 
-    match clipboard_fallback::extract_via_safe_ctrl_c(Duration::from_millis(140)) {
+    let cmd_c_res = if trigger.kind == TriggerKind::ManualHotkey {
+        clipboard_fallback::extract_via_safe_ctrl_c_with_mod_wait(
+            Duration::from_millis(220),
+            Duration::from_millis(320),
+        )
+    } else {
+        clipboard_fallback::extract_via_safe_ctrl_c_with_mod_wait(
+            Duration::from_millis(140),
+            Duration::from_millis(45),
+        )
+    };
+    match cmd_c_res {
         Ok(res) => {
             let Some(text) = res.text.filter(|s| !s.trim().is_empty()) else {
                 return (
@@ -451,7 +462,18 @@ pub fn extract_current_selection_with_trace(
         );
     }
 
-    match clipboard_fallback::extract_via_safe_ctrl_c(Duration::from_millis(140)) {
+    let cmd_c_res = if trigger.kind == TriggerKind::ManualHotkey {
+        clipboard_fallback::extract_via_safe_ctrl_c_with_mod_wait(
+            Duration::from_millis(220),
+            Duration::from_millis(320),
+        )
+    } else {
+        clipboard_fallback::extract_via_safe_ctrl_c_with_mod_wait(
+            Duration::from_millis(140),
+            Duration::from_millis(45),
+        )
+    };
+    match cmd_c_res {
         Ok(res) => {
             let Some(text) = res.text.filter(|s| !s.trim().is_empty()) else {
                 return (
@@ -1109,11 +1131,42 @@ extern "C" fn mac_event_tap_cb(
 }
 
 #[cfg(target_os = "macos")]
+struct MacEventTapHandleGuard(*mut std::os::raw::c_void);
+
+#[cfg(target_os = "macos")]
+unsafe impl Send for MacEventTapHandleGuard {}
+#[cfg(target_os = "macos")]
+unsafe impl Sync for MacEventTapHandleGuard {}
+
+#[cfg(target_os = "macos")]
+impl MacEventTapHandleGuard {
+    fn new() -> Option<Self> {
+        let p = unsafe { crate::macos::snaplex_mac_event_tap_handle_create() };
+        (!p.is_null()).then_some(Self(p))
+    }
+
+    fn raw(&self) -> *mut std::os::raw::c_void {
+        self.0
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MacEventTapHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { crate::macos::snaplex_mac_event_tap_handle_destroy(self.0) };
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
 pub struct SelectionMonitor {
     running: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     blacklist: Arc<RwLock<SelectionBlacklist>>,
-    runloop_slot: Arc<std::sync::atomic::AtomicUsize>,
+    stop_signal: Arc<(parking_lot::Mutex<bool>, parking_lot::Condvar)>,
+    tap_handle: Arc<parking_lot::Mutex<Option<MacEventTapHandleGuard>>>,
     trigger_tx: Option<mpsc::SyncSender<MouseTrigger>>,
     hook_handle: Option<JoinHandle<()>>,
     worker_handle: Option<JoinHandle<()>>,
@@ -1155,7 +1208,8 @@ impl SelectionMonitor {
         let running = Arc::new(AtomicBool::new(true));
         let paused = Arc::new(AtomicBool::new(false));
         let blacklist = Arc::new(RwLock::new(blacklist));
-        let runloop_slot = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stop_signal = Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
+        let tap_handle = Arc::new(parking_lot::Mutex::new(None));
         let (trigger_tx, trigger_rx) = mpsc::sync_channel::<MouseTrigger>(16);
         let (dismiss_tx, dismiss_rx) = mpsc::sync_channel::<MouseDismissEvent>(32);
 
@@ -1203,18 +1257,45 @@ impl SelectionMonitor {
         let hook_paused = paused.clone();
         let hook_tx = trigger_tx.clone();
         let hook_dismiss = dismiss_tx;
-        let hook_slot = runloop_slot.clone();
+        let hook_stop = stop_signal.clone();
+        let hook_tap = tap_handle.clone();
         let dbl_ms = crate::macos::double_click_interval_ms();
 
         let hook_handle = thread::Builder::new()
             .name("snaplex-mac-event-tap".into())
             .spawn(move || {
+                let wait_stop = |dur: Duration| {
+                    let (lock, cvar) = &*hook_stop;
+                    let mut stopped = lock.lock();
+                    if !*stopped {
+                        let _ = cvar.wait_for(&mut stopped, dur);
+                    }
+                };
+                let mut warned_tap_failure = false;
+
                 while hook_running.load(Ordering::Relaxed) {
                     if !crate::macos::is_accessibility_trusted() {
-                        thread::sleep(Duration::from_secs(2));
+                        wait_stop(Duration::from_secs(2));
                         continue;
                     }
-                    let (ready_tx, _ready_rx) = mpsc::channel();
+                    let Some(guard) = MacEventTapHandleGuard::new() else {
+                        if !warned_tap_failure {
+                            warned_tap_failure = true;
+                            tracing::warn!("failed to allocate macOS CGEventTap handle");
+                        }
+                        wait_stop(Duration::from_secs(2));
+                        continue;
+                    };
+                    let raw_handle = guard.raw();
+                    {
+                        let (lock, _) = &*hook_stop;
+                        if *lock.lock() || !hook_running.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        *hook_tap.lock() = Some(guard);
+                    }
+
+                    let (ready_tx, ready_rx) = mpsc::channel();
                     let ctx = Box::new(MacHookCallbackCtx {
                         tx: hook_tx.clone(),
                         dismiss_tx: hook_dismiss.clone(),
@@ -1231,16 +1312,31 @@ impl SelectionMonitor {
                     let ctx_ptr = Box::into_raw(ctx);
                     unsafe {
                         crate::macos::snaplex_mac_event_tap_run(
+                            raw_handle,
                             mac_event_tap_cb,
                             ctx_ptr as *mut std::os::raw::c_void,
-                            hook_slot.as_ptr() as *mut *mut std::os::raw::c_void,
                             mac_event_tap_ready,
                         );
-                        hook_slot.store(0, Ordering::SeqCst);
                         drop(Box::from_raw(ctx_ptr));
                     }
+                    *hook_tap.lock() = None;
+
+                    match ready_rx.try_recv() {
+                        Ok(true) => {
+                            warned_tap_failure = false;
+                        }
+                        Ok(false) => {
+                            if !warned_tap_failure && hook_running.load(Ordering::Relaxed) {
+                                warned_tap_failure = true;
+                                tracing::warn!(
+                                    "macOS CGEventTapCreate failed; check Accessibility/Input Monitoring permissions"
+                                );
+                            }
+                        }
+                        Err(_) => {}
+                    }
                     if hook_running.load(Ordering::Relaxed) {
-                        thread::sleep(Duration::from_secs(2));
+                        wait_stop(Duration::from_secs(2));
                     }
                 }
             })
@@ -1250,7 +1346,8 @@ impl SelectionMonitor {
             running,
             paused,
             blacklist,
-            runloop_slot,
+            stop_signal,
+            tap_handle,
             trigger_tx: Some(trigger_tx),
             hook_handle: Some(hook_handle),
             worker_handle: Some(worker_handle),
@@ -1317,10 +1414,17 @@ impl Drop for SelectionMonitor {
     fn drop(&mut self) {
         self.running.store(false, Ordering::SeqCst);
         self.trigger_tx.take();
-        let rl = self.runloop_slot.load(Ordering::SeqCst);
-        if rl != 0 {
-            unsafe {
-                crate::macos::snaplex_mac_event_tap_stop(rl as *mut std::os::raw::c_void);
+        {
+            let (lock, cvar) = &*self.stop_signal;
+            *lock.lock() = true;
+            cvar.notify_all();
+        }
+        {
+            let guard = self.tap_handle.lock();
+            if let Some(h) = guard.as_ref() {
+                unsafe {
+                    crate::macos::snaplex_mac_event_tap_stop(h.raw());
+                }
             }
         }
         if let Some(h) = self.hook_handle.take() {

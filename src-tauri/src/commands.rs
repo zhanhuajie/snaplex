@@ -756,7 +756,7 @@ pub async fn show_webview_action_bar(app: AppHandle, x: i32, y: i32) -> Result<u
     let win = if let Some(w) = app.get_webview_window("action-bar") {
         w
     } else {
-        WebviewWindowBuilder::new(
+        let builder = WebviewWindowBuilder::new(
             &app,
             "action-bar",
             WebviewUrl::App("index.html?win=action-bar".into()),
@@ -764,17 +764,26 @@ pub async fn show_webview_action_bar(app: AppHandle, x: i32, y: i32) -> Result<u
         .title("Snaplex Action Bar")
         .decorations(false)
         .shadow(false)
-        .transparent(true)
         .always_on_top(true)
         .skip_taskbar(true)
         .resizable(false)
         .focused(false)
-        .inner_size(280.0, 42.0)
-        .build()
-        .map_err(|e| e.to_string())?
+        .inner_size(280.0, 42.0);
+        #[cfg(not(target_os = "macos"))]
+        let builder = builder.transparent(true);
+        builder.build().map_err(|e| e.to_string())?
     };
     drop(build_guard);
 
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(ns_win) = win.ns_window() {
+            snaplex_core::macos::position_nswindow_top_left(ns_win, x as f64, y as f64);
+        } else {
+            let _ = win.set_position(tauri::LogicalPosition::new(x as f64, y as f64));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
     let _ = win.set_position(PhysicalPosition::new(x, y));
 
     #[cfg(windows)]

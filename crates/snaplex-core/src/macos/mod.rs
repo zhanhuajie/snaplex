@@ -175,13 +175,15 @@ extern "C" {
     pub fn snaplex_mac_double_click_interval_ms() -> u64;
     pub fn snaplex_mac_is_key_down(keycode: u16) -> bool;
 
+    pub fn snaplex_mac_event_tap_handle_create() -> *mut c_void;
+    pub fn snaplex_mac_event_tap_handle_destroy(handle: *mut c_void);
     pub fn snaplex_mac_event_tap_run(
+        handle: *mut c_void,
         cb: EventTapCallback,
         ctx: *mut c_void,
-        out_runloop_slot: *mut *mut c_void,
         ready_cb: EventTapReadyCallback,
     );
-    pub fn snaplex_mac_event_tap_stop(runloop_ptr: *mut c_void);
+    pub fn snaplex_mac_event_tap_stop(handle: *mut c_void);
 
     pub fn snaplex_mac_vision_ocr_bgra(
         width: u32,
@@ -224,6 +226,9 @@ extern "C" {
         pac_len: usize,
     ) -> bool;
     pub fn snaplex_mac_process_memory_stats(out_rss: *mut u64, out_footprint: *mut u64) -> bool;
+    pub fn snaplex_mac_random_bytes(buf: *mut u8, len: usize) -> bool;
+    pub fn snaplex_mac_app_has_modal_or_panel_focus() -> bool;
+    pub fn snaplex_mac_position_nswindow_top_left(ns_window: *mut c_void, qx: f64, qy: f64);
 
     pub fn snaplex_mac_action_bar_create(cb: ActionBarCallback, ctx: *mut c_void) -> *mut c_void;
     pub fn snaplex_mac_action_bar_destroy(handle: *mut c_void);
@@ -371,10 +376,10 @@ pub fn cursor_pos() -> (i32, i32) {
 
 pub fn capture_display_bgra(
     display_id: u32,
-    display_index_1based: usize,
+    display_rect_logical: (f64, f64, f64, f64),
     target_w: u32,
     target_h: u32,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, &'static str)> {
     let expected = (target_w as usize)
         .checked_mul(target_h as usize)
         .and_then(|n| n.checked_mul(4))
@@ -393,10 +398,11 @@ pub fn capture_display_bgra(
         )
     };
     if rc == 1 {
-        return Ok(bgra);
+        return Ok((bgra, "screencapturekit"));
     }
     if rc == -1 {
-        return capture_display_screencapture_cli(display_index_1based, target_w, target_h);
+        let buf = capture_display_screencapture_cli(display_rect_logical, target_w, target_h)?;
+        return Ok((buf, "screencapture_cli"));
     }
     let msg = c_buf_to_string(&err_buf);
     Err(SnaplexError::Capture(if msg.is_empty() {
@@ -407,7 +413,7 @@ pub fn capture_display_bgra(
 }
 
 fn capture_display_screencapture_cli(
-    display_index_1based: usize,
+    display_rect_logical: (f64, f64, f64, f64),
     target_w: u32,
     target_h: u32,
 ) -> Result<Vec<u8>> {
@@ -416,8 +422,16 @@ fn capture_display_screencapture_cli(
         std::process::id(),
         uuid::Uuid::new_v4().simple()
     ));
+    let (rx, ry, rw, rh) = display_rect_logical;
+    let rect_arg = format!(
+        "{},{},{},{}",
+        rx.round() as i32,
+        ry.round() as i32,
+        rw.round().max(1.0) as u32,
+        rh.round().max(1.0) as u32
+    );
     let status = std::process::Command::new("/usr/sbin/screencapture")
-        .args(["-x", "-D", &display_index_1based.to_string(), "-t", "png"])
+        .args(["-x", "-R", &rect_arg, "-t", "png"])
         .arg(&tmp)
         .status()
         .map_err(|e| SnaplexError::Capture(format!("screencapture failed: {e}")))?;
@@ -722,6 +736,21 @@ pub fn process_memory_stats() -> (u64, u64) {
     (rss, footprint)
 }
 
+pub fn random_bytes(buf: &mut [u8]) -> bool {
+    if buf.is_empty() {
+        return true;
+    }
+    unsafe { snaplex_mac_random_bytes(buf.as_mut_ptr(), buf.len()) }
+}
+
+pub fn app_has_modal_or_panel_focus() -> bool {
+    unsafe { snaplex_mac_app_has_modal_or_panel_focus() }
+}
+
+pub fn position_nswindow_top_left(ns_window: *mut c_void, qx: f64, qy: f64) {
+    unsafe { snaplex_mac_position_nswindow_top_left(ns_window, qx, qy) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -790,5 +819,28 @@ mod tests {
                 snaplex_mac_clipboard_free_snapshot(snap);
             }
         }
+    }
+
+    #[test]
+    fn macos_random_bytes_and_event_tap_drop_promptly() {
+        let mut a = [0u8; 32];
+        let mut b = [0u8; 32];
+        assert!(random_bytes(&mut a), "random_bytes(a) must succeed");
+        assert!(random_bytes(&mut b), "random_bytes(b) must succeed");
+        assert_ne!(a, [0u8; 32]);
+        assert_ne!(a, b);
+
+        let start = std::time::Instant::now();
+        let mon = crate::selection::SelectionMonitor::start(
+            crate::selection::filter::SelectionBlacklist::default(),
+            |_| {},
+        )
+        .expect("start SelectionMonitor");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drop(mon);
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(1000),
+            "SelectionMonitor drop must wake immediately without sleeping 2s"
+        );
     }
 }

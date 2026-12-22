@@ -465,8 +465,16 @@ fn wait_for_mac_conflicting_modifiers(max_wait: Duration) -> bool {
 
 #[cfg(target_os = "macos")]
 pub fn extract_via_safe_ctrl_c(timeout: Duration) -> Result<SafeCtrlCResult> {
+    extract_via_safe_ctrl_c_with_mod_wait(timeout, Duration::from_millis(45).min(timeout / 3))
+}
+
+#[cfg(target_os = "macos")]
+pub fn extract_via_safe_ctrl_c_with_mod_wait(
+    timeout: Duration,
+    max_mod_wait: Duration,
+) -> Result<SafeCtrlCResult> {
     let start = Instant::now();
-    if !wait_for_mac_conflicting_modifiers(Duration::from_millis(45).min(timeout / 3)) {
+    if !wait_for_mac_conflicting_modifiers(max_mod_wait) {
         return Ok(SafeCtrlCResult {
             text: None,
             sequence_changed: false,

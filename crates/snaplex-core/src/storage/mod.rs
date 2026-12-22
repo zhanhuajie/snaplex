@@ -123,6 +123,55 @@ pub fn atomic_write_file(path: &Path, content: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Atomically write sensitive `content` to `path` with owner-only (`0600`) permissions from
+/// temp-file creation on Unix so secrets are never world-readable (no post-rename chmod TOCTOU).
+pub fn atomic_write_private_file(path: &Path, content: &[u8]) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("secret");
+        let tmp_name = format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4().simple());
+        let tmp_path = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+            _ => PathBuf::from(tmp_name),
+        };
+
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)?;
+            f.write_all(content)?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        atomic_write_file(path, content)
+    }
+}
+
 const ACTIVE_PROXY_ENV_KEYS: [&str; 6] = [
     "HTTP_PROXY",
     "http_proxy",
@@ -435,12 +484,26 @@ pub fn set_launch_at_startup(enabled: bool) -> Result<()> {
 
     let exe = std::env::current_exe()
         .map_err(|e| SnaplexError::Platform(format!("无法获取可执行文件路径: {e}")))?;
-    let escaped_exe = exe
-        .to_string_lossy()
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;");
+    let escape_xml = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+    };
+    let app_bundle = exe.ancestors().find(|p| {
+        p.extension().and_then(|e| e.to_str()) == Some("app")
+            && p.join("Contents/MacOS").is_dir()
+    });
+    let prog_args = if let Some(bundle) = app_bundle {
+        let escaped_bundle = escape_xml(&bundle.to_string_lossy());
+        format!(
+            "        <string>/usr/bin/open</string>\n        <string>-a</string>\n        <string>{escaped_bundle}</string>"
+        )
+    } else {
+        let escaped_exe = escape_xml(&exe.to_string_lossy());
+        format!("        <string>{escaped_exe}</string>")
+    };
     let plist = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -450,7 +513,7 @@ pub fn set_launch_at_startup(enabled: bool) -> Result<()> {
     <string>com.snaplex.desktop</string>
     <key>ProgramArguments</key>
     <array>
-        <string>{escaped_exe}</string>
+{prog_args}
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -502,8 +565,17 @@ pub fn open_path_in_explorer(path: &Path) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 pub fn open_path_in_explorer(path: &Path) -> Result<()> {
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| {
+        if path.is_relative() {
+            let s = path.to_string_lossy();
+            if s.starts_with('-') {
+                return PathBuf::from(format!("./{s}"));
+            }
+        }
+        path.to_path_buf()
+    });
     let status = std::process::Command::new("/usr/bin/open")
-        .arg(path)
+        .arg(&target)
         .status()
         .map_err(|e| SnaplexError::Platform(format!("打开 Finder 失败: {e}")))?;
     if !status.success() {

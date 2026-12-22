@@ -52,6 +52,11 @@ pub const DEFAULT_TERMINAL_PROCESSES: &[&str] = &[
     "dev.warp.warp-stable",
     "net.kovidgoyal.kitty",
     "com.mitchellh.ghostty",
+    "org.alacritty",
+    "com.github.wez.wezterm",
+    "co.zeit.hyper",
+    "org.tabby",
+    "com.raphaelamorim.rio",
 ];
 
 pub const DEFAULT_PASSWORD_MANAGERS: &[&str] = &[
@@ -72,6 +77,13 @@ pub const DEFAULT_PASSWORD_MANAGERS: &[&str] = &[
     "passwords",
     "com.apple.passwords",
     "com.1password.1password",
+    "com.agilebits.onepassword7",
+    "com.bitwarden.desktop",
+    "org.keepassxc.keepassxc",
+    "in.sinew.enpass-desktop",
+    "com.dashlane.dashlane",
+    "com.lastpass.lastpass",
+    "com.apple.keychainaccess",
 ];
 
 pub const DEFAULT_REMOTE_AND_CAD: &[&str] = &[
@@ -100,6 +112,18 @@ pub const DEFAULT_REMOTE_AND_CAD: &[&str] = &[
     "blender",
     "maya",
     "cinema 4d",
+    "com.microsoft.rdc.macos",
+    "com.microsoft.rdc.osx.beta",
+    "com.philandro.anydesk",
+    "com.teamviewer.teamviewer",
+    "tv.parsec.www",
+    "com.todesk.mac",
+    "com.oray.sunlogin.macclient",
+    "com.adobe.photoshop",
+    "com.adobe.illustrator",
+    "org.blenderfoundation.blender",
+    "com.autodesk.maya",
+    "net.maxon.cinema4d",
 ];
 
 pub const DELAYED_RENDER_SKIP_OWNERS: &[&str] = &[
@@ -446,6 +470,27 @@ mod tests {
         assert_eq!(
             bl.evaluate(&fake_info(999999, "Code.exe", "Chrome_WidgetWin_1")),
             FilterDecision::AllowAll
+        );
+    }
+
+    #[test]
+    fn macos_bundle_ids_block_even_with_localized_names() {
+        let bl = SelectionBlacklist::default();
+        assert_eq!(
+            bl.evaluate(&fake_info(999999, "终端", "com.apple.terminal")),
+            FilterDecision::BlockAll("terminal_process")
+        );
+        assert_eq!(
+            bl.evaluate(&fake_info(999999, "密码", "com.apple.passwords")),
+            FilterDecision::BlockAll("blacklisted_process")
+        );
+        assert_eq!(
+            bl.evaluate(&fake_info(999999, "Bitwarden", "com.bitwarden.desktop")),
+            FilterDecision::BlockAll("blacklisted_process")
+        );
+        assert_eq!(
+            bl.evaluate(&fake_info(999999, "Windows App", "com.microsoft.rdc.macos")),
+            FilterDecision::BlockAll("blacklisted_process")
         );
     }
 }

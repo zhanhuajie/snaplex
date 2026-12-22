@@ -86,10 +86,10 @@ pub fn unprotect_bytes(ciphertext: &[u8]) -> Result<Vec<u8>> {
 
 #[cfg(target_os = "macos")]
 fn mac_master_key() -> Result<[u8; 32]> {
-    use std::sync::OnceLock;
-    static MASTER_KEY: OnceLock<[u8; 32]> = OnceLock::new();
-    if let Some(k) = MASTER_KEY.get() {
-        return Ok(*k);
+    static MASTER_KEY: parking_lot::Mutex<Option<[u8; 32]>> = parking_lot::Mutex::new(None);
+    let mut guard = MASTER_KEY.lock();
+    if let Some(k) = *guard {
+        return Ok(k);
     }
 
     // In unit tests avoid popping macOS Keychain authorization dialogs in headless CI/shells.
@@ -104,47 +104,52 @@ fn mac_master_key() -> Result<[u8; 32]> {
 
     #[cfg(not(test))]
     let key = {
+        let data_dir = crate::storage::default_data_dir();
+        let key_path = data_dir.join(".vault_key");
+        if let Ok(bytes) = std::fs::read(&key_path) {
+            if bytes.len() == 32 {
+                let mut k = [0u8; 32];
+                k.copy_from_slice(&bytes);
+                *guard = Some(k);
+                return Ok(k);
+            }
+        }
+
         match crate::macos::keychain_get_or_create_master_key(
             "com.snaplex.desktop.vault",
             "master-key-v1",
         ) {
             Ok(k) => k,
             Err(status) => {
+                let vault_path = data_dir.join("secrets.json");
+                let has_existing_secrets = std::fs::metadata(&vault_path)
+                    .map(|m| m.len() > 4)
+                    .unwrap_or(false);
+                // errSecUserCanceled (-128), errSecAuthFailed (-25293), errSecInteractionNotAllowed (-25308)
+                let user_or_auth_denied = matches!(status, -128 | -25293 | -25308);
+                if has_existing_secrets || user_or_auth_denied {
+                    return Err(SnaplexError::Storage(format!(
+                        "macOS 钥匙串不可访问 (OSStatus {status})，请解锁钥匙串或允许 Snaplex 访问后重试"
+                    )));
+                }
                 tracing::warn!(
                     os_status = status,
-                    "macOS Keychain unavailable; falling back to mode-0600 local key file"
+                    "macOS Keychain unavailable on fresh vault; creating mode-0600 local key file"
                 );
-                let key_path = crate::storage::default_data_dir().join(".vault_key");
-                if let Ok(bytes) = std::fs::read(&key_path) {
-                    if bytes.len() == 32 {
-                        let mut k = [0u8; 32];
-                        k.copy_from_slice(&bytes);
-                        return Ok(*MASTER_KEY.get_or_init(|| k));
-                    }
-                }
                 let mut k = [0u8; 32];
-                let u1 = uuid::Uuid::new_v4();
-                let u2 = uuid::Uuid::new_v4();
-                k[..16].copy_from_slice(u1.as_bytes());
-                k[16..].copy_from_slice(u2.as_bytes());
-                if let Some(parent) = key_path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
+                if !crate::macos::random_bytes(&mut k) {
+                    return Err(SnaplexError::Storage(
+                        "SecRandomCopyBytes failed while generating vault key".into(),
+                    ));
                 }
-                let _ = crate::storage::atomic_write_file(&key_path, &k);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(
-                        &key_path,
-                        std::fs::Permissions::from_mode(0o600),
-                    );
-                }
+                crate::storage::atomic_write_private_file(&key_path, &k)?;
                 k
             }
         }
     };
 
-    Ok(*MASTER_KEY.get_or_init(|| key))
+    *guard = Some(key);
+    Ok(key)
 }
 
 #[cfg(target_os = "macos")]
@@ -265,13 +270,7 @@ impl SecretVault {
     fn flush(&self) -> Result<()> {
         let payload = serde_json::to_string_pretty(&self.entries)
             .map_err(|e| SnaplexError::Storage(format!("serialize secret vault: {e}")))?;
-        crate::storage::atomic_write_file(&self.path, payload.as_bytes())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600));
-        }
-        Ok(())
+        crate::storage::atomic_write_private_file(&self.path, payload.as_bytes())
     }
 }
 

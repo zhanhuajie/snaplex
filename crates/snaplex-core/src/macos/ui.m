@@ -4,6 +4,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
+#import <os/lock.h>
 
 static const CGFloat ACTION_BAR_BASE_WIDTH_MOUSE = 356.0;
 static const CGFloat ACTION_BAR_BASE_WIDTH_KEYBOARD = 436.0;
@@ -179,14 +180,17 @@ static NSScreen *screen_for_quartz_point(NSPoint qp) {
         NSImage *img = [NSImage imageWithSystemSymbolName:symbols[idx] accessibilityDescription:nil];
         if (img) {
             NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:12.5 weight:NSFontWeightMedium];
+            if (@available(macOS 12.0, *)) {
+                NSImageSymbolConfiguration *colorCfg = [NSImageSymbolConfiguration configurationWithHierarchicalColor:color];
+                cfg = [cfg configurationByApplyingConfiguration:colorCfg];
+            }
             img = [img imageWithSymbolConfiguration:cfg];
-            NSRect target = NSMakeRect(c.x - 7.5, c.y - 7.5, 15.0, 15.0);
-            NSImage *tinted = [img copy];
-            [tinted lockFocus];
-            [color set];
-            NSRectFillUsingOperation(NSMakeRect(0, 0, tinted.size.width, tinted.size.height), NSCompositingOperationSourceAtop);
-            [tinted unlockFocus];
-            [tinted drawInRect:target fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0 respectFlipped:YES hints:nil];
+            NSSize sz = img.size;
+            if (sz.width <= 0.1 || sz.height <= 0.1) {
+                sz = NSMakeSize(14.0, 14.0);
+            }
+            NSRect target = NSMakeRect(c.x - sz.width / 2.0, c.y - sz.height / 2.0, sz.width, sz.height);
+            [img drawInRect:target fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0 respectFlipped:YES hints:nil];
             return;
         }
     }
@@ -295,6 +299,8 @@ static NSScreen *screen_for_quartz_point(NSPoint qp) {
 // ---- Action Bar Controller ----
 @interface SnaplexActionBarController : NSObject {
 @public
+    os_unfair_lock stateLock;
+    BOOL destroyed;
     SnaplexMacActionBarCallback cb;
     void *ctx;
     BOOL visible;
@@ -302,13 +308,172 @@ static NSScreen *screen_for_quartz_point(NSPoint qp) {
     NSRect quartzRect;
     NSPoint anchorQuartz;
     uint16_t prevKeyMask;
+    CFMachPortRef keyTap;
+    CFRunLoopSourceRef keyTapSource;
 }
 @property (nonatomic, strong) SnaplexNonActivatingPanel *panel;
 @property (nonatomic, strong) SnaplexActionBarView *barView;
 @property (nonatomic, strong) NSTimer *pollTimer;
+- (void)hideBar;
+- (void)triggerActionOnMain:(int)idx;
 @end
 
+static CGEventRef action_bar_key_tap_callback(
+    CGEventTapProxy proxy,
+    CGEventType type,
+    CGEventRef event,
+    void *user_info
+) {
+    SnaplexActionBarController *ctrl = (__bridge SnaplexActionBarController *)user_info;
+    if (!ctrl) return event;
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        if (ctrl->keyTap) {
+            CGEventTapEnable(ctrl->keyTap, true);
+        }
+        return event;
+    }
+    if (type != kCGEventKeyDown) return event;
+
+    os_unfair_lock_lock(&ctrl->stateLock);
+    BOOL active = ctrl->visible && !ctrl->destroyed;
+    os_unfair_lock_unlock(&ctrl->stateLock);
+    if (!active) return event;
+
+    int64_t keyCode = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+    CGEventFlags flags = CGEventGetFlags(event);
+    BOOL modHeld = (flags & (kCGEventFlagMaskCommand | kCGEventFlagMaskControl | kCGEventFlagMaskAlternate | kCGEventFlagMaskShift)) != 0;
+
+    if (keyCode == 53) { // Escape always dismisses
+        dispatch_async(dispatch_get_main_queue(), ^{
+            os_unfair_lock_lock(&ctrl->stateLock);
+            BOOL d = ctrl->destroyed;
+            os_unfair_lock_unlock(&ctrl->stateLock);
+            if (!d) [ctrl hideBar];
+        });
+        return NULL;
+    }
+    if (modHeld) return event;
+
+    // 1..5 top row: 18, 19, 20, 21, 23; numpad: 83, 84, 85, 86, 87
+    int actionIdx = -1;
+    switch (keyCode) {
+        case 18: case 83: actionIdx = 0; break;
+        case 19: case 84: actionIdx = 1; break;
+        case 20: case 85: actionIdx = 2; break;
+        case 21: case 86: actionIdx = 3; break;
+        case 23: case 87: actionIdx = 4; break;
+        default: break;
+    }
+    if (actionIdx >= 0) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [ctrl triggerActionOnMain:actionIdx];
+        });
+        return NULL;
+    }
+    if (keyCode == 123) { // Left
+        dispatch_async(dispatch_get_main_queue(), ^{
+            os_unfair_lock_lock(&ctrl->stateLock);
+            BOOL d = ctrl->destroyed || !ctrl->visible;
+            os_unfair_lock_unlock(&ctrl->stateLock);
+            if (d || !ctrl.barView) return;
+            NSInteger cur = ctrl.barView.focusedIdx;
+            ctrl.barView.focusedIdx = (cur <= 0) ? 4 : cur - 1;
+            ctrl.barView.hoveredIdx = -1;
+            [ctrl.barView setNeedsDisplay:YES];
+        });
+        return NULL;
+    }
+    if (keyCode == 124) { // Right
+        dispatch_async(dispatch_get_main_queue(), ^{
+            os_unfair_lock_lock(&ctrl->stateLock);
+            BOOL d = ctrl->destroyed || !ctrl->visible;
+            os_unfair_lock_unlock(&ctrl->stateLock);
+            if (d || !ctrl.barView) return;
+            NSInteger cur = ctrl.barView.focusedIdx;
+            ctrl.barView.focusedIdx = (cur >= 4 || cur < 0) ? 0 : cur + 1;
+            ctrl.barView.hoveredIdx = -1;
+            [ctrl.barView setNeedsDisplay:YES];
+        });
+        return NULL;
+    }
+    if (keyCode == 36 || keyCode == 76) { // Return / KeypadEnter
+        dispatch_async(dispatch_get_main_queue(), ^{
+            os_unfair_lock_lock(&ctrl->stateLock);
+            BOOL d = ctrl->destroyed || !ctrl->visible;
+            os_unfair_lock_unlock(&ctrl->stateLock);
+            if (d || !ctrl.barView) return;
+            NSInteger idx = ctrl.barView.focusedIdx;
+            if (idx >= 0) [ctrl triggerActionOnMain:(int)idx];
+        });
+        return NULL;
+    }
+    return event;
+}
+
 @implementation SnaplexActionBarController
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        stateLock = OS_UNFAIR_LOCK_INIT;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [self teardownKeyTap];
+}
+
+- (void)setupKeyTap {
+    if (keyTap) return;
+    CFMachPortRef tap = CGEventTapCreate(
+        kCGHIDEventTap,
+        kCGHeadInsertEventTap,
+        kCGEventTapOptionDefault,
+        CGEventMaskBit(kCGEventKeyDown),
+        action_bar_key_tap_callback,
+        (__bridge void *)self
+    );
+    if (!tap) return;
+    CFRunLoopSourceRef src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0);
+    if (!src) {
+        CFRelease(tap);
+        return;
+    }
+    keyTap = tap;
+    keyTapSource = src;
+    CFRunLoopAddSource(CFRunLoopGetMain(), src, kCFRunLoopCommonModes);
+    CGEventTapEnable(tap, true);
+}
+
+- (void)teardownKeyTap {
+    if (keyTap) {
+        CGEventTapEnable(keyTap, false);
+    }
+    if (keyTapSource) {
+        CFRunLoopRemoveSource(CFRunLoopGetMain(), keyTapSource, kCFRunLoopCommonModes);
+        CFRelease(keyTapSource);
+        keyTapSource = NULL;
+    }
+    if (keyTap) {
+        CFRelease(keyTap);
+        keyTap = NULL;
+    }
+}
+
+- (void)triggerActionOnMain:(int)idx {
+    os_unfair_lock_lock(&stateLock);
+    if (destroyed) {
+        os_unfair_lock_unlock(&stateLock);
+        return;
+    }
+    SnaplexMacActionBarCallback localCb = cb;
+    void *localCtx = ctx;
+    os_unfair_lock_unlock(&stateLock);
+
+    [self hideBar];
+    if (localCb) localCb(localCtx, idx);
+}
 
 - (void)ensureWindow {
     if (self.panel) return;
@@ -329,13 +494,14 @@ static NSScreen *screen_for_quartz_point(NSPoint qp) {
                                      NSWindowCollectionBehaviorIgnoresCycle);
 
     self.barView = [[SnaplexActionBarView alloc] initWithFrame:frame];
+    os_unfair_lock_lock(&stateLock);
     self.barView.darkMode = darkMode;
+    os_unfair_lock_unlock(&stateLock);
     __weak SnaplexActionBarController *weakSelf = self;
     self.barView.onAction = ^(NSInteger idx) {
         SnaplexActionBarController *s = weakSelf;
         if (!s) return;
-        [s hideBar];
-        if (s->cb) s->cb(s->ctx, (int)idx);
+        [s triggerActionOnMain:(int)idx];
     };
     self.panel.contentView = self.barView;
 }
@@ -404,9 +570,15 @@ static uint16_t mac_poll_key_mask(BOOL keyboardNav, BOOL *outModHeld) {
         y = work.origin.y;
     }
 
-    quartzRect = NSMakeRect(x, y, w, h);
+    NSRect nextQuartz = NSMakeRect(x, y, w, h);
+    os_unfair_lock_lock(&stateLock);
+    BOOL isDark = darkMode;
+    quartzRect = nextQuartz;
+    visible = YES;
+    os_unfair_lock_unlock(&stateLock);
+
     anchorQuartz = NSMakePoint(cx, cy);
-    self.barView.darkMode = darkMode;
+    self.barView.darkMode = isDark;
     self.barView.keyboardNav = keyboardNav;
     self.barView.hoveredIdx = -1;
     self.barView.pressedIdx = -1;
@@ -414,12 +586,17 @@ static uint16_t mac_poll_key_mask(BOOL keyboardNav, BOOL *outModHeld) {
     self.barView.hasEntered = NO;
     prevKeyMask = mac_poll_key_mask(keyboardNav, NULL);
 
-    NSRect akFrame = quartz_to_appkit_ui(quartzRect);
+    if (keyboardNav) {
+        [self setupKeyTap];
+    } else {
+        [self teardownKeyTap];
+    }
+
+    NSRect akFrame = quartz_to_appkit_ui(nextQuartz);
     [self.panel setFrame:akFrame display:YES];
     self.barView.frame = NSMakeRect(0, 0, w, h);
     [self.barView setNeedsDisplay:YES];
     [self.panel orderFrontRegardless];
-    visible = YES;
 
     [self.pollTimer invalidate];
     self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:0.02
@@ -430,55 +607,60 @@ static uint16_t mac_poll_key_mask(BOOL keyboardNav, BOOL *outModHeld) {
 }
 
 - (void)onPollTick:(NSTimer *)timer {
-    if (!visible) {
+    os_unfair_lock_lock(&stateLock);
+    BOOL isVis = visible && !destroyed;
+    NSRect qRect = quartzRect;
+    os_unfair_lock_unlock(&stateLock);
+
+    if (!isVis) {
         [self.pollTimer invalidate];
         self.pollTimer = nil;
         return;
     }
 
-    BOOL modHeld = NO;
-    uint16_t raw = mac_poll_key_mask(self.barView.keyboardNav, &modHeld);
-    uint16_t newly = (uint16_t)(raw & (uint16_t)(~prevKeyMask));
-    prevKeyMask = raw;
-    uint16_t eff = modHeld ? (newly & 1u) : newly;
+    // Only poll keys when the event tap isn't active (fallback when Accessibility isn't granted).
+    if (!keyTap) {
+        BOOL modHeld = NO;
+        uint16_t raw = mac_poll_key_mask(self.barView.keyboardNav, &modHeld);
+        uint16_t newly = (uint16_t)(raw & (uint16_t)(~prevKeyMask));
+        prevKeyMask = raw;
+        uint16_t eff = modHeld ? (newly & 1u) : newly;
 
-    if (eff & 1u) {
-        [self hideBar];
-        return;
-    }
-    if (self.barView.keyboardNav) {
-        for (int i = 0; i < 5; i++) {
-            if (eff & (1u << (1 + i))) {
-                [self hideBar];
-                if (cb) cb(ctx, i);
+        if (eff & 1u) {
+            [self hideBar];
+            return;
+        }
+        if (self.barView.keyboardNav) {
+            for (int i = 0; i < 5; i++) {
+                if (eff & (1u << (1 + i))) {
+                    [self triggerActionOnMain:i];
+                    return;
+                }
+            }
+            if (eff & (1u << 6)) {
+                NSInteger cur = self.barView.focusedIdx;
+                self.barView.focusedIdx = (cur <= 0) ? 4 : cur - 1;
+                self.barView.hoveredIdx = -1;
+                [self.barView setNeedsDisplay:YES];
+            } else if (eff & (1u << 7)) {
+                NSInteger cur = self.barView.focusedIdx;
+                self.barView.focusedIdx = (cur >= 4 || cur < 0) ? 0 : cur + 1;
+                self.barView.hoveredIdx = -1;
+                [self.barView setNeedsDisplay:YES];
+            } else if ((eff & (1u << 8)) && self.barView.focusedIdx >= 0) {
+                [self triggerActionOnMain:(int)self.barView.focusedIdx];
                 return;
             }
-        }
-        if (eff & (1u << 6)) {
-            NSInteger cur = self.barView.focusedIdx;
-            self.barView.focusedIdx = (cur <= 0) ? 4 : cur - 1;
-            self.barView.hoveredIdx = -1;
-            [self.barView setNeedsDisplay:YES];
-        } else if (eff & (1u << 7)) {
-            NSInteger cur = self.barView.focusedIdx;
-            self.barView.focusedIdx = (cur >= 4 || cur < 0) ? 0 : cur + 1;
-            self.barView.hoveredIdx = -1;
-            [self.barView setNeedsDisplay:YES];
-        } else if ((eff & (1u << 8)) && self.barView.focusedIdx >= 0) {
-            NSInteger idx = self.barView.focusedIdx;
-            [self hideBar];
-            if (cb) cb(ctx, (int)idx);
-            return;
         }
     }
 
     // Distance hot-zone auto-hide
     NSPoint qp = appkit_to_quartz_point_ui([NSEvent mouseLocation]);
     CGFloat dx = 0, dy = 0;
-    if (qp.x < quartzRect.origin.x) dx = quartzRect.origin.x - qp.x;
-    else if (qp.x > NSMaxX(quartzRect)) dx = qp.x - NSMaxX(quartzRect);
-    if (qp.y < quartzRect.origin.y) dy = quartzRect.origin.y - qp.y;
-    else if (qp.y > NSMaxY(quartzRect)) dy = qp.y - NSMaxY(quartzRect);
+    if (qp.x < qRect.origin.x) dx = qRect.origin.x - qp.x;
+    else if (qp.x > NSMaxX(qRect)) dx = qp.x - NSMaxX(qRect);
+    if (qp.y < qRect.origin.y) dy = qRect.origin.y - qp.y;
+    else if (qp.y > NSMaxY(qRect)) dy = qp.y - NSMaxY(qRect);
     CGFloat distBar = MAX(dx, dy);
 
     if (self.barView.hasEntered) {
@@ -494,7 +676,10 @@ static uint16_t mac_poll_key_mask(BOOL keyboardNav, BOOL *outModHeld) {
 }
 
 - (void)hideBar {
+    os_unfair_lock_lock(&stateLock);
     visible = NO;
+    os_unfair_lock_unlock(&stateLock);
+    [self teardownKeyTap];
     [self.pollTimer invalidate];
     self.pollTimer = nil;
     if (self.barView) {
@@ -528,9 +713,16 @@ void snaplex_mac_action_bar_destroy(void *handle) {
         if (!handle) return;
         SnaplexActionBarController *ctrl = (__bridge_transfer SnaplexActionBarController *)handle;
         run_on_main_sync(^{
+            os_unfair_lock_lock(&ctrl->stateLock);
+            ctrl->destroyed = YES;
+            ctrl->cb = NULL;
+            ctrl->ctx = NULL;
+            ctrl->visible = NO;
+            os_unfair_lock_unlock(&ctrl->stateLock);
             [ctrl hideBar];
             [ctrl.panel close];
             ctrl.panel = nil;
+            ctrl.barView = nil;
         });
     }
 }
@@ -539,8 +731,14 @@ void snaplex_mac_action_bar_set_dark(void *handle, bool dark) {
     @autoreleasepool {
         if (!handle) return;
         SnaplexActionBarController *ctrl = (__bridge SnaplexActionBarController *)handle;
+        os_unfair_lock_lock(&ctrl->stateLock);
         ctrl->darkMode = dark;
+        os_unfair_lock_unlock(&ctrl->stateLock);
         run_on_main_async(^{
+            os_unfair_lock_lock(&ctrl->stateLock);
+            BOOL d = ctrl->destroyed;
+            os_unfair_lock_unlock(&ctrl->stateLock);
+            if (d) return;
             if (ctrl.barView) {
                 ctrl.barView.darkMode = dark;
                 [ctrl.barView setNeedsDisplay:YES];
@@ -554,6 +752,10 @@ void snaplex_mac_action_bar_show(void *handle, double x, double y, bool keyboard
         if (!handle) return;
         SnaplexActionBarController *ctrl = (__bridge SnaplexActionBarController *)handle;
         run_on_main_async(^{
+            os_unfair_lock_lock(&ctrl->stateLock);
+            BOOL d = ctrl->destroyed;
+            os_unfair_lock_unlock(&ctrl->stateLock);
+            if (d) return;
             [ctrl showAtQuartzX:x y:y keyboardNav:keyboard_nav];
         });
     }
@@ -564,6 +766,10 @@ void snaplex_mac_action_bar_hide(void *handle) {
         if (!handle) return;
         SnaplexActionBarController *ctrl = (__bridge SnaplexActionBarController *)handle;
         run_on_main_async(^{
+            os_unfair_lock_lock(&ctrl->stateLock);
+            BOOL d = ctrl->destroyed;
+            os_unfair_lock_unlock(&ctrl->stateLock);
+            if (d) return;
             [ctrl hideBar];
         });
     }
@@ -572,13 +778,20 @@ void snaplex_mac_action_bar_hide(void *handle) {
 bool snaplex_mac_action_bar_is_visible(void *handle) {
     if (!handle) return false;
     SnaplexActionBarController *ctrl = (__bridge SnaplexActionBarController *)handle;
-    return ctrl->visible;
+    os_unfair_lock_lock(&ctrl->stateLock);
+    bool v = ctrl->visible && !ctrl->destroyed;
+    os_unfair_lock_unlock(&ctrl->stateLock);
+    return v;
 }
 
 bool snaplex_mac_action_bar_contains_point(void *handle, double x, double y) {
     if (!handle) return false;
     SnaplexActionBarController *ctrl = (__bridge SnaplexActionBarController *)handle;
-    return ctrl->visible && NSPointInRect(NSMakePoint(x, y), ctrl->quartzRect);
+    os_unfair_lock_lock(&ctrl->stateLock);
+    bool v = ctrl->visible && !ctrl->destroyed;
+    NSRect r = ctrl->quartzRect;
+    os_unfair_lock_unlock(&ctrl->stateLock);
+    return v && NSPointInRect(NSMakePoint(x, y), r);
 }
 
 bool snaplex_mac_action_bar_get_rect(
@@ -590,7 +803,9 @@ bool snaplex_mac_action_bar_get_rect(
 ) {
     if (!handle) return false;
     SnaplexActionBarController *ctrl = (__bridge SnaplexActionBarController *)handle;
+    os_unfair_lock_lock(&ctrl->stateLock);
     NSRect r = ctrl->quartzRect;
+    os_unfair_lock_unlock(&ctrl->stateLock);
     if (out_x) *out_x = r.origin.x;
     if (out_y) *out_y = r.origin.y;
     if (out_w) *out_w = r.size.width;
@@ -640,18 +855,23 @@ bool snaplex_mac_action_bar_get_rect(
         NSImage *img = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil];
         if (img) {
             NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:13.5 weight:NSFontWeightMedium];
+            if (@available(macOS 12.0, *)) {
+                NSImageSymbolConfiguration *colorCfg = [NSImageSymbolConfiguration configurationWithHierarchicalColor:iconCol];
+                cfg = [cfg configurationByApplyingConfiguration:colorCfg];
+            }
             img = [img imageWithSymbolConfiguration:cfg];
-            NSImage *tinted = [img copy];
-            [tinted lockFocus];
-            [iconCol set];
-            NSRectFillUsingOperation(NSMakeRect(0, 0, tinted.size.width, tinted.size.height), NSCompositingOperationSourceAtop);
-            [tinted unlockFocus];
-            [tinted drawInRect:NSMakeRect(12.0, (self.bounds.size.height - 15.0) / 2.0, 15.0, 15.0)
-                      fromRect:NSZeroRect
-                     operation:NSCompositingOperationSourceOver
-                      fraction:1.0
-                respectFlipped:YES
-                         hints:nil];
+            NSSize sz = img.size;
+            if (sz.width <= 0.1 || sz.height <= 0.1) {
+                sz = NSMakeSize(15.0, 15.0);
+            }
+            CGFloat ix = 19.5 - sz.width / 2.0;
+            CGFloat iy = (self.bounds.size.height - sz.height) / 2.0;
+            [img drawInRect:NSMakeRect(ix, iy, sz.width, sz.height)
+                   fromRect:NSZeroRect
+                  operation:NSCompositingOperationSourceOver
+                   fraction:1.0
+             respectFlipped:YES
+                      hints:nil];
         }
     }
 
@@ -673,6 +893,8 @@ bool snaplex_mac_action_bar_get_rect(
 
 @interface SnaplexToastController : NSObject {
 @public
+    os_unfair_lock stateLock;
+    BOOL destroyed;
     BOOL visible;
     BOOL darkMode;
 }
@@ -682,6 +904,14 @@ bool snaplex_mac_action_bar_get_rect(
 @end
 
 @implementation SnaplexToastController
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        stateLock = OS_UNFAIR_LOCK_INIT;
+    }
+    return self;
+}
 
 - (void)ensureWindow {
     if (self.panel) return;
@@ -702,7 +932,9 @@ bool snaplex_mac_action_bar_get_rect(
                                      NSWindowCollectionBehaviorIgnoresCycle);
 
     self.toastView = [[SnaplexToastView alloc] initWithFrame:frame];
+    os_unfair_lock_lock(&stateLock);
     self.toastView.darkMode = darkMode;
+    os_unfair_lock_unlock(&stateLock);
     __weak SnaplexToastController *weakSelf = self;
     self.toastView.onClick = ^{
         [weakSelf hideToast];
@@ -731,14 +963,18 @@ bool snaplex_mac_action_bar_get_rect(
     CGFloat x = MAX(work.origin.x + 8.0, NSMaxX(work) - w - margin);
     CGFloat y = MAX(work.origin.y + 8.0, NSMaxY(work) - h - margin);
 
-    self.toastView.darkMode = darkMode;
+    os_unfair_lock_lock(&stateLock);
+    BOOL isDark = darkMode;
+    visible = YES;
+    os_unfair_lock_unlock(&stateLock);
+
+    self.toastView.darkMode = isDark;
     self.toastView.kind = kind;
     self.toastView.text = msg ?: @"";
     self.toastView.frame = NSMakeRect(0, 0, w, h);
     [self.panel setFrame:quartz_to_appkit_ui(NSMakeRect(x, y, w, h)) display:YES];
     [self.toastView setNeedsDisplay:YES];
     [self.panel orderFrontRegardless];
-    visible = YES;
 
     [self.hideTimer invalidate];
     NSTimeInterval dur = (kind == 2 || kind == 3) ? 3.4 : 2.6;
@@ -750,7 +986,9 @@ bool snaplex_mac_action_bar_get_rect(
 }
 
 - (void)hideToast {
+    os_unfair_lock_lock(&stateLock);
     visible = NO;
+    os_unfair_lock_unlock(&stateLock);
     [self.hideTimer invalidate];
     self.hideTimer = nil;
     [self.panel orderOut:nil];
@@ -775,9 +1013,14 @@ void snaplex_mac_toast_destroy(void *handle) {
         if (!handle) return;
         SnaplexToastController *ctrl = (__bridge_transfer SnaplexToastController *)handle;
         run_on_main_sync(^{
+            os_unfair_lock_lock(&ctrl->stateLock);
+            ctrl->destroyed = YES;
+            ctrl->visible = NO;
+            os_unfair_lock_unlock(&ctrl->stateLock);
             [ctrl hideToast];
             [ctrl.panel close];
             ctrl.panel = nil;
+            ctrl.toastView = nil;
         });
     }
 }
@@ -786,8 +1029,14 @@ void snaplex_mac_toast_set_dark(void *handle, bool dark) {
     @autoreleasepool {
         if (!handle) return;
         SnaplexToastController *ctrl = (__bridge SnaplexToastController *)handle;
+        os_unfair_lock_lock(&ctrl->stateLock);
         ctrl->darkMode = dark;
+        os_unfair_lock_unlock(&ctrl->stateLock);
         run_on_main_async(^{
+            os_unfair_lock_lock(&ctrl->stateLock);
+            BOOL d = ctrl->destroyed;
+            os_unfair_lock_unlock(&ctrl->stateLock);
+            if (d) return;
             if (ctrl.toastView) {
                 ctrl.toastView.darkMode = dark;
                 [ctrl.toastView setNeedsDisplay:YES];
@@ -802,6 +1051,10 @@ void snaplex_mac_toast_show(void *handle, const char *utf8_msg, int kind) {
         SnaplexToastController *ctrl = (__bridge SnaplexToastController *)handle;
         NSString *msg = utf8_msg ? [NSString stringWithUTF8String:utf8_msg] : @"";
         run_on_main_async(^{
+            os_unfair_lock_lock(&ctrl->stateLock);
+            BOOL d = ctrl->destroyed;
+            os_unfair_lock_unlock(&ctrl->stateLock);
+            if (d) return;
             [ctrl showMessage:msg kind:kind];
         });
     }
@@ -812,6 +1065,10 @@ void snaplex_mac_toast_hide(void *handle) {
         if (!handle) return;
         SnaplexToastController *ctrl = (__bridge SnaplexToastController *)handle;
         run_on_main_async(^{
+            os_unfair_lock_lock(&ctrl->stateLock);
+            BOOL d = ctrl->destroyed;
+            os_unfair_lock_unlock(&ctrl->stateLock);
+            if (d) return;
             [ctrl hideToast];
         });
     }
@@ -820,5 +1077,20 @@ void snaplex_mac_toast_hide(void *handle) {
 bool snaplex_mac_toast_is_visible(void *handle) {
     if (!handle) return false;
     SnaplexToastController *ctrl = (__bridge SnaplexToastController *)handle;
-    return ctrl->visible;
+    os_unfair_lock_lock(&ctrl->stateLock);
+    bool v = ctrl->visible && !ctrl->destroyed;
+    os_unfair_lock_unlock(&ctrl->stateLock);
+    return v;
+}
+
+void snaplex_mac_position_nswindow_top_left(void *ns_window, double qx, double qy) {
+    if (!ns_window) return;
+    NSWindow *w = (__bridge NSWindow *)ns_window;
+    run_on_main_sync(^{
+        @autoreleasepool {
+            CGFloat prim_h = main_screen_height_ui();
+            NSRect f = w.frame;
+            [w setFrameOrigin:NSMakePoint(qx, prim_h - (qy + f.size.height))];
+        }
+    });
 }

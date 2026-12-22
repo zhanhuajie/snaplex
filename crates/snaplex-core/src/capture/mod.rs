@@ -44,7 +44,41 @@ impl CapturedFrame {
 
     /// Crop physical pixels relative to the virtual desktop frame top-left (0..width, 0..height).
     pub fn crop_local(&self, rect: PhysicalRect) -> Result<(u32, u32, Vec<u8>)> {
-        crop_bgra(&self.bgra, self.width, self.height, rect)
+        let (cw, ch, cropped) = crop_bgra(&self.bgra, self.width, self.height, rect)?;
+        #[cfg(target_os = "macos")]
+        {
+            let canvas_scale = self
+                .displays
+                .iter()
+                .filter(|d| !d.is_virtual)
+                .map(|d| d.scale_factor)
+                .fold(self.primary_scale, |acc, s| {
+                    if s.is_finite() && s > acc { s } else { acc }
+                });
+            let native_scale = self.scale_for_rect(rect);
+            if !self.displays.is_empty()
+                && canvas_scale.is_finite()
+                && native_scale.is_finite()
+                && native_scale > 0.1
+                && canvas_scale > native_scale + 0.05
+            {
+                let ratio = native_scale / canvas_scale;
+                let dst_w = ((cw as f32) * ratio).round().max(1.0) as u32;
+                let dst_h = ((ch as f32) * ratio).round().max(1.0) as u32;
+                if dst_w != cw || dst_h != ch {
+                    if let Some(src_img) = image::RgbaImage::from_raw(cw, ch, cropped.clone()) {
+                        let resized = image::imageops::resize(
+                            &src_img,
+                            dst_w,
+                            dst_h,
+                            image::imageops::FilterType::Triangle,
+                        );
+                        return Ok((dst_w, dst_h, resized.into_raw()));
+                    }
+                }
+            }
+        }
+        Ok((cw, ch, cropped))
     }
 
     /// Encode full frame as 32-bit BMP (zero-compression, ultra-fast for `snap://frame/{id}`).
@@ -485,18 +519,13 @@ pub fn release_capture_gpu_resources_if_idle(_idle_timeout: std::time::Duration)
 }
 
 #[cfg(target_os = "macos")]
-pub fn enumerate_displays() -> Result<Vec<DisplayInfo>> {
-    let raw = crate::macos::enumerate_displays_raw();
-    if raw.is_empty() {
-        return Err(SnaplexError::Capture("no active macOS displays found".into()));
-    }
+fn build_mac_displays(raw: &[crate::macos::MacDisplay]) -> Vec<DisplayInfo> {
     let max_scale = raw
         .iter()
         .map(|d| d.scale_factor)
         .fold(1.0f64, |acc, s| if s.is_finite() && s > acc { s } else { acc });
 
-    let displays = raw
-        .into_iter()
+    raw.iter()
         .enumerate()
         .map(|(idx, d)| {
             let scale = if d.scale_factor.is_finite() && d.scale_factor > 0.1 {
@@ -508,7 +537,7 @@ pub fn enumerate_displays() -> Result<Vec<DisplayInfo>> {
             DisplayInfo {
                 id: format!("display-{idx}"),
                 device_name: format!("CGDisplay-{}", d.display_id),
-                adapter_name: d.name,
+                adapter_name: d.name.clone(),
                 x: (d.x * max_scale).round() as i32,
                 y: (d.y * max_scale).round() as i32,
                 width: (d.width * max_scale).round().max(1.0) as u32,
@@ -525,8 +554,16 @@ pub fn enumerate_displays() -> Result<Vec<DisplayInfo>> {
                 virtual_reason: None,
             }
         })
-        .collect();
-    Ok(displays)
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+pub fn enumerate_displays() -> Result<Vec<DisplayInfo>> {
+    let raw = crate::macos::enumerate_displays_raw();
+    if raw.is_empty() {
+        return Err(SnaplexError::Capture("no active macOS displays found".into()));
+    }
+    Ok(build_mac_displays(&raw))
 }
 
 #[cfg(target_os = "macos")]
@@ -536,7 +573,7 @@ pub fn capture_virtual_desktop() -> Result<CapturedFrame> {
     if raw_displays.is_empty() {
         return Err(SnaplexError::Capture("no active macOS displays found".into()));
     }
-    let displays = enumerate_displays()?;
+    let displays = build_mac_displays(&raw_displays);
     let bounds = compute_virtual_bounds(&displays)?;
     let primary_scale = displays
         .iter()
@@ -551,17 +588,21 @@ pub fn capture_virtual_desktop() -> Result<CapturedFrame> {
         .ok_or_else(|| SnaplexError::Capture("virtual desktop size overflow".into()))?;
     let mut canvas = vec![0u8; total_bytes];
     let dst_stride = bounds.width as usize * 4;
+    let mut used_backend = "screencapturekit";
 
-    for (idx, (raw, disp)) in raw_displays.iter().zip(displays.iter()).enumerate() {
+    for (raw, disp) in raw_displays.iter().zip(displays.iter()) {
         if disp.width == 0 || disp.height == 0 {
             continue;
         }
-        let tile = crate::macos::capture_display_bgra(
+        let (tile, backend) = crate::macos::capture_display_bgra(
             raw.display_id,
-            idx + 1,
+            (raw.x, raw.y, raw.width, raw.height),
             disp.width,
             disp.height,
         )?;
+        if backend != "screencapturekit" {
+            used_backend = backend;
+        }
         let dst_x0 = (disp.x - bounds.x).max(0) as usize;
         let dst_y0 = (disp.y - bounds.y).max(0) as usize;
         let copy_w = (disp.width as usize).min(bounds.width as usize - dst_x0);
@@ -582,7 +623,7 @@ pub fn capture_virtual_desktop() -> Result<CapturedFrame> {
         height: bounds.height,
         primary_scale,
         bgra: canvas,
-        capture_backend: "screencapturekit".into(),
+        capture_backend: used_backend.into(),
         capture_ms: start.elapsed().as_millis() as u64,
         displays,
     })
@@ -1475,5 +1516,88 @@ mod tests {
         let default_store = FrameStore::default();
         default_store.insert(mk("d1"));
         assert!(default_store.get("d1").is_some());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_mixed_dpi_crop_local_downsamples_1x_monitor_to_native_pixels() {
+        let d_primary = DisplayInfo {
+            id: "display-0".into(),
+            device_name: "CGDisplay-1".into(),
+            adapter_name: "Built-in".into(),
+            x: 0,
+            y: 0,
+            width: 200,
+            height: 200,
+            work_x: 0,
+            work_y: 0,
+            work_width: 200,
+            work_height: 200,
+            dpi_x: 192,
+            dpi_y: 192,
+            scale_factor: 2.0,
+            is_primary: true,
+            is_virtual: false,
+            virtual_reason: None,
+        };
+        let d_secondary = DisplayInfo {
+            id: "display-1".into(),
+            device_name: "CGDisplay-2".into(),
+            adapter_name: "External 1x".into(),
+            x: 200,
+            y: 0,
+            width: 200,
+            height: 200,
+            work_x: 200,
+            work_y: 0,
+            work_width: 200,
+            work_height: 200,
+            dpi_x: 96,
+            dpi_y: 96,
+            scale_factor: 1.0,
+            is_primary: false,
+            is_virtual: false,
+            virtual_reason: None,
+        };
+        let frame = CapturedFrame {
+            id: "mixed".into(),
+            bounds: VirtualDesktopBounds {
+                x: 0,
+                y: 0,
+                width: 400,
+                height: 200,
+            },
+            width: 400,
+            height: 200,
+            primary_scale: 2.0,
+            bgra: vec![128u8; 400 * 200 * 4],
+            capture_backend: "screencapturekit".into(),
+            capture_ms: 0,
+            displays: vec![d_primary, d_secondary],
+        };
+
+        // Crop on 2x primary keeps 1:1 canvas dimensions
+        let (pw, ph, pbuf) = frame
+            .crop_local(PhysicalRect {
+                x: 10,
+                y: 10,
+                width: 80,
+                height: 60,
+            })
+            .expect("primary crop");
+        assert_eq!((pw, ph), (80, 60));
+        assert_eq!(pbuf.len(), 80 * 60 * 4);
+
+        // Crop on 1x secondary downsamples from 2x canvas space (80x60) to native 1x (40x30)
+        let (sw, sh, sbuf) = frame
+            .crop_local(PhysicalRect {
+                x: 210,
+                y: 10,
+                width: 80,
+                height: 60,
+            })
+            .expect("secondary crop");
+        assert_eq!((sw, sh), (40, 30));
+        assert_eq!(sbuf.len(), 40 * 30 * 4);
     }
 }

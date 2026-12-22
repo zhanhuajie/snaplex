@@ -4,8 +4,10 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <math.h>
+#import <os/lock.h>
 #import <stdlib.h>
 #import <string.h>
+#import <unistd.h>
 
 static void run_overlay_main_async(dispatch_block_t block) {
     if ([NSThread isMainThread]) block();
@@ -50,6 +52,8 @@ typedef NS_ENUM(NSInteger, OvDragKind) {
 
 @interface SnaplexOverlayController : NSObject {
 @public
+    os_unfair_lock stateLock;
+    BOOL destroyed;
     SnaplexMacOverlayCallback cb;
     void *ctx;
     BOOL visible;
@@ -66,6 +70,7 @@ typedef NS_ENUM(NSInteger, OvDragKind) {
 @property (nonatomic, strong) NSMutableArray<SnaplexOverlayWindow *> *windows;
 @property (nonatomic, strong) NSMutableArray<SnaplexOverlayView *> *views;
 @property (nonatomic, weak) SnaplexOverlayView *activeSelectionView;
+@property (nonatomic, strong) NSRunningApplication *previousApp;
 - (void)hideAll;
 - (void)emitCancel;
 - (void)emitAction:(int)action localPxRect:(NSRect)pxRect;
@@ -165,10 +170,18 @@ static NSRect resize_sel(NSRect o, OvDragKind kind, CGFloat dx, CGFloat dy, CGFl
     [super updateTrackingAreas];
     if (self.trackingArea) [self removeTrackingArea:self.trackingArea];
     self.trackingArea = [[NSTrackingArea alloc] initWithRect:self.bounds
-                                                     options:(NSTrackingMouseMoved | NSTrackingActiveAlways | NSTrackingInVisibleRect)
+                                                     options:(NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect)
                                                        owner:self
                                                     userInfo:nil];
     [self addTrackingArea:self.trackingArea];
+}
+
+- (void)mouseExited:(NSEvent *)event {
+    if (dragKind == OvDragNone) {
+        hasMoved = NO;
+        hoveredToolbarIdx = -1;
+        [self setNeedsDisplay:YES];
+    }
 }
 
 - (NSRect)toFullImagePxRect:(NSRect)viewRect {
@@ -462,10 +475,13 @@ static NSRect resize_sel(NSRect o, OvDragKind kind, CGFloat dx, CGFloat dy, CGFl
             }
         }
 
-        // Size badge
+        // Size badge (in this display's native pixel resolution)
+        os_unfair_lock_lock(&ctrl->stateLock);
         BOOL dark = ctrl->darkMode;
-        NSRect px = [self toFullImagePxRect:selRect];
-        NSString *badge = [NSString stringWithFormat:@"%d × %d px · %d%%", (int)px.size.width, (int)px.size.height, (int)round(displayScale * 100.0)];
+        os_unfair_lock_unlock(&ctrl->stateLock);
+        long long nativeW = MAX(1LL, llround(selRect.size.width * displayScale));
+        long long nativeH = MAX(1LL, llround(selRect.size.height * displayScale));
+        NSString *badge = [NSString stringWithFormat:@"%lld × %lld px · %d%%", nativeW, nativeH, (int)round(displayScale * 100.0)];
         NSFont *bf = [NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightMedium];
         NSDictionary *bAttrs = @{ NSFontAttributeName: bf, NSForegroundColorAttributeName: dark ? ov_hex(0xFAFAFA, 1.0) : ov_hex(0x0A0A0A, 1.0) };
         NSSize bs = [badge sizeWithAttributes:bAttrs];
@@ -483,7 +499,9 @@ static NSRect resize_sel(NSRect o, OvDragKind kind, CGFloat dx, CGFloat dy, CGFl
         [badge drawAtPoint:NSMakePoint(bx + 8.0, by + (bh - bs.height) / 2.0) withAttributes:bAttrs];
     }
 
+    os_unfair_lock_lock(&ctrl->stateLock);
     BOOL dark = ctrl->darkMode;
+    os_unfair_lock_unlock(&ctrl->stateLock);
 
     // Floating toolbar
     if (toolbarVisible) {
@@ -526,6 +544,9 @@ static NSRect resize_sel(NSRect o, OvDragKind kind, CGFloat dx, CGFloat dy, CGFl
         [mp stroke];
 
         NSRect imgBox = NSMakeRect(ml + 1.0, mt + 1.0, magSize - 2.0, magSize - 2.0);
+        [(dark ? ov_hex(0x0A0A0A, 1.0) : ov_hex(0xF5F5F5, 1.0)) setFill];
+        NSRectFill(imgBox);
+
         CGFloat sx = slicePxRect.size.width / MAX(1.0, vw);
         CGFloat sy = slicePxRect.size.height / MAX(1.0, vh);
         CGFloat sample = 28.0;
@@ -535,16 +556,25 @@ static NSRect resize_sel(NSRect o, OvDragKind kind, CGFloat dx, CGFloat dy, CGFl
             sample,
             sample
         );
-        CGImageRef magCrop = CGImageCreateWithImageInRect(sliceImage, crop);
-        if (magCrop) {
-            CGContextSaveGState(ctx);
-            CGContextClipToRect(ctx, imgBox);
-            CGContextSetInterpolationQuality(ctx, kCGInterpolationNone);
-            CGContextTranslateCTM(ctx, 0, NSMaxY(imgBox) + imgBox.origin.y);
-            CGContextScaleCTM(ctx, 1.0, -1.0);
-            CGContextDrawImage(ctx, imgBox, magCrop);
-            CGContextRestoreGState(ctx);
-            CGImageRelease(magCrop);
+        CGRect imgBounds = CGRectMake(0, 0, (CGFloat)CGImageGetWidth(sliceImage), (CGFloat)CGImageGetHeight(sliceImage));
+        CGRect valid = CGRectIntersection(crop, imgBounds);
+        if (!CGRectIsEmpty(valid)) {
+            CGImageRef magCrop = CGImageCreateWithImageInRect(sliceImage, valid);
+            if (magCrop) {
+                CGFloat subX = imgBox.origin.x + ((valid.origin.x - crop.origin.x) / sample) * imgBox.size.width;
+                CGFloat subY = imgBox.origin.y + ((valid.origin.y - crop.origin.y) / sample) * imgBox.size.height;
+                CGFloat subW = (valid.size.width / sample) * imgBox.size.width;
+                CGFloat subH = (valid.size.height / sample) * imgBox.size.height;
+                CGRect dest = CGRectMake(subX, subY, subW, subH);
+                CGContextSaveGState(ctx);
+                CGContextClipToRect(ctx, imgBox);
+                CGContextSetInterpolationQuality(ctx, kCGInterpolationNone);
+                CGContextTranslateCTM(ctx, 0, CGRectGetMaxY(dest) + dest.origin.y);
+                CGContextScaleCTM(ctx, 1.0, -1.0);
+                CGContextDrawImage(ctx, dest, magCrop);
+                CGContextRestoreGState(ctx);
+                CGImageRelease(magCrop);
+            }
         }
         // Crosshair inside magnifier
         [[NSColor whiteColor] setStroke];
@@ -557,8 +587,8 @@ static NSRect resize_sel(NSRect o, OvDragKind kind, CGFloat dx, CGFloat dy, CGFl
         [xh stroke];
 
         NSString *coord = activeSel
-            ? [NSString stringWithFormat:@"%d×%d", (int)[self toFullImagePxRect:selRect].size.width, (int)[self toFullImagePxRect:selRect].size.height]
-            : [NSString stringWithFormat:@"%d, %d", (int)round(cursorPt.x * sx), (int)round(cursorPt.y * sy)];
+            ? [NSString stringWithFormat:@"%lld×%lld", MAX(1LL, llround(selRect.size.width * displayScale)), MAX(1LL, llround(selRect.size.height * displayScale))]
+            : [NSString stringWithFormat:@"%lld, %lld", llround(cursorPt.x * displayScale), llround(cursorPt.y * displayScale)];
         NSFont *cf = [NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightRegular];
         NSDictionary *cAttrs = @{ NSFontAttributeName: cf, NSForegroundColorAttributeName: dark ? ov_hex(0xFAFAFA, 1.0) : ov_hex(0x0A0A0A, 1.0) };
         NSSize cs = [coord sizeWithAttributes:cAttrs];
@@ -594,6 +624,7 @@ static NSRect resize_sel(NSRect o, OvDragKind kind, CGFloat dx, CGFloat dy, CGFl
 - (instancetype)init {
     self = [super init];
     if (self) {
+        stateLock = OS_UNFAIR_LOCK_INIT;
         _windows = [NSMutableArray array];
         _views = [NSMutableArray array];
     }
@@ -620,7 +651,10 @@ static NSRect resize_sel(NSRect o, OvDragKind kind, CGFloat dx, CGFloat dy, CGFl
 }
 
 - (void)hideAll {
+    os_unfair_lock_lock(&stateLock);
     visible = NO;
+    os_unfair_lock_unlock(&stateLock);
+    self.previousApp = nil;
     NSArray<SnaplexOverlayWindow *> *oldWindows = [self.windows copy];
     [self.windows removeAllObjects];
     [self.views removeAllObjects];
@@ -642,19 +676,47 @@ static NSRect resize_sel(NSRect o, OvDragKind kind, CGFloat dx, CGFloat dy, CGFl
 }
 
 - (void)emitCancel {
+    os_unfair_lock_lock(&stateLock);
+    if (destroyed) {
+        os_unfair_lock_unlock(&stateLock);
+        return;
+    }
+    SnaplexMacOverlayCallback localCb = cb;
+    void *localCtx = ctx;
+    os_unfair_lock_unlock(&stateLock);
+
     NSString *fid = frameId ?: @"";
+    NSRunningApplication *prev = self.previousApp;
+    self.previousApp = nil;
     [self hideAll];
-    if (cb) {
-        cb(ctx, fid.UTF8String, -1, 0, 0, 0, 0);
+    if (prev && !prev.terminated) {
+        [prev activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+    }
+    if (localCb) {
+        localCb(localCtx, fid.UTF8String, -1, 0, 0, 0, 0);
     }
 }
 
 - (void)emitAction:(int)action localPxRect:(NSRect)pxRect {
+    os_unfair_lock_lock(&stateLock);
+    if (destroyed) {
+        os_unfair_lock_unlock(&stateLock);
+        return;
+    }
+    SnaplexMacOverlayCallback localCb = cb;
+    void *localCtx = ctx;
+    os_unfair_lock_unlock(&stateLock);
+
     NSString *fid = frameId ?: @"";
+    NSRunningApplication *prev = (action == 0) ? self.previousApp : nil;
+    self.previousApp = nil;
     [self hideAll];
-    if (cb) {
-        cb(
-            ctx,
+    if (prev && !prev.terminated) {
+        [prev activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+    }
+    if (localCb) {
+        localCb(
+            localCtx,
             fid.UTF8String,
             action,
             (int32_t)llround(pxRect.origin.x),
@@ -693,10 +755,19 @@ static NSRect resize_sel(NSRect o, OvDragKind kind, CGFloat dx, CGFloat dy, CGFl
     if (!fullImage) return;
 
     NSArray<NSScreen *> *screens = NSScreen.screens;
-    if (!screens || screens.count == 0) return;
+    if (!screens || screens.count == 0) {
+        CGImageRelease(fullImage);
+        fullImage = NULL;
+        return;
+    }
     CGFloat primH = screens.firstObject.frame.size.height;
+    NSPoint mouseAk = [NSEvent mouseLocation];
+
+    NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+    self.previousApp = (front && front.processIdentifier != getpid()) ? front : nil;
 
     SnaplexOverlayWindow *keyCandidate = nil;
+    SnaplexOverlayWindow *mainCandidate = nil;
     for (NSScreen *screen in screens) {
         NSRect sf = screen.frame;
         SnaplexOverlayWindow *win = [[SnaplexOverlayWindow alloc] initWithContentRect:sf
@@ -735,12 +806,20 @@ static NSRect resize_sel(NSRect o, OvDragKind kind, CGFloat dx, CGFloat dy, CGFl
         [win orderFrontRegardless];
         [self.windows addObject:win];
         [self.views addObject:view];
-        if (!keyCandidate || [screen isEqual:NSScreen.mainScreen]) {
+        if (!keyCandidate && NSPointInRect(mouseAk, sf)) {
             keyCandidate = win;
         }
+        if (!mainCandidate || [screen isEqual:NSScreen.mainScreen]) {
+            mainCandidate = win;
+        }
+    }
+    if (!keyCandidate) {
+        keyCandidate = mainCandidate;
     }
 
+    os_unfair_lock_lock(&stateLock);
     visible = YES;
+    os_unfair_lock_unlock(&stateLock);
     [NSApp activateIgnoringOtherApps:YES];
     if (keyCandidate) {
         [keyCandidate makeKeyAndOrderFront:nil];
@@ -768,6 +847,12 @@ void snaplex_mac_overlay_destroy(void *handle) {
         if (!handle) return;
         SnaplexOverlayController *ctrl = (__bridge_transfer SnaplexOverlayController *)handle;
         run_overlay_main_sync(^{
+            os_unfair_lock_lock(&ctrl->stateLock);
+            ctrl->destroyed = YES;
+            ctrl->cb = NULL;
+            ctrl->ctx = NULL;
+            ctrl->visible = NO;
+            os_unfair_lock_unlock(&ctrl->stateLock);
             [ctrl hideAll];
         });
     }
@@ -777,8 +862,14 @@ void snaplex_mac_overlay_set_dark(void *handle, bool dark) {
     @autoreleasepool {
         if (!handle) return;
         SnaplexOverlayController *ctrl = (__bridge SnaplexOverlayController *)handle;
+        os_unfair_lock_lock(&ctrl->stateLock);
         ctrl->darkMode = dark;
+        os_unfair_lock_unlock(&ctrl->stateLock);
         run_overlay_main_async(^{
+            os_unfair_lock_lock(&ctrl->stateLock);
+            BOOL d = ctrl->destroyed;
+            os_unfair_lock_unlock(&ctrl->stateLock);
+            if (d) return;
             for (SnaplexOverlayView *v in ctrl.views) {
                 [v setNeedsDisplay:YES];
             }
@@ -789,7 +880,10 @@ void snaplex_mac_overlay_set_dark(void *handle, bool dark) {
 bool snaplex_mac_overlay_is_visible(void *handle) {
     if (!handle) return false;
     SnaplexOverlayController *ctrl = (__bridge SnaplexOverlayController *)handle;
-    return ctrl->visible;
+    os_unfair_lock_lock(&ctrl->stateLock);
+    bool v = ctrl->visible && !ctrl->destroyed;
+    os_unfair_lock_unlock(&ctrl->stateLock);
+    return v;
 }
 
 void snaplex_mac_overlay_hide(void *handle) {
@@ -797,6 +891,10 @@ void snaplex_mac_overlay_hide(void *handle) {
         if (!handle) return;
         SnaplexOverlayController *ctrl = (__bridge SnaplexOverlayController *)handle;
         run_overlay_main_async(^{
+            os_unfair_lock_lock(&ctrl->stateLock);
+            BOOL d = ctrl->destroyed;
+            os_unfair_lock_unlock(&ctrl->stateLock);
+            if (d) return;
             [ctrl hideAll];
         });
     }
@@ -820,6 +918,10 @@ void snaplex_mac_overlay_show(
         NSData *copy = [NSData dataWithBytes:bgra length:len];
         NSString *fid = frame_id ? [NSString stringWithUTF8String:frame_id] : @"";
         run_overlay_main_async(^{
+            os_unfair_lock_lock(&ctrl->stateLock);
+            BOOL d = ctrl->destroyed;
+            os_unfair_lock_unlock(&ctrl->stateLock);
+            if (d) return;
             [ctrl showWithFrameId:fid
                              mode:mode
                              bgra:copy

@@ -2302,6 +2302,35 @@ pub fn sync_all_themes(app: &AppHandle) {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn position_window_at_quartz_point(win: &WebviewWindow, lx: i32, ly: i32) {
+    if let Ok(ns_win) = win.ns_window() {
+        snaplex_core::macos::position_nswindow_top_left(ns_win, lx as f64, ly as f64);
+    } else {
+        let _ = win.set_position(tauri::LogicalPosition::new(lx as f64, ly as f64));
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn format_tray_shortcut(shortcut: &str) -> String {
+    shortcut
+        .trim()
+        .split('+')
+        .map(|part| match part.trim().to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => "⌃",
+            "alt" | "option" => "⌥",
+            "shift" => "⇧",
+            "super" | "meta" | "cmd" | "command" | "commandorcontrol" => "⌘",
+            _ => part.trim(),
+        })
+        .collect::<String>()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn format_tray_shortcut(shortcut: &str) -> String {
+    shortcut.trim().to_string()
+}
+
 pub fn sync_tray_menu_labels(app: &AppHandle) {
     let state = app.state::<AppState>();
     let paused = state.user_selection_paused.load(Ordering::Acquire);
@@ -2317,7 +2346,7 @@ pub fn sync_tray_menu_labels(app: &AppHandle) {
     };
     if let Some((capture, toggle_sel, restore_ai)) = items {
         let fmt_sc = |label: &str, sc: &str| {
-            let trimmed = sc.trim();
+            let trimmed = format_tray_shortcut(sc);
             if trimmed.is_empty() {
                 label.to_string()
             } else {
@@ -2473,7 +2502,9 @@ fn schedule_floating_card_deactivate_check(
                 }
             }
             #[cfg(target_os = "macos")]
-            if w.is_focused().unwrap_or(false) {
+            if w.is_focused().unwrap_or(false)
+                || snaplex_core::macos::app_has_modal_or_panel_focus()
+            {
                 return;
             }
             state.cancel_streams_in_scope(scope);
@@ -2628,7 +2659,7 @@ pub async fn present_result_card_window(
                 #[cfg(target_os = "macos")]
                 {
                     let (lx, ly) = clamp_window_near_cursor(cx, cy, 540, 480);
-                    let _ = w.set_position(tauri::LogicalPosition::new(lx as f64, ly as f64));
+                    position_window_at_quartz_point(&w, lx, ly);
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
@@ -2702,7 +2733,7 @@ pub async fn present_result_card_window(
         #[cfg(target_os = "macos")]
         {
             let (lx, ly) = clamp_window_near_cursor(cx, cy, 540, 480);
-            let _ = win.set_position(tauri::LogicalPosition::new(lx as f64, ly as f64));
+            position_window_at_quartz_point(&win, lx, ly);
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -2888,7 +2919,7 @@ async fn present_quick_ask_ai_window(
                 #[cfg(target_os = "macos")]
                 {
                     let (lx, ly) = clamp_window_near_cursor(cx, cy, 580, 560);
-                    let _ = w.set_position(tauri::LogicalPosition::new(lx as f64, ly as f64));
+                    position_window_at_quartz_point(&w, lx, ly);
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
@@ -2960,7 +2991,7 @@ async fn present_quick_ask_ai_window(
         #[cfg(target_os = "macos")]
         {
             let (lx, ly) = clamp_window_near_cursor(cx, cy, 580, 560);
-            let _ = win.set_position(tauri::LogicalPosition::new(lx as f64, ly as f64));
+            position_window_at_quartz_point(&win, lx, ly);
         }
         #[cfg(not(target_os = "macos"))]
         {

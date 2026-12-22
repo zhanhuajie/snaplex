@@ -12,6 +12,7 @@
 #import <SystemConfiguration/SystemConfiguration.h>
 #import <Vision/Vision.h>
 #import <mach/mach.h>
+#import <os/lock.h>
 #import <stdlib.h>
 #import <string.h>
 #import <unistd.h>
@@ -94,52 +95,118 @@ bool snaplex_mac_request_screen_recording(void) {
     return CGRequestScreenCaptureAccess();
 }
 
+static BOOL appkit_main_loop_running(void) {
+    return NSApp != nil && NSApp.isRunning;
+}
+
+static void run_on_main_sync_if_running(dispatch_block_t block) {
+    if ([NSThread isMainThread]) {
+        block();
+    } else if (appkit_main_loop_running()) {
+        dispatch_sync(dispatch_get_main_queue(), block);
+    } else {
+        block();
+    }
+}
+
+static double cg_display_scale_factor(CGDirectDisplayID did, CGRect bounds) {
+    double scale = 1.0;
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(did);
+    if (mode) {
+        size_t pw = CGDisplayModeGetPixelWidth(mode);
+        if (bounds.size.width > 1.0 && pw > 0) {
+            scale = (double)pw / (double)bounds.size.width;
+        }
+        CGDisplayModeRelease(mode);
+    }
+    if (!(scale > 0.1) || !isfinite(scale)) {
+        scale = 1.0;
+    }
+    return scale;
+}
+
 // ---- Displays & Cursor ----
 size_t snaplex_mac_enumerate_displays(SnaplexMacDisplay *out_displays, size_t max_count) {
-    @autoreleasepool {
-        NSArray<NSScreen *> *screens = [NSScreen screens];
-        if (!screens || screens.count == 0) {
-            return 0;
-        }
-        CGFloat prim_h = screens.firstObject.frame.size.height;
-        CGDirectDisplayID main_id = CGMainDisplayID();
-        size_t count = 0;
+    if (!out_displays || max_count == 0) return 0;
 
-        for (NSScreen *screen in screens) {
-            if (count >= max_count) break;
-            NSDictionary *desc = screen.deviceDescription;
-            NSNumber *screenNum = desc[@"NSScreenNumber"];
-            if (!screenNum) continue;
-            CGDirectDisplayID did = (CGDirectDisplayID)screenNum.unsignedIntValue;
+    if ([NSThread isMainThread] || appkit_main_loop_running()) {
+        __block size_t count = 0;
+        run_on_main_sync_if_running(^{
+            @autoreleasepool {
+                NSArray<NSScreen *> *screens = [NSScreen screens];
+                if (!screens || screens.count == 0) {
+                    count = 0;
+                    return;
+                }
+                CGFloat prim_h = screens.firstObject.frame.size.height;
+                CGDirectDisplayID main_id = CGMainDisplayID();
 
-            NSRect qf = appkit_to_quartz(screen.frame, prim_h);
-            NSRect qw = appkit_to_quartz(screen.visibleFrame, prim_h);
-            double scale = screen.backingScaleFactor > 0.1 ? (double)screen.backingScaleFactor : 1.0;
+                for (NSScreen *screen in screens) {
+                    if (count >= max_count) break;
+                    NSDictionary *desc = screen.deviceDescription;
+                    NSNumber *screenNum = desc[@"NSScreenNumber"];
+                    if (!screenNum) continue;
+                    CGDirectDisplayID did = (CGDirectDisplayID)screenNum.unsignedIntValue;
 
-            SnaplexMacDisplay *d = &out_displays[count++];
-            d->display_id = did;
-            d->x = qf.origin.x;
-            d->y = qf.origin.y;
-            d->width = qf.size.width;
-            d->height = qf.size.height;
-            d->work_x = qw.origin.x;
-            d->work_y = qw.origin.y;
-            d->work_width = qw.size.width;
-            d->work_height = qw.size.height;
-            d->scale_factor = scale;
-            d->is_primary = (did == main_id);
+                    NSRect qf = appkit_to_quartz(screen.frame, prim_h);
+                    NSRect qw = appkit_to_quartz(screen.visibleFrame, prim_h);
+                    double scale = screen.backingScaleFactor > 0.1 ? (double)screen.backingScaleFactor : 1.0;
 
-            NSString *name = nil;
-            if (@available(macOS 10.15, *)) {
-                name = screen.localizedName;
+                    SnaplexMacDisplay *d = &out_displays[count++];
+                    d->display_id = did;
+                    d->x = qf.origin.x;
+                    d->y = qf.origin.y;
+                    d->width = qf.size.width;
+                    d->height = qf.size.height;
+                    d->work_x = qw.origin.x;
+                    d->work_y = qw.origin.y;
+                    d->work_width = qw.size.width;
+                    d->work_height = qw.size.height;
+                    d->scale_factor = scale;
+                    d->is_primary = (did == main_id);
+
+                    NSString *name = nil;
+                    if (@available(macOS 10.15, *)) {
+                        name = screen.localizedName;
+                    }
+                    if (!name || name.length == 0) {
+                        name = [NSString stringWithFormat:@"Display %u", did];
+                    }
+                    copy_cstr(d->name, sizeof(d->name), name);
+                }
             }
-            if (!name || name.length == 0) {
-                name = [NSString stringWithFormat:@"Display %u", did];
-            }
-            copy_cstr(d->name, sizeof(d->name), name);
-        }
+        });
         return count;
     }
+
+    // Thread-safe CoreGraphics fallback when no AppKit main runloop is active (e.g. headless cargo test).
+    uint32_t cap = (uint32_t)(max_count > 32 ? 32 : max_count);
+    CGDirectDisplayID ids[32];
+    uint32_t active_count = 0;
+    if (CGGetActiveDisplayList(cap, ids, &active_count) != kCGErrorSuccess) {
+        return 0;
+    }
+    CGDirectDisplayID main_id = CGMainDisplayID();
+    for (uint32_t i = 0; i < active_count; i++) {
+        CGDirectDisplayID did = ids[i];
+        CGRect bounds = CGDisplayBounds(did);
+        double scale = cg_display_scale_factor(did, bounds);
+
+        SnaplexMacDisplay *d = &out_displays[i];
+        d->display_id = did;
+        d->x = bounds.origin.x;
+        d->y = bounds.origin.y;
+        d->width = bounds.size.width;
+        d->height = bounds.size.height;
+        d->work_x = bounds.origin.x;
+        d->work_y = bounds.origin.y;
+        d->work_width = bounds.size.width;
+        d->work_height = bounds.size.height;
+        d->scale_factor = scale;
+        d->is_primary = (did == main_id);
+        snprintf(d->name, sizeof(d->name), "Display %u", did);
+    }
+    return (size_t)active_count;
 }
 
 static NSScreen *screen_containing_quartz_point(double x, double y) {
@@ -156,14 +223,42 @@ static NSScreen *screen_containing_quartz_point(double x, double y) {
     return screens.firstObject;
 }
 
-double snaplex_mac_monitor_scale_at_point(double x, double y) {
-    @autoreleasepool {
-        NSScreen *screen = screen_containing_quartz_point(x, y);
-        if (screen && screen.backingScaleFactor > 0.1) {
-            return (double)screen.backingScaleFactor;
+static CGDirectDisplayID cg_display_containing_point(double x, double y, CGRect *out_bounds) {
+    CGDirectDisplayID ids[32];
+    uint32_t count = 0;
+    CGPoint pt = CGPointMake(x, y);
+    if (CGGetActiveDisplayList(32, ids, &count) == kCGErrorSuccess && count > 0) {
+        for (uint32_t i = 0; i < count; i++) {
+            CGRect b = CGDisplayBounds(ids[i]);
+            if (CGRectContainsPoint(b, pt)) {
+                if (out_bounds) *out_bounds = b;
+                return ids[i];
+            }
         }
-        return 1.0;
+        if (out_bounds) *out_bounds = CGDisplayBounds(ids[0]);
+        return ids[0];
     }
+    CGDirectDisplayID main_id = CGMainDisplayID();
+    if (out_bounds) *out_bounds = CGDisplayBounds(main_id);
+    return main_id;
+}
+
+double snaplex_mac_monitor_scale_at_point(double x, double y) {
+    if ([NSThread isMainThread] || appkit_main_loop_running()) {
+        __block double result = 1.0;
+        run_on_main_sync_if_running(^{
+            @autoreleasepool {
+                NSScreen *screen = screen_containing_quartz_point(x, y);
+                if (screen && screen.backingScaleFactor > 0.1) {
+                    result = (double)screen.backingScaleFactor;
+                }
+            }
+        });
+        return result;
+    }
+    CGRect bounds = CGRectZero;
+    CGDirectDisplayID did = cg_display_containing_point(x, y, &bounds);
+    return cg_display_scale_factor(did, bounds);
 }
 
 bool snaplex_mac_work_area_at_point(
@@ -174,17 +269,33 @@ bool snaplex_mac_work_area_at_point(
     double *out_w,
     double *out_h
 ) {
-    @autoreleasepool {
-        NSScreen *screen = screen_containing_quartz_point(x, y);
-        if (!screen) return false;
-        CGFloat prim_h = primary_screen_height();
-        NSRect qw = appkit_to_quartz(screen.visibleFrame, prim_h);
+    if ([NSThread isMainThread] || appkit_main_loop_running()) {
+        __block bool found = false;
+        __block NSRect qw = NSZeroRect;
+        run_on_main_sync_if_running(^{
+            @autoreleasepool {
+                NSScreen *screen = screen_containing_quartz_point(x, y);
+                if (!screen) return;
+                CGFloat prim_h = primary_screen_height();
+                qw = appkit_to_quartz(screen.visibleFrame, prim_h);
+                found = true;
+            }
+        });
+        if (!found) return false;
         if (out_x) *out_x = qw.origin.x;
         if (out_y) *out_y = qw.origin.y;
         if (out_w) *out_w = qw.size.width;
         if (out_h) *out_h = qw.size.height;
         return true;
     }
+    CGRect bounds = CGRectZero;
+    (void)cg_display_containing_point(x, y, &bounds);
+    if (bounds.size.width <= 0 || bounds.size.height <= 0) return false;
+    if (out_x) *out_x = bounds.origin.x;
+    if (out_y) *out_y = bounds.origin.y;
+    if (out_w) *out_w = bounds.size.width;
+    if (out_h) *out_h = bounds.size.height;
+    return true;
 }
 
 void snaplex_mac_cursor_pos(double *out_x, double *out_y) {
@@ -238,6 +349,31 @@ static bool render_cgimage_to_bgra(
     return true;
 }
 
+@interface SnaplexCaptureResultBox : NSObject {
+@public
+    os_unfair_lock lock;
+    BOOL timedOut;
+    CGImageRef captured;
+    NSString *capErr;
+}
+@end
+
+@implementation SnaplexCaptureResultBox
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        lock = OS_UNFAIR_LOCK_INIT;
+    }
+    return self;
+}
+- (void)dealloc {
+    if (captured) {
+        CGImageRelease(captured);
+        captured = NULL;
+    }
+}
+@end
+
 int snaplex_mac_capture_display(
     uint32_t display_id,
     uint32_t target_w,
@@ -248,6 +384,10 @@ int snaplex_mac_capture_display(
     size_t err_len
 ) {
     @autoreleasepool {
+        if ([NSThread isMainThread]) {
+            copy_cstr(err_buf, err_len, @"不能在主线程同步调用截图");
+            return 0;
+        }
         if (!CGPreflightScreenCaptureAccess()) {
             CGRequestScreenCaptureAccess();
             copy_cstr(err_buf, err_len, @"未授予屏幕录制权限，请在「系统设置 → 隐私与安全性 → 屏幕录制」中允许 Snaplex 后重试");
@@ -261,14 +401,17 @@ int snaplex_mac_capture_display(
 
         if (@available(macOS 14.0, *)) {
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-            __block CGImageRef captured = NULL;
-            __block NSString *cap_err = nil;
+            SnaplexCaptureResultBox *box = [[SnaplexCaptureResultBox alloc] init];
 
             [SCShareableContent getShareableContentExcludingDesktopWindows:NO
                                                        onScreenWindowsOnly:YES
                                                          completionHandler:^(SCShareableContent *content, NSError *error) {
                 if (error || !content) {
-                    cap_err = error ? error.localizedDescription : @"SCShareableContent 返回为空";
+                    os_unfair_lock_lock(&box->lock);
+                    if (!box->timedOut) {
+                        box->capErr = error ? error.localizedDescription : @"SCShareableContent 返回为空";
+                    }
+                    os_unfair_lock_unlock(&box->lock);
                     dispatch_semaphore_signal(sem);
                     return;
                 }
@@ -280,7 +423,19 @@ int snaplex_mac_capture_display(
                     }
                 }
                 if (!target) {
-                    cap_err = [NSString stringWithFormat:@"未找到显示器 ID %u", display_id];
+                    os_unfair_lock_lock(&box->lock);
+                    if (!box->timedOut) {
+                        box->capErr = [NSString stringWithFormat:@"未找到显示器 ID %u", display_id];
+                    }
+                    os_unfair_lock_unlock(&box->lock);
+                    dispatch_semaphore_signal(sem);
+                    return;
+                }
+
+                os_unfair_lock_lock(&box->lock);
+                BOOL alreadyTimedOut = box->timedOut;
+                os_unfair_lock_unlock(&box->lock);
+                if (alreadyTimedOut) {
                     dispatch_semaphore_signal(sem);
                     return;
                 }
@@ -309,11 +464,15 @@ int snaplex_mac_capture_display(
                 [SCScreenshotManager captureImageWithFilter:filter
                                               configuration:cfg
                                           completionHandler:^(CGImageRef image, NSError *s_err) {
-                    if (image) {
-                        captured = CGImageRetain(image);
-                    } else {
-                        cap_err = s_err ? s_err.localizedDescription : @"SCScreenshotManager 返回空图像";
+                    os_unfair_lock_lock(&box->lock);
+                    if (!box->timedOut) {
+                        if (image) {
+                            box->captured = CGImageRetain(image);
+                        } else {
+                            box->capErr = s_err ? s_err.localizedDescription : @"SCScreenshotManager 返回空图像";
+                        }
                     }
+                    os_unfair_lock_unlock(&box->lock);
                     dispatch_semaphore_signal(sem);
                 }];
             }];
@@ -321,15 +480,26 @@ int snaplex_mac_capture_display(
             dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC));
             long waited = dispatch_semaphore_wait(sem, deadline);
             if (waited != 0) {
+                os_unfair_lock_lock(&box->lock);
+                box->timedOut = YES;
+                CGImageRef late = box->captured;
+                box->captured = NULL;
+                os_unfair_lock_unlock(&box->lock);
+                if (late) CGImageRelease(late);
                 copy_cstr(err_buf, err_len, @"ScreenCaptureKit 截图超时");
                 return 0;
             }
-            if (!captured) {
-                copy_cstr(err_buf, err_len, cap_err ?: @"ScreenCaptureKit 截图失败");
+            os_unfair_lock_lock(&box->lock);
+            CGImageRef img = box->captured;
+            box->captured = NULL;
+            NSString *err = box->capErr;
+            os_unfair_lock_unlock(&box->lock);
+            if (!img) {
+                copy_cstr(err_buf, err_len, err ?: @"ScreenCaptureKit 截图失败");
                 return 0;
             }
-            bool ok = render_cgimage_to_bgra(captured, target_w, target_h, out_bgra, out_len);
-            CGImageRelease(captured);
+            bool ok = render_cgimage_to_bgra(img, target_w, target_h, out_bgra, out_len);
+            CGImageRelease(img);
             if (!ok) {
                 copy_cstr(err_buf, err_len, @"转换截图像素格式失败");
                 return 0;
@@ -361,7 +531,7 @@ bool snaplex_mac_clipboard_read_text(uint8_t **out_ptr, size_t *out_len) {
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
         NSString *str = [pb stringForType:NSPasteboardTypeString];
         if (!str) return false;
-        *out_ptr = dup_utf8_bytes(str, out_len);
+        if (out_ptr) *out_ptr = dup_utf8_bytes(str, out_len);
         return true;
     }
 }
@@ -456,36 +626,54 @@ SnaplexMacClipSnapshot *snaplex_mac_clipboard_backup_whitelist(size_t max_bytes)
         ];
 
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
-        NSArray<NSPasteboardType> *available = pb.types;
-        if (!available || available.count == 0) {
+        NSArray<NSPasteboardItem *> *items = pb.pasteboardItems;
+        if (!items || items.count == 0) {
             return snap;
         }
 
-        snap->entries = (SnaplexMacClipEntry *)calloc(whitelist.count, sizeof(SnaplexMacClipEntry));
-        if (!snap->entries) {
-            return snap;
-        }
+        size_t cap = 0;
+        SnaplexMacClipEntry *entries = NULL;
 
-        for (NSString *uti in whitelist) {
-            if (![available containsObject:uti]) continue;
-            NSData *data = [pb dataForType:uti];
-            if (!data || data.length == 0) continue;
-            if (snap->total_bytes + data.length > max_bytes) {
-                continue;
+        for (size_t item_idx = 0; item_idx < (size_t)items.count; item_idx++) {
+            NSPasteboardItem *item = items[item_idx];
+            NSArray<NSPasteboardType> *available = item.types;
+            if (!available || available.count == 0) continue;
+
+            for (NSString *uti in whitelist) {
+                if (![available containsObject:uti]) continue;
+                NSData *data = [item dataForType:uti];
+                if (!data || data.length == 0) continue;
+                if (snap->total_bytes + data.length > max_bytes) {
+                    continue;
+                }
+                if (snap->count >= cap) {
+                    size_t next_cap = (cap == 0) ? 8 : (cap * 2);
+                    SnaplexMacClipEntry *grown = (SnaplexMacClipEntry *)realloc(
+                        entries,
+                        next_cap * sizeof(SnaplexMacClipEntry)
+                    );
+                    if (!grown) {
+                        continue;
+                    }
+                    entries = grown;
+                    cap = next_cap;
+                }
+                uint8_t *bytes = dup_data_bytes(data, NULL);
+                char *uti_copy = strdup(uti.UTF8String);
+                if (!bytes || !uti_copy) {
+                    free(bytes);
+                    free(uti_copy);
+                    continue;
+                }
+                SnaplexMacClipEntry *e = &entries[snap->count++];
+                e->item_index = item_idx;
+                e->uti = uti_copy;
+                e->bytes = bytes;
+                e->len = data.length;
+                snap->total_bytes += data.length;
             }
-            uint8_t *bytes = dup_data_bytes(data, NULL);
-            char *uti_copy = strdup(uti.UTF8String);
-            if (!bytes || !uti_copy) {
-                free(bytes);
-                free(uti_copy);
-                continue;
-            }
-            SnaplexMacClipEntry *e = &snap->entries[snap->count++];
-            e->uti = uti_copy;
-            e->bytes = bytes;
-            e->len = data.length;
-            snap->total_bytes += data.length;
         }
+        snap->entries = entries;
         return snap;
     }
 }
@@ -499,31 +687,38 @@ bool snaplex_mac_clipboard_restore_with_transient(const SnaplexMacClipSnapshot *
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
         [pb clearContents];
 
-        NSMutableArray<NSPasteboardType> *types = [NSMutableArray arrayWithCapacity:snap->count + 3];
-        for (size_t i = 0; i < snap->count; i++) {
-            NSString *uti = [NSString stringWithUTF8String:snap->entries[i].uti];
-            if (uti) [types addObject:uti];
+        if (snap->count == 0) {
+            // Originally empty clipboard: leave it clean without injecting transient marker types.
+            return true;
         }
-        // Standard macOS clipboard manager exclusion markers
-        NSArray<NSString *> *markers = @[
-            @"org.nspasteboard.TransientType",
-            @"org.nspasteboard.AutoGeneratedType",
-            @"org.nspasteboard.ConcealedType",
-        ];
-        [types addObjectsFromArray:markers];
-        [pb declareTypes:types owner:nil];
 
+        // Group entries by item_index into NSPasteboardItem objects to preserve multi-file copies.
+        NSMutableArray<NSPasteboardItem *> *pbItems = [NSMutableArray array];
+        NSMutableDictionary<NSNumber *, NSPasteboardItem *> *byIndex = [NSMutableDictionary dictionary];
         for (size_t i = 0; i < snap->count; i++) {
-            NSString *uti = [NSString stringWithUTF8String:snap->entries[i].uti];
+            const SnaplexMacClipEntry *e = &snap->entries[i];
+            NSString *uti = [NSString stringWithUTF8String:e->uti];
             if (!uti) continue;
-            NSData *data = [NSData dataWithBytes:snap->entries[i].bytes length:snap->entries[i].len];
-            [pb setData:data forType:uti];
+            NSNumber *key = @(e->item_index);
+            NSPasteboardItem *item = byIndex[key];
+            if (!item) {
+                item = [[NSPasteboardItem alloc] init];
+                byIndex[key] = item;
+                [pbItems addObject:item];
+            }
+            NSData *data = [NSData dataWithBytes:e->bytes length:e->len];
+            [item setData:data forType:uti];
         }
+        if (pbItems.count == 0) {
+            return true;
+        }
+        // Standard macOS clipboard manager exclusion markers on the first item.
         NSData *empty = [NSData data];
-        for (NSString *m in markers) {
-            [pb setData:empty forType:m];
-        }
-        return true;
+        NSPasteboardItem *first = pbItems.firstObject;
+        [first setData:empty forType:@"org.nspasteboard.TransientType"];
+        [first setData:empty forType:@"org.nspasteboard.AutoGeneratedType"];
+        [first setData:empty forType:@"org.nspasteboard.ConcealedType"];
+        return [pb writeObjects:pbItems];
     }
 }
 
@@ -604,7 +799,20 @@ bool snaplex_mac_is_point_in_self_process(double x, double y) {
             NSNumber *alpha = info[(NSString *)kCGWindowAlpha];
             if (alpha && alpha.doubleValue <= 0.01) continue;
             NSNumber *ownerPid = info[(NSString *)kCGWindowOwnerPID];
-            return ownerPid && ownerPid.intValue == self_pid;
+            if (ownerPid && ownerPid.intValue == self_pid) {
+                return true;
+            }
+            // Skip non-interactive system overlay layers (e.g. recording indicator, translucent status overlays)
+            if (layer && layer.intValue > 0) {
+                NSString *ownerName = info[(NSString *)kCGWindowOwnerName];
+                if ([ownerName isEqualToString:@"Window Server"] ||
+                    [ownerName isEqualToString:@"Control Center"] ||
+                    [ownerName isEqualToString:@"SystemUIServer"] ||
+                    [ownerName isEqualToString:@"Notification Center"]) {
+                    continue;
+                }
+            }
+            return false;
         }
         return false;
     }
@@ -613,12 +821,55 @@ bool snaplex_mac_is_point_in_self_process(double x, double y) {
 bool snaplex_mac_is_fullscreen_dnd(void) {
     CGDirectDisplayID displays[16];
     uint32_t count = 0;
-    if (CGGetActiveDisplayList(16, displays, &count) != kCGErrorSuccess) {
+    if (CGGetActiveDisplayList(16, displays, &count) != kCGErrorSuccess || count == 0) {
         return false;
     }
+    CGRect bounds_list[16];
     for (uint32_t i = 0; i < count; i++) {
         if (CGDisplayIsCaptured(displays[i])) {
             return true;
+        }
+        bounds_list[i] = CGDisplayBounds(displays[i]);
+    }
+    @autoreleasepool {
+        NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+        if (!front) return false;
+        pid_t front_pid = front.processIdentifier;
+        pid_t self_pid = getpid();
+        if (front_pid == self_pid) return false;
+
+        CFArrayRef list = CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            kCGNullWindowID
+        );
+        if (!list) return false;
+        NSArray *windows = (__bridge_transfer NSArray *)list;
+        for (NSDictionary *info in windows) {
+            NSNumber *ownerPid = info[(NSString *)kCGWindowOwnerPID];
+            if (!ownerPid || ownerPid.intValue != front_pid) continue;
+            NSNumber *layer = info[(NSString *)kCGWindowLayer];
+            // Only treat elevated-layer fullscreen windows (e.g. Keynote/PowerPoint presentations,
+            // exclusive fullscreen overlays) as DND; leave normal layer==0 Spaces fullscreen apps alone.
+            if (!layer || layer.intValue <= kCGNormalWindowLevel) continue;
+            NSDictionary *boundsDict = info[(NSString *)kCGWindowBounds];
+            CGRect wb = CGRectZero;
+            if (!boundsDict || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &wb)) {
+                continue;
+            }
+            NSNumber *alpha = info[(NSString *)kCGWindowAlpha];
+            if (alpha && alpha.doubleValue <= 0.01) continue;
+            for (uint32_t i = 0; i < count; i++) {
+                CGRect db = bounds_list[i];
+                if (db.size.width <= 0 || db.size.height <= 0) continue;
+                if (wb.size.width >= db.size.width * 0.98 && wb.size.height >= db.size.height * 0.98) {
+                    CGRect inter = CGRectIntersection(wb, db);
+                    if (!CGRectIsEmpty(inter) &&
+                        inter.size.width >= db.size.width * 0.98 &&
+                        inter.size.height >= db.size.height * 0.98) {
+                        return true;
+                    }
+                }
+            }
         }
     }
     return false;
@@ -744,6 +995,7 @@ static void extract_from_ax_element(
                         slice = NSMakeRange(start, end - start);
                     }
                 }
+                slice = [full_str rangeOfComposedCharacterSequencesForRange:slice];
                 NSString *para = [full_str substringWithRange:slice];
                 *out_para_ptr = dup_utf8_bytes(para, out_para_len);
             }
@@ -796,9 +1048,31 @@ void snaplex_mac_extract_ax_selection(
 
         NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
         if (front) {
-            AXUIElementRef app_el = AXUIElementCreateApplication(front.processIdentifier);
+            pid_t front_pid = front.processIdentifier;
+            AXUIElementRef app_el = AXUIElementCreateApplication(front_pid);
             if (app_el) {
                 AXUIElementSetMessagingTimeout(app_el, 0.08f);
+                // Enable manual accessibility tree once per PID for Chromium/Electron apps.
+                static os_unfair_lock ax_pid_lock = OS_UNFAIR_LOCK_INIT;
+                static NSMutableSet<NSNumber *> *ax_enabled_pids = nil;
+                BOOL should_enable_manual = NO;
+                os_unfair_lock_lock(&ax_pid_lock);
+                if (!ax_enabled_pids) {
+                    ax_enabled_pids = [NSMutableSet setWithCapacity:64];
+                }
+                if (ax_enabled_pids.count >= 64) {
+                    [ax_enabled_pids removeAllObjects];
+                }
+                NSNumber *pid_num = @(front_pid);
+                if (![ax_enabled_pids containsObject:pid_num]) {
+                    [ax_enabled_pids addObject:pid_num];
+                    should_enable_manual = YES;
+                }
+                os_unfair_lock_unlock(&ax_pid_lock);
+                if (should_enable_manual) {
+                    AXUIElementSetAttributeValue(app_el, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
+                }
+
                 CFTypeRef app_focused = NULL;
                 if (AXUIElementCopyAttributeValue(app_el, kAXFocusedUIElementAttribute, &app_focused) == kAXErrorSuccess && app_focused) {
                     AXUIElementSetMessagingTimeout((AXUIElementRef)app_focused, 0.08f);
@@ -831,7 +1105,7 @@ uint64_t snaplex_mac_modifier_flags(void) {
 }
 
 bool snaplex_mac_send_cmd_c(void) {
-    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateCombinedSessionState);
+    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
     if (!src) return false;
     // Virtual keycode 8 = kVK_ANSI_C
     CGEventRef down = CGEventCreateKeyboardEvent(src, (CGKeyCode)8, true);
@@ -901,13 +1175,55 @@ static CGEventRef event_tap_callback(
     return event;
 }
 
+struct SnaplexMacEventTapHandle {
+    os_unfair_lock lock;
+    CFRunLoopRef runloop;
+    bool stop_requested;
+};
+
+SnaplexMacEventTapHandle *snaplex_mac_event_tap_handle_create(void) {
+    SnaplexMacEventTapHandle *h = (SnaplexMacEventTapHandle *)calloc(1, sizeof(SnaplexMacEventTapHandle));
+    if (!h) return NULL;
+    h->lock = OS_UNFAIR_LOCK_INIT;
+    h->runloop = NULL;
+    h->stop_requested = false;
+    return h;
+}
+
+void snaplex_mac_event_tap_handle_destroy(SnaplexMacEventTapHandle *handle) {
+    if (!handle) return;
+    CFRunLoopRef rl = NULL;
+    os_unfair_lock_lock(&handle->lock);
+    handle->stop_requested = true;
+    rl = handle->runloop;
+    handle->runloop = NULL;
+    os_unfair_lock_unlock(&handle->lock);
+    if (rl) {
+        CFRunLoopStop(rl);
+        CFRelease(rl);
+    }
+    free(handle);
+}
+
 void snaplex_mac_event_tap_run(
+    SnaplexMacEventTapHandle *handle,
     SnaplexMacEventCallback cb,
     void *ctx,
-    void **out_runloop_slot,
     SnaplexMacReadyCallback ready_cb
 ) {
     @autoreleasepool {
+        if (!handle) {
+            if (ready_cb) ready_cb(ctx, false);
+            return;
+        }
+        os_unfair_lock_lock(&handle->lock);
+        if (handle->stop_requested) {
+            os_unfair_lock_unlock(&handle->lock);
+            if (ready_cb) ready_cb(ctx, false);
+            return;
+        }
+        os_unfair_lock_unlock(&handle->lock);
+
         EventTapCtx tap_ctx;
         tap_ctx.cb = cb;
         tap_ctx.ctx = ctx;
@@ -942,32 +1258,59 @@ void snaplex_mac_event_tap_run(
         }
 
         CFRunLoopRef rl = CFRunLoopGetCurrent();
-        if (out_runloop_slot) {
-            *out_runloop_slot = (void *)CFRetain(rl);
+        os_unfair_lock_lock(&handle->lock);
+        if (handle->stop_requested) {
+            os_unfair_lock_unlock(&handle->lock);
+            CFRelease(source);
+            CFRelease(tap);
+            if (ready_cb) ready_cb(ctx, false);
+            return;
         }
+        handle->runloop = (CFRunLoopRef)CFRetain(rl);
+        os_unfair_lock_unlock(&handle->lock);
 
         CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
         CGEventTapEnable(tap, true);
 
         if (ready_cb) ready_cb(ctx, true);
 
-        CFRunLoopRun();
+        for (;;) {
+            os_unfair_lock_lock(&handle->lock);
+            bool stop = handle->stop_requested;
+            os_unfair_lock_unlock(&handle->lock);
+            if (stop) break;
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, false);
+        }
 
         CGEventTapEnable(tap, false);
         CFRunLoopRemoveSource(rl, source, kCFRunLoopCommonModes);
         CFRelease(source);
         CFRelease(tap);
 
-        if (out_runloop_slot && *out_runloop_slot) {
-            CFRelease(*out_runloop_slot);
-            *out_runloop_slot = NULL;
+        CFRunLoopRef old_rl = NULL;
+        os_unfair_lock_lock(&handle->lock);
+        old_rl = handle->runloop;
+        handle->runloop = NULL;
+        os_unfair_lock_unlock(&handle->lock);
+        if (old_rl) {
+            CFRelease(old_rl);
         }
     }
 }
 
-void snaplex_mac_event_tap_stop(void *runloop_ptr) {
-    if (!runloop_ptr) return;
-    CFRunLoopStop((CFRunLoopRef)runloop_ptr);
+void snaplex_mac_event_tap_stop(SnaplexMacEventTapHandle *handle) {
+    if (!handle) return;
+    CFRunLoopRef rl = NULL;
+    os_unfair_lock_lock(&handle->lock);
+    handle->stop_requested = true;
+    if (handle->runloop) {
+        rl = (CFRunLoopRef)CFRetain(handle->runloop);
+    }
+    os_unfair_lock_unlock(&handle->lock);
+    if (rl) {
+        CFRunLoopStop(rl);
+        CFRelease(rl);
+    }
 }
 
 // ---- Apple Vision Native OCR ----
@@ -1065,7 +1408,7 @@ bool snaplex_mac_vision_ocr_bgra(
             return false;
         }
 
-        *out_json_ptr = dup_data_bytes(json_data, out_json_len);
+        if (out_json_ptr) *out_json_ptr = dup_data_bytes(json_data, out_json_len);
         return true;
     }
 }
@@ -1117,10 +1460,23 @@ int32_t snaplex_mac_keychain_get_or_create_master_key(
         OSStatus add_status = SecItemAdd((__bridge CFDictionaryRef)add_query, NULL);
         if (add_status == errSecSuccess) {
             memcpy(out_key, new_key, 32);
-            memset(new_key, 0, sizeof(new_key));
+            memset_s(new_key, sizeof(new_key), 0, sizeof(new_key));
             return errSecSuccess;
         }
-        memset(new_key, 0, sizeof(new_key));
+        memset_s(new_key, sizeof(new_key), 0, sizeof(new_key));
+        if (add_status == errSecDuplicateItem) {
+            CFTypeRef retry_result = NULL;
+            OSStatus retry_status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &retry_result);
+            if (retry_status == errSecSuccess && retry_result) {
+                NSData *data = (__bridge_transfer NSData *)retry_result;
+                if (data.length == 32) {
+                    memcpy(out_key, data.bytes, 32);
+                    return errSecSuccess;
+                }
+                return errSecDecode;
+            }
+            return (int32_t)retry_status;
+        }
         return (int32_t)add_status;
     }
 }
@@ -1189,6 +1545,7 @@ bool snaplex_mac_aes256_ctr_hmac_encrypt(
     *out_ptr = NULL;
     *out_len = 0;
 
+    if (plain_len > SIZE_MAX - 52) return false;
     size_t total = 4 + 16 + plain_len + 32;
     uint8_t *buf = (uint8_t *)malloc(total);
     if (!buf) return false;
@@ -1209,8 +1566,8 @@ bool snaplex_mac_aes256_ctr_hmac_encrypt(
     if (ok) {
         compute_hmac_sha256_parts(mac_key, buf, 20 + plain_len, NULL, 0, buf + 20 + plain_len);
     }
-    memset(enc_key, 0, sizeof(enc_key));
-    memset(mac_key, 0, sizeof(mac_key));
+    memset_s(enc_key, sizeof(enc_key), 0, sizeof(enc_key));
+    memset_s(mac_key, sizeof(mac_key), 0, sizeof(mac_key));
 
     if (!ok) {
         free(buf);
@@ -1242,13 +1599,9 @@ bool snaplex_mac_aes256_ctr_hmac_decrypt(
     compute_hmac_sha256_parts(mac_key, cipher, 20 + body_len, NULL, 0, expected_mac);
     const uint8_t *actual_mac = cipher + 20 + body_len;
 
-    uint8_t diff = 0;
-    for (size_t i = 0; i < 32; i++) {
-        diff |= (uint8_t)(expected_mac[i] ^ actual_mac[i]);
-    }
-    if (diff != 0) {
-        memset(enc_key, 0, sizeof(enc_key));
-        memset(mac_key, 0, sizeof(mac_key));
+    if (timingsafe_bcmp(expected_mac, actual_mac, 32) != 0) {
+        memset_s(enc_key, sizeof(enc_key), 0, sizeof(enc_key));
+        memset_s(mac_key, sizeof(mac_key), 0, sizeof(mac_key));
         return false;
     }
 
@@ -1259,8 +1612,8 @@ bool snaplex_mac_aes256_ctr_hmac_decrypt(
     } else if (!plain) {
         ok = false;
     }
-    memset(enc_key, 0, sizeof(enc_key));
-    memset(mac_key, 0, sizeof(mac_key));
+    memset_s(enc_key, sizeof(enc_key), 0, sizeof(enc_key));
+    memset_s(mac_key, sizeof(mac_key), 0, sizeof(mac_key));
 
     if (!ok) {
         free(plain);
@@ -1352,4 +1705,28 @@ bool snaplex_mac_process_memory_stats(uint64_t *out_rss, uint64_t *out_footprint
     if (out_rss) *out_rss = (uint64_t)vm_info.resident_size;
     if (out_footprint) *out_footprint = (uint64_t)vm_info.phys_footprint;
     return true;
+}
+
+bool snaplex_mac_random_bytes(uint8_t *buf, size_t len) {
+    if (!buf || len == 0) return false;
+    return SecRandomCopyBytes(kSecRandomDefault, len, buf) == errSecSuccess;
+}
+
+bool snaplex_mac_app_has_modal_or_panel_focus(void) {
+    if (!appkit_main_loop_running()) return false;
+    __block bool has_focus = false;
+    run_on_main_sync_if_running(^{
+        @autoreleasepool {
+            if (!NSApp.isActive) return;
+            if (NSApp.modalWindow != nil) {
+                has_focus = true;
+                return;
+            }
+            NSWindow *kw = NSApp.keyWindow;
+            if (kw != nil && ([kw isKindOfClass:[NSPanel class]] || kw.sheetParent != nil)) {
+                has_focus = true;
+            }
+        }
+    });
+    return has_focus;
 }

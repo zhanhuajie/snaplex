@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>Snaplex 需要屏幕录制权限以进行多屏 Retina 截图、截图 OCR 识别与截图翻译。</string>
+    <key>NSAccessibilityUsageDescription</key>
+    <string>Snaplex 需要辅助功能权限以监听全局划词并读取当前选中文本。</string>
+</dict>
+</plist>
